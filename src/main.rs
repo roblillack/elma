@@ -143,19 +143,23 @@ fn run(app: &mut App, theme_preference: ThemePreference) -> Result<()> {
     result
 }
 
+const USAGE: &str = "\
+elma - A terminal-based mail client
+
+USAGE:
+    elma [OPTIONS]
+
+OPTIONS:
+    -D, --demo             Show a built-in demo mailbox instead of the accounts
+                           in ~/.elmarc (also shown if none are configured)
+        --no-color         Draw without colour, in bold and reverse video only
+                           (also honours the NO_COLOR environment variable)
+    -L, --login [ACCOUNT]  Sign in to a JMAP account in the browser and
+                           store the token, then exit
+    -h, --help             Show this help message";
+
 fn print_usage() {
-    println!("elma-rs - Ratatui-based mail client demo");
-    println!();
-    println!("USAGE:");
-    println!("    elma-rs [OPTIONS]");
-    println!();
-    println!("OPTIONS:");
-    println!("    -D, --demo             Run with the built-in mock backend (default)");
-    println!("        --no-color         Draw without colour, in bold and reverse video only");
-    println!("                           (also honours the NO_COLOR environment variable)");
-    println!("    -L, --login [ACCOUNT]  Sign in to a JMAP account in the browser and");
-    println!("                           store the token, then exit");
-    println!("    -h, --help             Show this help message");
+    println!("{USAGE}");
 }
 
 fn load_accounts(demo_mode: bool, config: Option<Config>) -> Result<Vec<AccountDescriptor>> {
