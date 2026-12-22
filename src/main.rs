@@ -295,7 +295,7 @@ impl ConfigFile {
 
         let raw = fs::read_to_string(path)
             .with_context(|| format!("unable to read configuration file {self}"))?;
-        let config = toml::from_str(&raw)
+        let config = parse_config(&raw)
             .with_context(|| format!("unable to parse configuration file {self}"))?;
         Ok(Some(config))
     }
@@ -324,6 +324,24 @@ impl ConfigFile {
     fn exposure(&self, _config: &Config) -> Option<String> {
         None
     }
+}
+
+/// Parse the configuration, saying where in it a mistake is.
+///
+/// TOML's own rendering of an error quotes the line it is on, which would put
+/// the password of a misspelt `pasword = "..."` on the screen.
+fn parse_config(raw: &str) -> Result<Config> {
+    toml::from_str(raw).map_err(|err| {
+        let message = err.message();
+        match err.span().and_then(|span| raw.get(..span.start)) {
+            Some(before) => {
+                let line = before.matches('\n').count() + 1;
+                let column = before.chars().rev().take_while(|c| *c != '\n').count() + 1;
+                anyhow!("line {line}, column {column}: {message}")
+            }
+            None => anyhow!("{message}"),
+        }
+    })
 }
 
 /// Where the configuration is, or would be, for a message about it.
@@ -888,6 +906,7 @@ fn expand_home(path: &str) -> PathBuf {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Config {
     /// `dark`, `light`, `mono` for no colour at all, or `auto` to ask the
     /// terminal -- which is the default.
@@ -913,6 +932,7 @@ impl Config {
 }
 
 #[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct AccountConfig {
     name: Option<String>,
     /// Which backend serves the account.  `type` is accepted as well: both
@@ -1191,6 +1211,31 @@ mod tests {
     #[test]
     fn an_unknown_pgp_setting_is_an_error() {
         assert!(toml::from_str::<Config>("[pgp]\nencrypt_by_default = true\n").is_err());
+    }
+
+    /// A setting that has no effect is worth more than silence, wherever it is.
+    #[test]
+    fn an_unknown_key_is_named_with_its_location() {
+        for (source, key, location) in [
+            ("theem = \"dark\"\n", "`theem`", "line 1, column 1:"),
+            (
+                "theme = \"dark\"\n\n[[account]]\nbackend = \"demo\"\n",
+                "`account`",
+                "line 3, column 3:",
+            ),
+            (
+                "[[accounts]]\nbackend = \"demo\"\n\n[[accounts]]\nbackend = \"gmail\"\n  pasword = \"s3cret\"\n",
+                "`pasword`",
+                "line 6, column 3:",
+            ),
+            ("[pgp]\nsing = true\n", "`sing`", "line 2, column 1:"),
+        ] {
+            let error = parse_config(source).expect_err("the key means nothing");
+            let message = format!("{error:?}");
+            assert!(message.contains(key), "{message}");
+            assert!(message.contains(location), "{message}");
+            assert!(!message.contains("s3cret"), "{message}");
+        }
     }
 
     #[test]
