@@ -304,6 +304,11 @@ Message status is indicated by a four symbol character prefix in the message lis
 
 When viewing a special mailbox (Archive, Spam, Trash), the primary action key for that mailbox is flipped: `d` in Trash, `y` in Archive, and `!` in Spam each schedule a move back to inbox instead. Pressing `u` then unstages that move, keeping the message where it is.
 
+### Writing messages
+
+`Enter` on the body of a message in the compose view opens it in your editor:
+the one `$VISUAL` names, or else `$EDITOR`, or else `vi`.
+
 ### Attachments
 
 Messages that carry attachments are marked with `@` in the message list (see
