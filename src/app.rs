@@ -1619,19 +1619,111 @@ fn body_sections(content: &MessageContent) -> Vec<BodySection> {
         .collect()
 }
 
-/// The body of a message as one document, for quoting it or editing it on.
+/// The body of a message as one document, for quoting it.
 fn document_from_message_content(content: &MessageContent) -> Document {
+    document_from_sections(body_sections(content), literal_paragraphs)
+}
+
+/// The body of a stored draft as one document, for writing on.
+fn document_from_draft(content: &MessageContent) -> Document {
+    document_from_sections(body_sections(content), draft_paragraphs)
+}
+
+fn document_from_sections(
+    sections: Vec<BodySection>,
+    plain_text: fn(&str) -> Vec<Paragraph>,
+) -> Document {
     let mut document = Document::new();
-    for section in body_sections(content) {
-        let parsed = section
-            .document
-            .or_else(|| markdown::parse(Cursor::new(section.source.as_str())).ok());
-        match parsed {
-            Some(parsed) => document.paragraphs.extend(parsed.paragraphs),
-            None => document.add_paragraph(text_paragraph(section.source)),
-        }
+    for section in sections {
+        document.paragraphs.extend(match section.document {
+            Some(html) => html.paragraphs,
+            None => plain_text(&section.source),
+        });
     }
     document
+}
+
+/// Plain text exactly as it was written, line by line.
+///
+/// Nothing in it is markup: a diff, a list or a line that opens with a year
+/// has to come out the way it went in.  A blank line starts a new paragraph;
+/// further ones are kept as line breaks in front of the text that follows.
+fn literal_paragraphs(text: &str) -> Vec<Paragraph> {
+    let mut paragraphs = Vec::new();
+    let mut lines: Vec<String> = Vec::new();
+    let mut blank = 0;
+    for line in text.lines() {
+        let line = expand_tabs(line.trim_end());
+        if line.is_empty() {
+            blank += 1;
+            continue;
+        }
+        if blank > 0 && !lines.is_empty() {
+            paragraphs.push(text_paragraph(lines.join("\n")));
+            lines = vec![String::new(); blank - 1];
+        }
+        blank = 0;
+        lines.push(line);
+    }
+    if !lines.is_empty() {
+        paragraphs.push(text_paragraph(lines.join("\n")));
+    }
+    paragraphs
+}
+
+/// `line` with its tabs written out as spaces, which survive where a tab is
+/// taken for any other white space.
+fn expand_tabs(line: &str) -> String {
+    const TAB_WIDTH: usize = 8;
+    let mut out = String::with_capacity(line.len());
+    let mut column = 0;
+    for ch in line.chars() {
+        if ch == '\t' {
+            let width = TAB_WIDTH - column % TAB_WIDTH;
+            out.extend(std::iter::repeat_n(' ', width));
+            column += width;
+        } else {
+            out.push(ch);
+            column += 1;
+        }
+    }
+    out
+}
+
+/// A draft that was stored as plain text: what the user wrote, which is
+/// Markdown, around quotes, which are other people's text and are taken
+/// literally.
+fn draft_paragraphs(text: &str) -> Vec<Paragraph> {
+    let mut paragraphs = Vec::new();
+    let lines: Vec<&str> = text.lines().collect();
+    for block in lines.chunk_by(|a, b| a.starts_with('>') == b.starts_with('>')) {
+        if block[0].starts_with('>') {
+            let quoted: Vec<&str> = block
+                .iter()
+                .map(|line| line[1..].strip_prefix(' ').unwrap_or(&line[1..]))
+                .collect();
+            paragraphs
+                .push(Paragraph::new_quote().with_children(literal_paragraphs(&quoted.join("\n"))));
+            continue;
+        }
+        // Blank lines next to a quote are what an empty paragraph looks like
+        // there, one for every two beyond the first.  Markdown reads them that
+        // way between two blocks, but here it sees only one side of the gap.
+        let empty = |blank: usize| vec![Paragraph::new_text(); blank.saturating_sub(1) / 2];
+        let is_blank = |line: &&&str| line.trim().is_empty();
+        let leading = block.iter().take_while(is_blank).count();
+        let trailing = block[leading..].iter().rev().take_while(is_blank).count();
+        if !paragraphs.is_empty() {
+            paragraphs.extend(empty(leading));
+        }
+        let written = block[leading..].join("\n");
+        match markdown::parse(Cursor::new(written.as_str())) {
+            Ok(document) => paragraphs.extend(document.paragraphs),
+            Err(_) => paragraphs.extend(literal_paragraphs(&written)),
+        }
+        paragraphs.extend(empty(trailing));
+    }
+    paragraphs
 }
 
 /// Where the plain text that goes alongside HTML is wrapped.
@@ -1655,8 +1747,8 @@ fn document_to_plain_text(document: &Document, width: usize) -> Result<String> {
 
 fn plain_text_style(width: usize) -> FormattingStyle {
     let mut style = FormattingStyle::ascii();
-    // Quoted the way mail is: what a list reader expects, and what Markdown
-    // reads back as a quote when a draft sent as plain text alone is reopened.
+    // Quoted the way mail is: what a list reader expects, and what is read
+    // back as a quote when a draft stored as plain text alone is reopened.
     style.quote_prefix = "> ".to_string();
     style.wrap_width = width;
     style.enable_osc8_hyperlinks = false;
@@ -4627,7 +4719,11 @@ impl App {
             return;
         }
 
-        let document = document_from_message_content(&loaded.content);
+        let document = if purpose == MessageLoadPurpose::Draft {
+            document_from_draft(&loaded.content)
+        } else {
+            document_from_message_content(&loaded.content)
+        };
         let security = loaded.content.security.clone();
 
         match purpose {
@@ -9322,6 +9418,63 @@ mod tests {
         );
     }
 
+    /// Text that Markdown would have made something else of.
+    const LITERAL: &str = "Hi,\nsee below.\n\n- old line\n+ new *line*\n   indented   text\n\
+                           # not a heading\n1986. was a year\n> > quoted <before>\n\tby a tab\n\n\n\
+                           The end";
+
+    fn quote(text: &str) -> String {
+        text.lines()
+            .map(|line| format!("> {}\n", line.replace('\t', "        ")))
+            .collect()
+    }
+
+    #[test]
+    fn plain_text_is_quoted_literally() {
+        let content = MessageContent {
+            parts: vec![MessageContentPart {
+                content_type: "text/plain".to_string(),
+                content: LITERAL.replace('\n', "\r\n").into_bytes(),
+                superseded: false,
+            }],
+            ..Default::default()
+        };
+        let reply = build_reply_document(
+            &document_from_message_content(&content),
+            "Ada",
+            OffsetDateTime::UNIX_EPOCH,
+        );
+        let expected = quote(LITERAL);
+        let text = document_to_plain_text(&reply, PLAIN_TEXT_ONLY_WIDTH).unwrap();
+        assert!(text.ends_with(&expected), "{text}");
+
+        // The editor is handed the body as Markdown and it comes back the same.
+        let mut edited = Vec::new();
+        markdown::write(&mut edited, &reply).unwrap();
+        let edited = markdown::parse(Cursor::new(edited)).unwrap();
+        let text = document_to_plain_text(&edited, PLAIN_TEXT_ONLY_WIDTH).unwrap();
+        assert!(text.ends_with(&expected), "{text}");
+    }
+
+    /// A draft stored as plain text keeps its quotes, and still reads what the
+    /// user wrote as the Markdown it is.
+    #[test]
+    fn a_reopened_plain_text_draft_keeps_its_quotes_literal() {
+        let stored = format!(
+            "My answer, *finally*,\nin two lines.\n\n{}\nBye",
+            quote(LITERAL)
+        );
+        let draft = Document::new().with_paragraphs(draft_paragraphs(&stored));
+        let text = document_to_plain_text(&draft, PLAIN_TEXT_ONLY_WIDTH).unwrap();
+        assert_eq!(
+            text,
+            format!(
+                "My answer, finally, in two lines.\n\n{}\nBye\n",
+                quote(LITERAL)
+            )
+        );
+    }
+
     #[test]
     fn every_part_of_the_body_is_shown_and_quoted_in_order() {
         let part = |content_type: &str, content: &str, superseded| MessageContentPart {
@@ -10652,7 +10805,7 @@ mod tests {
 
         // Markdown has no blank paragraph, so the empty line left to write in
         // above the quote is all that does not come back.
-        let reread = markdown::parse(Cursor::new(text.as_str())).unwrap();
+        let reread = Document::new().with_paragraphs(draft_paragraphs(&text));
         assert_eq!(
             document_to_plain_text(&reread, PLAIN_TEXT_ONLY_WIDTH).unwrap(),
             text.trim_start_matches('\n')
