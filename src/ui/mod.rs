@@ -22,6 +22,7 @@ use ratatui::{
 use std::time::Duration;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+mod reading;
 mod theme;
 
 use theme::Surface;
@@ -1975,13 +1976,23 @@ fn render_message_body(
     area: Rect,
     theme: Theme,
 ) {
+    // Another width wraps the text differently, which puts another part of it
+    // at the same scroll position.
+    if let Some((position, before)) = view.position_before_resize(area.width) {
+        let position = position.unwrap_or_else(|| {
+            reading::position_at(&message_lines(view, before, theme), before, view.scroll)
+        });
+        let lines = message_lines(view, area.width, theme);
+        view.restore_position(position, reading::row_of(&lines, area.width, position));
+    }
+
     let paragraph = Paragraph::new(message_lines(view, area.width, theme))
         .wrap(Wrap { trim: false })
         .block(Block::default().borders(Borders::NONE));
 
     // How far there is to scroll only shows once the text is wrapped.
     let rows = paragraph.line_count(area.width);
-    view.set_max_scroll(rows.saturating_sub(area.height as usize));
+    view.set_max_scroll(rows.saturating_sub(area.height as usize), area.width);
 
     frame.render_widget(paragraph.scroll((view.scroll, 0)), area);
 }

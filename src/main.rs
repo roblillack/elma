@@ -191,7 +191,8 @@ fn run(app: &mut App, theme_preference: ThemePreference) -> Result<()> {
         if event::poll(TICK_RATE).context("failed to poll for events")? {
             match event::read().context("failed to read event")? {
                 Event::Key(key) => app.handle_key(key).context("failed to handle key event")?,
-                Event::Resize(_, _) => app.on_resize(),
+                // Drawing the next frame is all it takes.
+                Event::Resize(_, _) => {}
                 Event::Mouse(_) => {}
                 Event::Paste(text) => app
                     .handle_paste_text(&text)

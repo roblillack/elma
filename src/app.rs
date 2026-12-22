@@ -732,12 +732,43 @@ impl MessageViewState {
             .scroll
             .saturating_add_signed(delta)
             .min(self.max_scroll);
+        self.position = None;
     }
 
-    /// Take note of how far down the message goes, and stay within that.
-    pub(crate) fn set_max_scroll(&mut self, rows: usize) {
+    /// Take note of how far down the message goes at `width`, and stay within
+    /// that.
+    pub(crate) fn set_max_scroll(&mut self, rows: usize, width: u16) {
         self.max_scroll = u16::try_from(rows).unwrap_or(u16::MAX);
-        self.scroll = self.scroll.min(self.max_scroll);
+        let shown = self.scroll.min(self.max_scroll);
+        // Stopped short by the end of the text, the same place still belongs
+        // at the top once there is room again.
+        if let Some((_, scroll)) = self.position.as_mut()
+            && *scroll == self.scroll
+        {
+            *scroll = shown;
+        }
+        self.scroll = shown;
+        self.width = Some(width);
+    }
+
+    /// If the message was last drawn with another width than `width`: what
+    /// part of the text belongs at the top, if that is known already, and that
+    /// other width.
+    ///
+    /// `None` as well at the very beginning, which is where it stays.
+    pub(crate) fn position_before_resize(&self, width: u16) -> Option<(Option<usize>, u16)> {
+        let before = self.width.filter(|before| *before != width)?;
+        let position = self
+            .position
+            .filter(|(_, scroll)| *scroll == self.scroll)
+            .map(|(position, _)| position);
+        (self.scroll > 0 || position.is_some()).then_some((position, before))
+    }
+
+    /// Show `position` at the top, which now is in `row`.
+    pub(crate) fn restore_position(&mut self, position: usize, row: usize) {
+        self.scroll = u16::try_from(row).unwrap_or(u16::MAX);
+        self.position = Some((position, self.scroll));
     }
 }
 
@@ -752,6 +783,12 @@ pub(crate) struct MessageViewState {
     /// The last scroll position with a full screen of text, as of the last
     /// time it was drawn.
     max_scroll: u16,
+    /// The width it was last drawn with.
+    width: Option<u16>,
+    /// What part of the text belongs at the top of the screen, and the scroll
+    /// position that shows it.  Kept over any number of resizes, for as long
+    /// as nothing scrolls: worked out anew each time, it would creep away.
+    position: Option<(usize, u16)>,
     pub(crate) unformatted: bool,
     pub(crate) info_line: Option<String>,
     pub(crate) read_at: Option<Instant>,
@@ -3753,12 +3790,6 @@ impl App {
         }
     }
 
-    pub fn on_resize(&mut self) {
-        if let Some(view) = &mut self.message_view {
-            view.scroll = 0;
-        }
-    }
-
     pub(crate) fn inbox_messages(&self) -> &[Message] {
         &self.mailbox.messages
     }
@@ -4502,6 +4533,7 @@ impl App {
             }
             KeyCode::Char('.') | KeyCode::Char('u') | KeyCode::Char('U') => {
                 view.unformatted = !view.unformatted;
+                view.position = None;
                 view.info_line = Some(if view.unformatted {
                     "Showing raw HTML".to_string()
                 } else {
@@ -6722,6 +6754,8 @@ impl App {
             body,
             scroll: 0,
             max_scroll: 0,
+            width: None,
+            position: None,
             unformatted: false,
             info_line: None,
             read_at,
@@ -10033,6 +10067,8 @@ mod tests {
             body: Vec::new(),
             scroll: 0,
             max_scroll: 0,
+            width: None,
+            position: None,
             unformatted: false,
             info_line: None,
             read_at: None,
