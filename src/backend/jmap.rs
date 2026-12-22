@@ -1126,6 +1126,9 @@ impl JmapInner {
             .build_compose_email(outgoing, false)
             .context("building outgoing message")?;
         let raw = email.formatted();
+        // Named explicitly: left to itself, the server takes the recipients
+        // from the headers, and `Bcc` is not among them any more.
+        let (mail_from, rcpt_to) = envelope_addresses(&email)?;
 
         let drafts_id = self
             .mailboxes
@@ -1203,6 +1206,7 @@ impl JmapInner {
                 .create()
                 .email_id(draft_id.clone())
                 .identity_id(self.identity.id.clone())
+                .envelope(mail_from, rcpt_to.iter().cloned())
                 .create_id()
                 .ok_or_else(|| anyhow!("email submission was built without a creation id"))?;
 
@@ -1217,8 +1221,9 @@ impl JmapInner {
         let trace = debug_logging::request(
             "EmailSubmission/set",
             format_args!(
-                "create emailId={draft_id} identityId={} onSuccessUpdateEmail mailboxIds=[{}] keywords=[{}]",
+                "create emailId={draft_id} identityId={} rcptTo={} onSuccessUpdateEmail mailboxIds=[{}] keywords=[{}]",
                 self.identity.id,
+                rcpt_to.len(),
                 sent_id.as_deref().unwrap_or("unchanged"),
                 SENT_KEYWORDS.join(" "),
             ),
@@ -2673,6 +2678,24 @@ fn flags_changed(before: &Message, after: &Message) -> bool {
         || before.labels != after.labels
 }
 
+/// Who `email` is from and everyone it goes to -- To, Cc and Bcc, each address
+/// once -- for the envelope of its submission.
+fn envelope_addresses(email: &LettreEmail) -> Result<(String, Vec<String>)> {
+    let envelope = email.envelope();
+    let from = envelope
+        .from()
+        .ok_or_else(|| anyhow!("the message has no sender"))?
+        .to_string();
+    let mut recipients: Vec<String> = Vec::new();
+    for address in envelope.to() {
+        let address = address.to_string();
+        if !recipients.contains(&address) {
+            recipients.push(address);
+        }
+    }
+    Ok((from, recipients))
+}
+
 /// Describe what the copy of a sent message should look like once delivery has
 /// been accepted: filed under Sent, read, and no longer a draft.
 ///
@@ -3125,6 +3148,16 @@ mod tests {
         requests: usize,
         refused_sessions: usize,
     ) -> (u16, std::thread::JoinHandle<Vec<SeenRequest>>) {
+        fake_jmap_server_with(requests, refused_sessions, |_, _| None)
+    }
+
+    /// [`fake_jmap_server`] with more to say: `answer` gets the request line
+    /// and body of every request, and what it returns is sent as it is.
+    fn fake_jmap_server_with(
+        requests: usize,
+        refused_sessions: usize,
+        mut answer: impl FnMut(&str, &str) -> Option<String> + Send + 'static,
+    ) -> (u16, std::thread::JoinHandle<Vec<SeenRequest>>) {
         use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
         use std::time::Instant;
 
@@ -3187,9 +3220,11 @@ mod tests {
                     && sessions_refused < refused_sessions;
                 let payload = if refused {
                     sessions_refused += 1;
-                    serde_json::Value::Null
+                    String::new()
+                } else if let Some(payload) = answer(&line, &body) {
+                    payload
                 } else if line.starts_with("GET /.well-known/jmap ") {
-                    fake_session(&base)
+                    fake_session(&base).to_string()
                 } else if line.starts_with("POST /token ") {
                     tokens_issued += 1;
                     serde_json::json!({
@@ -3197,6 +3232,7 @@ mod tests {
                         "refresh_token": format!("refresh-{tokens_issued}"),
                         "expires_in": 1
                     })
+                    .to_string()
                 } else {
                     let method = ["Mailbox/get", "Identity/get"]
                         .into_iter()
@@ -3227,8 +3263,8 @@ mod tests {
                         "sessionState": "session-1",
                         "methodResponses": [answer]
                     })
-                }
-                .to_string();
+                    .to_string()
+                };
 
                 let response = if refused {
                     "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -3253,6 +3289,129 @@ mod tests {
         });
 
         (port, server)
+    }
+
+    /// An account on the fake server at `port`.
+    fn backend_at(port: u16) -> JmapBackend {
+        JmapBackend::new(JmapConfig {
+            base_url: format!("http://127.0.0.1:{port}"),
+            auth: bearer_auth(),
+            trusted_hosts: Vec::new(),
+            username: "rob@example.com".to_string(),
+        })
+        .expect("the backend to be constructed")
+    }
+
+    /// A response carrying `answers`, each a method name and its arguments.
+    fn method_responses(answers: &[(&str, serde_json::Value)]) -> String {
+        let answers: Vec<_> = answers
+            .iter()
+            .map(|(method, arguments)| serde_json::json!([method, arguments, "s0"]))
+            .collect();
+        serde_json::json!({ "sessionState": "session-1", "methodResponses": answers }).to_string()
+    }
+
+    /// The account's Drafts and Sent, as `Mailbox/get` lists them.
+    fn drafts_and_sent() -> String {
+        method_responses(&[(
+            "Mailbox/get",
+            serde_json::json!({
+                "accountId": "u1",
+                "state": "1",
+                "list": [
+                    {"id": "drafts", "name": "Drafts", "role": "drafts"},
+                    {"id": "sent", "name": "Sent", "role": "sent"},
+                ],
+                "notFound": []
+            }),
+        )])
+    }
+
+    /// What the server says to an upload and to the import behind it.
+    fn accept_import(line: &str, body: &str, id: &str) -> Option<String> {
+        if line.starts_with("POST /upload") {
+            return Some(
+                serde_json::json!({
+                    "accountId": "u1", "blobId": "B1", "type": "message/rfc822", "size": 1
+                })
+                .to_string(),
+            );
+        }
+        body.contains("\"Email/import\"").then(|| {
+            method_responses(&[(
+                "Email/import",
+                serde_json::json!({
+                    "accountId": "u1", "newState": "2", "created": {"i0": {"id": id}}
+                }),
+            )])
+        })
+    }
+
+    fn outgoing(to: &[&str], cc: &[&str], bcc: &[&str]) -> OutgoingMessage {
+        let owned = |list: &[&str]| list.iter().map(|entry| entry.to_string()).collect();
+        OutgoingMessage {
+            to: owned(to),
+            cc: owned(cc),
+            bcc: owned(bcc),
+            subject: "Subject".to_string(),
+            text_body: "Text".to_string(),
+            ..Default::default()
+        }
+    }
+
+    /// The Bcc header is gone from what is sent, so the envelope is the only
+    /// place left that can name those recipients to the server.
+    #[test]
+    fn every_recipient_is_in_the_envelope_and_bcc_stays_out_of_the_message() {
+        let (port, server) = fake_jmap_server_with(6, 0, |line, body| {
+            if body.contains("\"Mailbox/get\"") {
+                return Some(drafts_and_sent());
+            }
+            if body.contains("\"EmailSubmission/set\"") {
+                return Some(method_responses(&[(
+                    "EmailSubmission/set",
+                    serde_json::json!({
+                        "accountId": "u1", "newState": "2", "created": {"c0": {"id": "S1"}}
+                    }),
+                )]));
+            }
+            accept_import(line, body, "M1")
+        });
+
+        backend_at(port)
+            .send_message(outgoing(
+                &["Ada <ada@example.com>"],
+                &["bob@example.com", "ada@example.com"],
+                &["Boss <boss@example.com>"],
+            ))
+            .expect("the message to be sent");
+        let seen = server.join().expect("the server thread to finish");
+
+        let upload = seen
+            .iter()
+            .find(|request| request.line.starts_with("POST /upload"))
+            .expect("the message to be uploaded");
+        assert!(upload.body.contains("ada@example.com"));
+        assert!(!upload.body.contains("boss@example.com"), "{}", upload.body);
+
+        let submission = seen
+            .iter()
+            .find(|request| request.body.contains("EmailSubmission/set"))
+            .expect("the message to be submitted");
+        let submission: serde_json::Value =
+            serde_json::from_str(&submission.body).expect("a JSON request");
+        let envelope = &submission["methodCalls"][0][1]["create"]["c0"]["envelope"];
+        assert_eq!(envelope["mailFrom"]["email"], "rob@example.com");
+        let recipients: Vec<_> = envelope["rcptTo"]
+            .as_array()
+            .expect("a list of recipients")
+            .iter()
+            .map(|address| address["email"].as_str().expect("an address"))
+            .collect();
+        assert_eq!(
+            recipients,
+            ["ada@example.com", "bob@example.com", "boss@example.com"]
+        );
     }
 
     /// Before connecting there is only the configured address to go by; after,
