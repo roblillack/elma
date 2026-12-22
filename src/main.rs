@@ -21,7 +21,13 @@ use crate::terminal::ThemePreference;
 use anyhow::{Context, Result, anyhow};
 use crossterm::event::{self, Event};
 use serde::Deserialize;
-use std::{fs, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    fs,
+    path::PathBuf,
+    process::{Command, Stdio},
+    sync::Arc,
+    time::Duration,
+};
 
 const TICK_RATE: Duration = Duration::from_millis(100);
 
@@ -318,9 +324,13 @@ fn build_account_from_config(mut config: AccountConfig, index: usize) -> Result<
                 .email
                 .or(config.username)
                 .ok_or_else(|| anyhow!("accounts[{index}].email missing for Gmail backend"))?;
-            let password = config
-                .password
-                .ok_or_else(|| anyhow!("accounts[{index}].password missing for Gmail backend"))?;
+            let password = Secret::new(
+                config.password,
+                config.password_command,
+                format!("accounts[{index}].password"),
+            )?
+            .ok_or_else(|| anyhow!("accounts[{index}].password missing for Gmail backend"))?
+            .reveal()?;
             let backend = GmailBackend::new(&username, password)
                 .with_context(|| format!("failed to initialize Gmail backend for {username}"))?;
             let name = config.name.unwrap_or(username);
@@ -356,6 +366,92 @@ struct JmapSetup {
     config: JmapConfig,
 }
 
+/// A password or token as the configuration gives it: written out, or as a
+/// command that prints it.
+enum Secret {
+    Value(String),
+    Command {
+        command: String,
+        /// The setting the command comes from, for a message about it.
+        setting: String,
+    },
+}
+
+impl Secret {
+    /// What an entry says about `setting`, which is one or the other: with
+    /// both, there is no telling which one is out of date.
+    fn new(
+        value: Option<String>,
+        command: Option<String>,
+        setting: String,
+    ) -> Result<Option<Self>> {
+        match (value, command) {
+            (Some(_), Some(_)) => Err(anyhow!(
+                "{setting} and {setting}_command are both set; remove one of them"
+            )),
+            (Some(value), None) => Ok(Some(Self::Value(value))),
+            (None, Some(command)) => Ok(Some(Self::Command {
+                command,
+                setting: format!("{setting}_command"),
+            })),
+            (None, None) => Ok(None),
+        }
+    }
+
+    /// The secret itself, running the command if there is one.
+    ///
+    /// That is the first line the command prints, as password managers keep
+    /// notes below the password.  The command has the terminal to itself --
+    /// this runs before the interface comes up -- so it can ask for a master
+    /// password.  Its output stays out of every error.
+    fn reveal(self) -> Result<String> {
+        let (command, setting) = match self {
+            Self::Value(value) => return Ok(value),
+            Self::Command { command, setting } => (command, setting),
+        };
+
+        let output = shell_command(&command)
+            .stdin(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .output()
+            .with_context(|| format!("{setting} could not be run"))?;
+        if !output.status.success() {
+            return Err(anyhow!("{setting} failed: {}", output.status));
+        }
+        let printed = String::from_utf8(output.stdout)
+            .map_err(|_| anyhow!("{setting} printed something that is not UTF-8"))?;
+        match printed.lines().next() {
+            Some(secret) if !secret.is_empty() => Ok(secret.to_string()),
+            _ => Err(anyhow!("{setting} printed nothing on its first line")),
+        }
+    }
+}
+
+/// `command`, to be run by the system's shell, so that it can hold a pipe or
+/// a variable.
+#[cfg(not(windows))]
+fn shell_command(command: &str) -> Command {
+    let mut shell = Command::new("sh");
+    shell.arg("-c").arg(command);
+    shell
+}
+
+/// `command`, to be run by the system's shell, so that it can hold a pipe or
+/// a variable.
+///
+/// `cmd` does not undo the escaping Rust applies to arguments.  It is given
+/// the command as written, in the pair of quotes `/S` makes it strip.
+#[cfg(windows)]
+fn shell_command(command: &str) -> Command {
+    use std::os::windows::process::CommandExt;
+
+    let mut shell = Command::new("cmd");
+    shell
+        .args(["/D", "/S", "/C"])
+        .raw_arg(format!("\"{command}\""));
+    shell
+}
+
 /// Which credential an account signs in with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AuthKind {
@@ -386,8 +482,10 @@ fn auth_kind(config: &AccountConfig, index: usize) -> Result<AuthKind> {
             "accounts[{index}].auth: unknown value '{other}' (expected \"oauth\", \"password\" \
              or \"token\")"
         )),
-        None if config.token.is_some() => Ok(AuthKind::Token),
-        None if config.password.is_some() => Ok(AuthKind::Password),
+        None if config.token.is_some() || config.token_command.is_some() => Ok(AuthKind::Token),
+        None if config.password.is_some() || config.password_command.is_some() => {
+            Ok(AuthKind::Password)
+        }
         None => Ok(AuthKind::OAuth),
     }
 }
@@ -438,15 +536,21 @@ fn jmap_setup_from_config(config: &mut AccountConfig, index: usize) -> Result<Jm
             )))
         }
         AuthKind::Token => JmapAuth::Bearer {
-            token: config
-                .token
-                .take()
-                .ok_or_else(|| anyhow!("accounts[{index}].token missing for a token sign-in"))?,
+            token: Secret::new(
+                config.token.take(),
+                config.token_command.take(),
+                format!("accounts[{index}].token"),
+            )?
+            .ok_or_else(|| anyhow!("accounts[{index}].token missing for a token sign-in"))?
+            .reveal()?,
         },
         AuthKind::Password => {
-            let password = config.password.take().ok_or_else(|| {
-                anyhow!("accounts[{index}].password missing for a password sign-in")
-            })?;
+            let password = Secret::new(
+                config.password.take(),
+                config.password_command.take(),
+                format!("accounts[{index}].password"),
+            )?
+            .ok_or_else(|| anyhow!("accounts[{index}].password missing for a password sign-in"))?;
             // FastMail's app-specific passwords cover IMAP, POP, SMTP, CalDAV and
             // CardDAV, but not JMAP: every JMAP endpoint answers a Basic header
             // with `401 Invalid Authorization header, not bearer` before it ever
@@ -459,7 +563,7 @@ fn jmap_setup_from_config(config: &mut AccountConfig, index: usize) -> Result<Jm
                 return Err(anyhow!(
                     "accounts[{index}]: {base_url} is FastMail's JMAP API, which does not accept \
                      passwords -- app-specific passwords work for IMAP, POP, SMTP, CalDAV and \
-                     CardDAV, but not for JMAP. Drop `password` and run `elma --login {label}` to \
+                     CardDAV, but not for JMAP. Drop the password and run `elma --login {label}` to \
                      sign in through the browser, or create an API token with the \"Mail\" scope \
                      under Settings -> Privacy & Security -> Manage API tokens and configure it \
                      as `token = \"...\"`."
@@ -467,7 +571,7 @@ fn jmap_setup_from_config(config: &mut AccountConfig, index: usize) -> Result<Jm
             }
             JmapAuth::Basic {
                 username: username.clone(),
-                password,
+                password: password.reveal()?,
             }
         }
     };
@@ -771,8 +875,12 @@ struct AccountConfig {
     backend: String,
     email: Option<String>,
     password: Option<String>,
+    /// A command that prints the password, instead of the password itself.
+    password_command: Option<String>,
     username: Option<String>,
     token: Option<String>,
+    /// A command that prints the token, instead of the token itself.
+    token_command: Option<String>,
     url: Option<String>,
     /// Which credential to use: `"oauth"`, `"password"` or `"token"`.  Left out,
     /// the entry's own contents decide -- see [`auth_kind`].
@@ -785,7 +893,8 @@ struct AccountConfig {
 
 /// Written out by hand rather than derived, so that formatting an account --
 /// in an error context, a panic message, a debug print -- cannot spill the
-/// password or token it carries.
+/// password or token it carries.  The commands are left out for the same
+/// reason: nothing keeps a secret from being written into one.
 impl std::fmt::Debug for AccountConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AccountConfig")
@@ -793,8 +902,13 @@ impl std::fmt::Debug for AccountConfig {
             .field("backend", &self.backend)
             .field("email", &self.email)
             .field("password", &self.password.as_ref().map(|_| "***"))
+            .field(
+                "password_command",
+                &self.password_command.as_ref().map(|_| "***"),
+            )
             .field("username", &self.username)
             .field("token", &self.token.as_ref().map(|_| "***"))
+            .field("token_command", &self.token_command.as_ref().map(|_| "***"))
             .field("url", &self.url)
             .field("auth", &self.auth)
             .field("scopes", &self.scopes)
@@ -1056,6 +1170,81 @@ mod tests {
 
         assert_eq!(format!("{:?}", setup.config.auth), "Bearer");
         assert_eq!(setup.config.base_url, DEFAULT_JMAP_SESSION_URL);
+    }
+
+    fn reveal(command: &str) -> Result<String> {
+        Secret::new(None, Some(command.to_string()), "password".to_string())?
+            .expect("a command is a credential")
+            .reveal()
+    }
+
+    #[test]
+    fn a_command_supplies_the_credential() {
+        assert_eq!(reveal("echo s3cret").unwrap(), "s3cret");
+        assert_eq!(
+            reveal("echo s3cret&& echo url: example.com").unwrap(),
+            "s3cret",
+            "only the first line is the password"
+        );
+    }
+
+    #[test]
+    fn a_command_that_supplies_nothing_is_an_error() {
+        let failed = reveal("echo s3cret&& exit 3").expect_err("the command failed");
+        assert!(
+            failed.to_string().starts_with("password_command failed"),
+            "{failed}"
+        );
+        assert!(!format!("{failed:?}").contains("s3cret"), "{failed:?}");
+
+        let silent = reveal("exit 0").expect_err("the command printed nothing");
+        assert!(silent.to_string().contains("printed nothing"), "{silent}");
+    }
+
+    #[test]
+    fn a_credential_and_its_command_exclude_each_other() {
+        let error = jmap_setup(
+            r#"
+            [[accounts]]
+            backend = "jmap"
+            username = "rob@example.com"
+            token = "an-api-token"
+            token_command = "echo an-api-token"
+            "#,
+        )
+        .expect_err("one of the two would be ignored");
+        assert!(
+            error.to_string().contains("accounts[0].token_command"),
+            "{error}"
+        );
+    }
+
+    /// The command decides how the account signs in, as the credential itself
+    /// would.
+    #[test]
+    fn jmap_signs_in_with_what_a_command_prints() {
+        for (setting, expected) in [
+            ("token_command", "Bearer"),
+            (
+                "password_command",
+                r#"Basic { username: "rob@example.com" }"#,
+            ),
+        ] {
+            let setup = jmap_setup(&format!(
+                "[[accounts]]\nbackend = \"jmap\"\nusername = \"rob@example.com\"\n\
+                 url = \"https://mail.example.com\"\n{setting} = \"echo s3cret\"\n"
+            ))
+            .expect("the command supplies the credential");
+            assert_eq!(format!("{:?}", setup.config.auth), expected);
+            let (JmapAuth::Bearer { token: secret }
+            | JmapAuth::Basic {
+                password: secret, ..
+            }) = setup.config.auth
+            else {
+                panic!("{setting} should not sign in through the browser");
+            };
+            assert_eq!(secret, "s3cret");
+        }
     }
 
     #[test]
