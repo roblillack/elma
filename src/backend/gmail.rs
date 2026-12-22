@@ -18,7 +18,7 @@ use anyhow::{Context, Result, anyhow};
 use async_imap::{
     Session,
     extensions::idle::{Handle as IdleHandle, IdleResponse},
-    types::{Flag, UnsolicitedResponse},
+    types::{Flag, Mailbox as SelectedMailbox, UnsolicitedResponse},
 };
 use futures::TryStreamExt;
 use imap_proto::{
@@ -33,6 +33,7 @@ use mailparse;
 use rustls_platform_verifier::ConfigVerifierExt;
 use std::{
     collections::{BTreeMap, HashMap},
+    pin::Pin,
     str,
     sync::{
         Arc, Mutex, OnceLock,
@@ -759,6 +760,32 @@ struct SharedState {
     seq_to_id: BTreeMap<u32, MessageId>,
     uid_to_id: HashMap<u32, MessageId>,
     expected_exists: u32,
+    /// The mailbox all of this is about, once its first messages are in.
+    /// `None` while one is being opened, when there is nothing to reconcile.
+    mailbox: Option<MailboxKind>,
+    /// The `UIDVALIDITY` the UIDs were handed out under.
+    uid_validity: Option<u32>,
+    /// Set when a changed mailbox has left older messages to load, for the
+    /// next IDLE to start a backfill.
+    backfill_due: bool,
+}
+
+/// What [`SharedState::reconcile`] found to have changed.
+#[derive(Debug, Default, PartialEq)]
+struct Reconciled {
+    /// The messages that are gone.
+    removed: Vec<MessageId>,
+    /// Whether any message left has a different sequence number now.
+    renumbered: bool,
+}
+
+/// A session with the current mailbox open, and how that mailbox compares to
+/// what was known of it.
+struct OpenedSession {
+    session: AsyncSession,
+    /// Its UIDs by sequence number, unless there was nothing to compare.
+    uids: Option<Vec<u32>>,
+    renumbered: bool,
 }
 
 /// Metadata we retain for every message Gmail reports.
@@ -862,7 +889,6 @@ impl MailBackend for GmailBackend {
         let (sender, receiver) = mpsc::channel();
 
         let snapshot = self.inner.runtime.block_on(async {
-            self.inner.ensure_connected().await?;
             // Held while the new folder is opened and cached, so an action
             // still queued from the old folder runs either before the switch or
             // after it, never halfway through.  Taken before IDLE is paused:
@@ -870,6 +896,12 @@ impl MailBackend for GmailBackend {
             let _actions = self.inner.action_lock.lock().await;
             self.inner.stop_backfill_task().await;
             self.inner.pause_idle().await?;
+            // The old folder's list is about to be replaced, so a new
+            // connection need not bring it up to date.
+            self.inner.state.lock().await.mailbox = None;
+            // Only now: while IDLE runs it has the session, and connecting
+            // would open a second one next to it.
+            self.inner.ensure_connected().await?;
 
             // Install the new event sender only after the old backfill and idle
             // tasks have fully stopped, so their final events go to the old
@@ -878,8 +910,9 @@ impl MailBackend for GmailBackend {
                 let mut guard = self.inner.events.lock().unwrap();
                 *guard = Some(sender);
             }
-            let exists = self.inner.select_mailbox(mailbox).await?;
-            let messages = self.inner.refresh_selected_mailbox(exists).await?;
+            let selected = self.inner.select_mailbox(mailbox).await?;
+            let exists = selected.exists;
+            let messages = self.inner.refresh_selected_mailbox(&selected).await?;
             // Backfill first: when it has work it claims the session, and
             // `start_idle_loop` then declines rather than starting an IDLE the
             // backfill would immediately have to stop.
@@ -1039,8 +1072,80 @@ impl GmailInner {
         // had no mailbox open yet, which Gmail answers with "BAD … not allowed
         // now".  A session that fails on the way is dropped rather than kept
         // half ready; the next caller dials afresh.
-        *guard = Some(self.open_session().await?);
+        let OpenedSession {
+            mut session, uids, ..
+        } = self.open_session().await?;
+        if let Some(uids) = uids {
+            let missed = self
+                .drain_exists(&mut session, Some(uids.len() as u32))
+                .await;
+            tolerate("fetching mail missed while disconnected", missed)?;
+        }
+        *guard = Some(session);
         Ok(())
+    }
+
+    /// Bring the cached list in line with the open mailbox, which may have
+    /// changed in any way since the list was last known to be right.
+    ///
+    /// Messages that are gone are reported as deleted, and the rest take the
+    /// sequence numbers the server counts them by now.  New messages are left
+    /// to the caller to fetch, with [`Self::drain_exists`] and the length of
+    /// the returned list, which is every UID in the mailbox in order.
+    async fn reconcile(
+        &self,
+        session: &mut AsyncSession,
+        selected: &SelectedMailbox,
+    ) -> Result<Option<(Vec<u32>, Reconciled)>> {
+        let open = *self.current_mailbox.lock().await;
+        if self.state.lock().await.mailbox != Some(open) {
+            return Ok(None);
+        }
+
+        let mut uids: Vec<u32> = if selected.exists == 0 {
+            Vec::new()
+        } else {
+            let found = bounded(session.uid_search("ALL"))
+                .await
+                .context("listing the messages in the mailbox")?;
+            if found.is_empty() {
+                return Err(anyhow!("the server lists no messages in {open}"));
+            }
+            found.into_iter().collect()
+        };
+        // Within a mailbox UIDs and sequence numbers ascend together (RFC 3501
+        // section 2.3.1.1), so sorting puts each at its sequence number.
+        uids.sort_unstable();
+
+        let (reconciled, recent) = {
+            let mut state = self.state.lock().await;
+            let reconciled = state.reconcile(&uids, selected.uid_validity);
+            let end = state.expected_exists();
+            let known = state.messages.len() as u32;
+            let start = end + 1 - known.min(INITIAL_FETCH_LIMIT).min(end);
+            (reconciled, (known > 0).then_some((start, end)))
+        };
+        log_backend_event(
+            "BACKEND",
+            &format!(
+                "reconciled {open}: {} messages, {} removed",
+                uids.len(),
+                reconciled.removed.len()
+            ),
+        );
+        for id in &reconciled.removed {
+            self.emit_event(BackendEvent::MessageDeleted(*id));
+        }
+
+        // Flags and labels as well, for the messages most likely to be looked
+        // at.
+        if let Some((start, end)) = recent {
+            let command = format!("FETCH {start}:{end} (UID FLAGS X-GM-LABELS)");
+            let refreshed = self.fetch_gmail_labels_command(session, &command).await;
+            tolerate("refreshing flags", refreshed.map(|_| ()))?;
+        }
+
+        Ok(Some((uids, reconciled)))
     }
 
     /// An encrypted connection to Gmail, with nothing said on it yet.
@@ -1066,7 +1171,9 @@ impl GmailInner {
 
     /// Dial Gmail, log in, and open the current mailbox: a session ready for
     /// UID commands, which nobody else has seen yet.
-    async fn open_session(&self) -> Result<AsyncSession> {
+    ///
+    /// The cached list is brought up to date on the way, except for new mail.
+    async fn open_session(&self) -> Result<OpenedSession> {
         // Registered before the connection exists, so the debug log can scrub
         // the password out of everything it writes -- whichever way the
         // protocol, or a future version of async-imap, happens to frame it.
@@ -1096,11 +1203,19 @@ impl GmailInner {
         // rejects UID MOVE / UID STORE.
         let mailbox = *self.current_mailbox.lock().await;
         let name = self.mailbox_name(mailbox).await?;
-        bounded(session.select(&name))
+        let selected = bounded(session.select(&name))
             .await
             .with_context(|| format!("selecting mailbox {name}"))?;
 
-        Ok(session)
+        let (uids, renumbered) = match self.reconcile(&mut session, &selected).await? {
+            Some((uids, reconciled)) => (Some(uids), reconciled.renumbered),
+            None => (None, false),
+        };
+        Ok(OpenedSession {
+            session,
+            uids,
+            renumbered,
+        })
     }
 
     async fn stop_backfill_task(&self) {
@@ -1117,6 +1232,13 @@ impl GmailInner {
         if let Some(handle) = handle {
             let _ = handle.await;
         }
+    }
+
+    /// [`Self::start_backfill_if_needed`] for the IDLE task, which the backfill
+    /// in turn starts: with a boxed future, their types do not contain each
+    /// other.
+    fn resume_backfill(self: &Arc<Self>) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
+        Box::pin(self.start_backfill_if_needed())
     }
 
     async fn start_backfill_if_needed(self: &Arc<Self>) -> Result<()> {
@@ -1396,7 +1518,7 @@ impl GmailInner {
     }
 
     /// Select the given mailbox so subsequent fetches operate on the right context.
-    async fn select_mailbox(&self, mailbox: MailboxKind) -> Result<u32> {
+    async fn select_mailbox(&self, mailbox: MailboxKind) -> Result<SelectedMailbox> {
         let name = self.mailbox_name(mailbox).await?;
         let mut guard = self.session.lock().await;
         let session = guard
@@ -1409,13 +1531,18 @@ impl GmailInner {
         // sees the folder that is actually open -- even if fetching its
         // contents goes on to fail.
         *self.current_mailbox.lock().await = mailbox;
-        Ok(mailbox_info.exists)
+        Ok(mailbox_info)
     }
 
     /// Refresh the cached state for the currently selected mailbox.
-    async fn refresh_selected_mailbox(&self, exists: u32) -> Result<Vec<Message>> {
+    async fn refresh_selected_mailbox(&self, selected: &SelectedMailbox) -> Result<Vec<Message>> {
+        let exists = selected.exists;
         let mut messages = Vec::new();
-        let mut new_state = SharedState::default();
+        let mut new_state = SharedState {
+            mailbox: Some(*self.current_mailbox.lock().await),
+            uid_validity: selected.uid_validity,
+            ..SharedState::default()
+        };
         new_state.set_expected_exists(exists);
 
         if exists == 0 {
@@ -1524,7 +1651,10 @@ impl GmailInner {
             // parser belongs to the first message that did not arrive.
             let Some(broken) = first_missing_seq(&collected, next, end) else {
                 // Everything arrived; what failed came after the last message.
-                *session = self.open_session().await.context("reconnecting")?;
+                highest_exists = max_exists(
+                    highest_exists,
+                    self.replace_session(session, &collected).await?,
+                );
                 break;
             };
             log_backend_event(
@@ -1534,10 +1664,10 @@ impl GmailInner {
                 ),
             );
 
-            *session = self
-                .open_session()
-                .await
-                .context("reconnecting after an unparseable FETCH response")?;
+            highest_exists = max_exists(
+                highest_exists,
+                self.replace_session(session, &collected).await?,
+            );
             let exists = self
                 .fetch_messages(
                     session,
@@ -1554,6 +1684,36 @@ impl GmailInner {
 
         collected.sort_by_key(|stored| stored.seq);
         Ok((collected, highest_exists))
+    }
+
+    /// Put a fresh session in the place of one an unparseable response broke,
+    /// in the middle of fetching a range of sequence numbers.  Returns how many
+    /// messages the mailbox has, if that is known.
+    ///
+    /// Should the mailbox have changed so that the numbers no longer mean what
+    /// they did, the range is given up on as if the connection had been lost:
+    /// the caller then works out a new one.
+    async fn replace_session(
+        &self,
+        session: &mut AsyncSession,
+        collected: &[StoredMessage],
+    ) -> Result<Option<u32>> {
+        let opened = self
+            .open_session()
+            .await
+            .context("reconnecting after an unparseable FETCH response")?;
+        *session = opened.session;
+        let Some(uids) = opened.uids else {
+            return Ok(None);
+        };
+        let moved = |stored: &StoredMessage| {
+            uids.get((stored.seq as usize).wrapping_sub(1)) != Some(&stored.uid)
+        };
+        if opened.renumbered || collected.iter().any(moved) {
+            return Err(anyhow::Error::from(ConnectionLost)
+                .context("the mailbox changed while its messages were being fetched"));
+        }
+        Ok(Some(uids.len() as u32))
     }
 
     /// Issue one FETCH for `start..=end` with `query` and add each message it
@@ -2011,6 +2171,14 @@ impl GmailInner {
                 continue;
             }
 
+            // Reconnecting may have found a mailbox to load from scratch.  The
+            // backfill stops this task and starts another when it is through.
+            if std::mem::take(&mut self.state.lock().await.backfill_due)
+                && let Err(err) = self.resume_backfill().await
+            {
+                log_backend_event("BACKEND", &format!("backfill not started: {err:?}"));
+            }
+
             let session = {
                 let mut guard = self.session.lock().await;
                 guard.take()
@@ -2366,6 +2534,11 @@ impl GmailInner {
                 state.insert(stored);
                 to_emit.push(message);
             }
+            // A session replaced on the way has set the count back to what was
+            // in the list before these.
+            let newest = state.seq_to_id.keys().next_back().copied().unwrap_or(0);
+            let expected = state.expected_exists().max(newest);
+            state.set_expected_exists(expected);
         }
 
         for message in to_emit {
@@ -2540,13 +2713,26 @@ impl GmailInner {
         while session.unsolicited_responses.try_recv().is_ok() {}
 
         match bounded(session.select(&open_name)).await {
-            // Mail may have arrived while the other folder was open.
+            // Messages may have come and gone while the other folder was open.
+            // Without its list in order the session is no good.
             Ok(mailbox) => {
-                if let Err(err) = self.drain_exists(session, Some(mailbox.exists)).await {
-                    log_backend_event("BACKEND", &format!("EXISTS handling failed: {err:?}"));
-                    if is_connection_lost(&err) {
-                        *guard = None;
-                    }
+                let caught_up = async {
+                    let count = match self.reconcile(session, &mailbox).await? {
+                        Some((uids, _)) => uids.len() as u32,
+                        None => mailbox.exists,
+                    };
+                    tolerate(
+                        "EXISTS handling",
+                        self.drain_exists(session, Some(count)).await,
+                    )
+                }
+                .await;
+                if let Err(err) = caught_up {
+                    log_backend_event(
+                        "BACKEND",
+                        &format!("catching up with {open_name} failed: {err:?}"),
+                    );
+                    *guard = None;
                 }
             }
             // Kept, the session would carry on in the wrong folder.  Without
@@ -2744,6 +2930,57 @@ impl SharedState {
             self.expected_exists -= 1;
         }
         self.remove_by_seq(seq)
+    }
+
+    /// Match the cache against `uids`, every UID in the mailbox in the order of
+    /// their sequence numbers.
+    ///
+    /// Afterwards `expected_exists` counts the messages up to where unknown new
+    /// ones begin, so that going on from there fetches exactly those.
+    fn reconcile(&mut self, uids: &[u32], uid_validity: Option<u32>) -> Reconciled {
+        // Under a new UIDVALIDITY the old UIDs say nothing: one that is in use
+        // again belongs to some other message.
+        let reset =
+            matches!((self.uid_validity, uid_validity), (Some(old), Some(new)) if old != new);
+        self.uid_validity = uid_validity.or(self.uid_validity);
+
+        let newest_known = if reset {
+            0
+        } else {
+            self.uid_to_id.keys().max().copied().unwrap_or(0)
+        };
+        let known = std::mem::take(&mut self.seq_to_id);
+        let mut result = Reconciled::default();
+        for (old_seq, id) in known {
+            let Some(stored) = self.messages.get_mut(&id) else {
+                continue;
+            };
+            match uids.binary_search(&stored.uid) {
+                Ok(index) if !reset => {
+                    let seq = index as u32 + 1;
+                    result.renumbered |= seq != old_seq;
+                    stored.seq = seq;
+                    stored.message.seq = seq;
+                    self.seq_to_id.insert(seq, id);
+                }
+                _ => {
+                    self.uid_to_id.remove(&stored.uid);
+                    self.messages.remove(&id);
+                    result.removed.push(id);
+                }
+            }
+        }
+
+        let count = uids.len();
+        let mut unseen = count - uids.partition_point(|uid| *uid <= newest_known);
+        if self.messages.is_empty() && count > 0 {
+            // Nothing left to work backwards from: start over with the latest,
+            // the way the mailbox is loaded when it is opened.
+            unseen = count.min(INITIAL_FETCH_LIMIT as usize);
+            self.backfill_due = unseen < count;
+        }
+        self.set_expected_exists((count - unseen) as u32);
+        result
     }
 
     fn insert(&mut self, mut stored: StoredMessage) {
@@ -3557,8 +3794,25 @@ mod fake_server {
             }
         }
 
+        /// Wait until the client has nothing left to do but listen.
+        pub(super) fn wait_for_idle(&self) {
+            for _ in 0..1000 {
+                if self
+                    .account()
+                    .commands
+                    .last()
+                    .is_some_and(|last| last == "IDLE")
+                {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("the client never went idle");
+        }
+
         /// Answer one connection until either side has had enough.
         fn serve(&self, stream: TcpStream) -> Option<()> {
+            stream.set_nodelay(true).ok()?;
             let mut reader = BufReader::new(stream.try_clone().ok()?);
             let mut out = &stream;
             out.write_all(b"* OK ready\r\n").ok()?;
@@ -4482,6 +4736,7 @@ mod tests {
         let (backend, snapshot, _events) = open_inbox(&server);
         let id = snapshot.messages[0].id;
 
+        server.wait_for_idle();
         server.disconnect(|_| {});
         for _ in 0..2 {
             let content = backend.load_message(id).expect("the message to open");
@@ -4504,6 +4759,7 @@ mod tests {
         assert_eq!(wait_for(&events, new_uid), 7);
 
         // There is no server to ask.
+        server.wait_for_idle();
         server.disconnect(|account| account.refuse_logins = true);
         assert!(backend.load_message(id).is_err());
         {
@@ -4514,6 +4770,118 @@ mod tests {
         backend.load_message(id).expect("the message to open");
         server.account().uids.push(8);
         assert_eq!(wait_for(&events, new_uid), 8);
+    }
+
+    /// The seq and UID of every cached message, in order.
+    async fn cached(backend: &GmailBackend) -> Vec<(u32, u32)> {
+        let state = backend.inner.state.lock().await;
+        state
+            .seq_to_id
+            .iter()
+            .map(|(seq, id)| {
+                let stored = &state.messages[id];
+                assert_eq!((stored.seq, stored.message.seq), (*seq, *seq));
+                (*seq, stored.uid)
+            })
+            .collect()
+    }
+
+    /// The events that come in until the UID `last` is announced.
+    fn events_until(events: &Receiver<BackendEvent>, last: u32) -> Vec<String> {
+        let mut seen = Vec::new();
+        loop {
+            let (text, done) = wait_for(events, |event| match event {
+                BackendEvent::NewMessage(message) => {
+                    Some((format!("new {}", message.uid), message.uid == last))
+                }
+                BackendEvent::MessageDeleted(id) => Some((format!("gone {}", id as u32), false)),
+                BackendEvent::MessageFlagsChanged(message) => {
+                    Some((format!("{:?} {}", message.status, message.uid), false))
+                }
+                _ => None,
+            });
+            seen.push(text);
+            if done {
+                return seen;
+            }
+        }
+    }
+
+    /// What happened while the connection was down shows once it is back.
+    #[test]
+    fn a_reconnect_catches_up_with_the_mailbox() {
+        let server = FakeServer::start([5, 6, 7, 8]);
+        let (backend, _snapshot, events) = open_inbox(&server);
+
+        // Asleep: 5 and 7 are deleted, 6 is read, 9 and 10 arrive.
+        server.wait_for_idle();
+        server.disconnect(|account| {
+            account.uids = vec![6, 8, 9, 10];
+            account.seen = vec![6];
+        });
+
+        assert_eq!(
+            events_until(&events, 10),
+            ["gone 5", "gone 7", "Read 6", "new 9", "new 10"]
+        );
+        let cached = backend.inner.runtime.block_on(cached(&backend));
+        assert_eq!(cached, [(1, 6), (2, 8), (3, 9), (4, 10)]);
+
+        // And carries on from there.
+        server.account().uids.push(11);
+        assert_eq!(events_until(&events, 11), ["new 11"]);
+    }
+
+    /// The same number of messages as before is no sign of nothing having
+    /// happened.
+    #[test]
+    fn a_removal_and_an_arrival_do_not_cancel_out() {
+        let server = FakeServer::start([5, 6]);
+        let (_backend, _snapshot, events) = open_inbox(&server);
+
+        server.wait_for_idle();
+        server.disconnect(|account| account.uids = vec![6, 7]);
+        assert_eq!(events_until(&events, 7), ["gone 5", "new 7"]);
+    }
+
+    /// With a new UIDVALIDITY every message is another one, whatever its UID,
+    /// and the mailbox is loaded from scratch -- older messages included.
+    #[test]
+    fn a_new_uidvalidity_loads_the_mailbox_again() {
+        let server = FakeServer::start([1, 2]);
+        let (backend, _snapshot, events) = open_inbox(&server);
+
+        server.wait_for_idle();
+        server.disconnect(|account| {
+            account.uid_validity = 2;
+            account.uids = (1..=150).collect();
+        });
+        let first = events_until(&events, 150);
+        assert_eq!(first[..3], ["gone 1", "gone 2", "new 51"]);
+        let rest = events_until(&events, 50);
+        assert_eq!(rest.len(), 50);
+        let cached = backend.inner.runtime.block_on(cached(&backend));
+        assert_eq!(cached, (1..=150).map(|n| (n, n)).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn reconciling_an_unchanged_mailbox_changes_nothing() {
+        let mut state = SharedState::default();
+        for seq in 3..=5 {
+            state.insert(make_message(u64::from(seq), seq));
+        }
+        state.set_expected_exists(5);
+        let uids: Vec<u32> = (1..=5).collect();
+        assert_eq!(state.reconcile(&uids, Some(1)), Reconciled::default());
+        assert_eq!(state.expected_exists(), 5);
+        assert_eq!(state.next_backfill_range(100), Some((1, 2)));
+
+        // One of the two that were never loaded is gone.
+        let changes = state.reconcile(&uids[1..], Some(1));
+        assert!(changes.removed.is_empty());
+        assert!(changes.renumbered);
+        assert_eq!(state.expected_exists(), 4);
+        assert_eq!(state.next_backfill_range(100), Some((1, 1)));
     }
 
     #[test]
