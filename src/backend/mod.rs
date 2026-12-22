@@ -24,6 +24,7 @@ pub mod jmap;
 pub(crate) mod mime;
 pub mod mock;
 pub mod oauth;
+pub mod unavailable;
 
 /// Notifications that backends emit when something about the mailbox changes.
 ///

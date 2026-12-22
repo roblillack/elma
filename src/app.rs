@@ -2618,6 +2618,13 @@ impl App {
         Ok(app)
     }
 
+    /// Have the account at `index` on screen first.
+    pub fn start_with_account(&mut self, index: usize) {
+        if index < self.accounts.len() {
+            self.active_account = index;
+        }
+    }
+
     /// Say `notice` in the status line once the mailbox has loaded, until
     /// something else takes its place.
     pub fn set_startup_notice(&mut self, notice: String) {
