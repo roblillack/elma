@@ -5314,7 +5314,7 @@ impl App {
                 }
                 _ => {
                     compose.set_status(
-                        "Pasted text goes into the header fields; press Enter on the body to edit it in $EDITOR."
+                        "Pasted text goes into the header fields; press Enter on the body to edit it in your editor."
                             .to_string(),
                     );
                 }
@@ -5346,9 +5346,7 @@ impl App {
             None => return Ok(()),
         };
 
-        let editor_command = env::var("EDITOR")
-            .or_else(|_| env::var("VISUAL"))
-            .unwrap_or_else(|_| "vi".to_string());
+        let editor_command = editor_command(env::var("VISUAL").ok(), env::var("EDITOR").ok());
         let mut argv =
             shell_split(&editor_command).unwrap_or_else(|_| vec![editor_command.clone()]);
         if argv.is_empty() {
@@ -6713,6 +6711,17 @@ fn truncate_label(value: &str, max_chars: usize) -> String {
     let mut truncated: String = value.chars().take(max_chars.saturating_sub(1)).collect();
     truncated.push('…');
     truncated
+}
+
+/// The editor to hand a message to: `$VISUAL`, which by convention names the
+/// full-screen editor, then `$EDITOR`, then `vi`.  A variable set to nothing
+/// counts as unset.
+fn editor_command(visual: Option<String>, editor: Option<String>) -> String {
+    [visual, editor]
+        .into_iter()
+        .flatten()
+        .find(|command| !command.trim().is_empty())
+        .unwrap_or_else(|| "vi".to_string())
 }
 
 /// Append a warning to `base` when attachments could not be carried over.
@@ -8949,6 +8958,16 @@ mod tests {
         "\u{1b}[?1049h", // EnterAlternateScreen
         "\u{1b}[?2004h", // EnableBracketedPaste
     );
+
+    #[test]
+    fn visual_is_tried_before_editor() {
+        let set = |command: &str| Some(command.to_string());
+        assert_eq!(editor_command(set("nvim"), set("ed")), "nvim");
+        assert_eq!(editor_command(None, set("ed")), "ed");
+        assert_eq!(editor_command(set(""), set("ed")), "ed");
+        assert_eq!(editor_command(set("code --wait"), None), "code --wait");
+        assert_eq!(editor_command(None, None), "vi");
+    }
 
     /// Drive the editor helper the way [`App::edit_compose_body`] does.
     ///
