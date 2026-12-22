@@ -64,6 +64,24 @@ If no configuration is found the client falls back to the mock backend so you
 can continue exploring the UI without network access. New mock messages arrive
 every few seconds to keep the inbox active.
 
+### Credentials from a command
+
+A password or token does not have to be in the file. `password_command` and
+`token_command` name a command that prints it, such as a password manager's:
+
+```toml
+[[accounts]]
+name = "Private"
+backend = "gmail"
+email = "user@gmail.com"
+password_command = "pass show mail/gmail"
+```
+
+The command is run by `sh` (`cmd` on Windows) each time Elma starts, before the
+interface comes up, so it can ask for a passphrase. The first line it prints is
+the credential. If it fails or prints nothing, Elma says so and does not start.
+Each is used in place of `password` or `token`; setting both is an error.
+
 ### JMAP accounts
 
 A JMAP account signs in one of three ways, and reads its session object from
@@ -96,7 +114,8 @@ token = "api-token"
 
 Which one is used follows from what the entry contains: a `token` is sent as a
 bearer token, a `password` as HTTP Basic, and an entry with neither signs in
-through the browser. `auth = "oauth"`, `"password"` or `"token"` says so
+through the browser. `token_command` and `password_command` count as the
+credential they print. `auth = "oauth"`, `"password"` or `"token"` says so
 outright, for an entry that carries more than one.
 
 `url` may name either the session object itself or the host that serves
