@@ -1022,6 +1022,7 @@ fn fixture_contents() -> HashMap<MessageId, MessageContent> {
                     content_type: "text/plain".to_string(),
                     content: b"Invoice 2026-0342 is attached. Payment is due within 14 days."
                         .to_vec(),
+                    superseded: true,
                 },
                 MessageContentPart {
                     content_type: "text/html".to_string(),
@@ -1037,6 +1038,7 @@ fn fixture_contents() -> HashMap<MessageId, MessageContent> {
 <p>Kind regards,<br>Vendor Billing</p>
 </body></html>"#
                         .to_vec(),
+                    superseded: false,
                 },
             ],
             attachments: vec![
@@ -1077,6 +1079,7 @@ fn fixture_contents() -> HashMap<MessageId, MessageContent> {
                 MessageContentPart {
                     content_type: "text/plain".to_string(),
                     content: b"Looks good to me. One question about the changelog.".to_vec(),
+                    superseded: true,
                 },
                 MessageContentPart {
                     content_type: "text/html".to_string(),
@@ -1089,6 +1092,7 @@ fn fixture_contents() -> HashMap<MessageId, MessageContent> {
 <p>&mdash; Mira</p>
 </body></html>"#
                         .to_vec(),
+                    superseded: false,
                 },
             ],
             attachments: Vec::new(),
@@ -1104,12 +1108,14 @@ fn fixture_contents() -> HashMap<MessageId, MessageContent> {
                 MessageContentPart {
                     content_type: "text/plain".to_string(),
                     content: b"Thursday works for me. Shall we say half past twelve?".to_vec(),
+                    superseded: true,
                 },
                 MessageContentPart {
                     content_type: "text/html".to_string(),
                     content: br#"<html><body><p>Thursday works for me. Shall we say half past
 twelve?</p></body></html>"#
                         .to_vec(),
+                    superseded: false,
                 },
             ],
             attachments: Vec::new(),
@@ -1126,6 +1132,7 @@ twelve?</p></body></html>"#
                 content_type: "text/plain".to_string(),
                 content: b"Are you free for lunch on Thursday? There is a new place by the river."
                     .to_vec(),
+                superseded: false,
             }],
             attachments: Vec::new(),
             ..Default::default()

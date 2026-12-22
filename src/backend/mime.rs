@@ -158,6 +158,10 @@ impl Collector<'_> {
             return self.collect_encrypted(mail, depth);
         }
 
+        if mimetype == "multipart/alternative" {
+            return self.collect_alternative(mail, depth);
+        }
+
         if !mail.subparts.is_empty() {
             for sub in &mail.subparts {
                 self.collect(sub, depth + 1)?;
@@ -166,6 +170,46 @@ impl Collector<'_> {
         }
 
         self.collect_leaf(mail, depth == 0)
+    }
+
+    /// Collect every version of the text, and show the one HTML version if there
+    /// is one, else the last that can be read -- the sender puts them in order
+    /// of preference, plainest first.
+    ///
+    /// A version may be several parts itself: Apple Mail writes one as HTML, a
+    /// file and more HTML.  Those stay together.
+    fn collect_alternative(&mut self, mail: &ParsedMail<'_>, depth: usize) -> Result<()> {
+        let mut versions = Vec::new();
+        for sub in &mail.subparts {
+            let start = self.parts.len();
+            self.collect(sub, depth + 1)?;
+            versions.push(start..self.parts.len());
+        }
+
+        let rank = |range: &std::ops::Range<usize>| {
+            self.parts[range.clone()]
+                .iter()
+                .filter(|part| !part.superseded)
+                .map(
+                    |part| match part.content_type.to_ascii_lowercase().as_str() {
+                        "text/html" => 3,
+                        "text/plain" => 2,
+                        _ => 1,
+                    },
+                )
+                .max()
+                .unwrap_or(0)
+        };
+        // `max_by_key` settles a tie for the later one.
+        let shown = versions.iter().max_by_key(|range| rank(range)).cloned();
+        for version in versions {
+            if Some(&version) != shown.as_ref() {
+                for part in &mut self.parts[version] {
+                    part.superseded = true;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// RFC 3156 section 5: the first part is what was signed, byte for byte,
@@ -227,8 +271,7 @@ impl Collector<'_> {
                     content: format!(
                         "This message is encrypted with OpenPGP and could not be decrypted:\n\n{reason}\n"
                     )
-                    .into_bytes(),
-                });
+                    .into_bytes(), superseded: false });
                 // Kept so it can be saved and decrypted elsewhere.
                 self.attachments.push(MessageAttachment {
                     filename: Some("encrypted.asc".to_string()),
@@ -312,6 +355,7 @@ impl Collector<'_> {
             self.parts.push(MessageContentPart {
                 content_type,
                 content: data,
+                superseded: false,
             });
         }
         Ok(())

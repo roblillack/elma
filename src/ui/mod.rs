@@ -1995,32 +1995,31 @@ fn render_message_body(frame: &mut Frame<'_>, view: &MessageViewState, area: Rec
 
     lines.push(Line::raw(""));
 
-    if view.unformatted {
-        let rendered = view
-            .raw_html
-            .as_ref()
-            .cloned()
-            .or_else(|| plain_text(&view.content));
-        if let Some(raw) = rendered {
-            lines.extend(raw.lines().map(|line| Line::raw(line.to_string())));
+    if view.body.is_empty() {
+        lines.push(Line::raw(if view.unformatted {
+            "No raw content available."
         } else {
-            lines.push(Line::raw("No raw content available."));
+            "No viewable content for this message."
+        }));
+    }
+    for (index, section) in view.body.iter().enumerate() {
+        if index > 0 {
+            lines.push(Line::raw(""));
         }
-    } else if let Some(document) = &view.document {
-        match viewer::render_document(document, content_width) {
-            Ok(rendered) => {
-                for line in rendered {
-                    lines.push(Line::raw(line));
+        match &section.document {
+            Some(document) if !view.unformatted => {
+                match viewer::render_document(document, content_width) {
+                    Ok(rendered) => lines.extend(rendered.into_iter().map(Line::raw)),
+                    Err(err) => lines.push(Line::raw(format!("Failed to render FTML: {err}"))),
                 }
             }
-            Err(err) => {
-                lines.push(Line::raw(format!("Failed to render FTML: {err}")));
-            }
+            _ => lines.extend(
+                section
+                    .source
+                    .lines()
+                    .map(|line| Line::raw(line.to_string())),
+            ),
         }
-    } else if let Some(text) = plain_text(&view.content) {
-        lines.extend(text.lines().map(|line| Line::raw(line.to_string())));
-    } else {
-        lines.push(Line::raw("No viewable content for this message."));
     }
 
     lines.push(Line::raw(""));
@@ -2151,13 +2150,6 @@ fn pad_to_width(text: &str, width: u16) -> String {
     }
 
     result
-}
-
-fn plain_text(content: &crate::model::MessageContent) -> Option<String> {
-    content.part("text/plain").map(|part| {
-        String::from_utf8(part.content.clone())
-            .unwrap_or_else(|_| String::from_utf8_lossy(&part.content).into_owned())
-    })
 }
 
 #[cfg(test)]

@@ -200,6 +200,8 @@ impl Message {
 #[derive(Clone, Debug, Default)]
 pub struct MessageContent {
     pub mailer: String,
+    /// The body text, in the order of the message.  Attached files are not in
+    /// here.
     pub parts: Vec<MessageContentPart>,
     pub attachments: Vec<MessageAttachment>,
     /// Recipients as addresses, each written so it parses back as a single
@@ -358,10 +360,17 @@ fn short_key(key: &str) -> &str {
 }
 
 impl MessageContent {
+    /// The first part of a type.
+    #[cfg(test)]
     pub fn part(&self, content_type: &str) -> Option<&MessageContentPart> {
         self.parts
             .iter()
             .find(|part| part.content_type.eq_ignore_ascii_case(content_type))
+    }
+
+    /// The parts that make up the message as it is read, in order.
+    pub fn body_parts(&self) -> impl Iterator<Item = &MessageContentPart> {
+        self.parts.iter().filter(|part| !part.superseded)
     }
 }
 
@@ -390,6 +399,9 @@ pub struct MessageAttachment {
 pub struct MessageContentPart {
     pub content_type: String,
     pub content: Vec<u8>,
+    /// Whether another version of the same text is shown in its place: the
+    /// plain text next to the HTML in a `multipart/alternative`.
+    pub superseded: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
