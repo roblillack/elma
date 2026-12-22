@@ -191,6 +191,23 @@ fn message_view_scrolled() {
     assert_svg("message_view_scrolled", &mut app);
 }
 
+/// The end of the message is where scrolling ends, so the first key press up
+/// from there already shows.
+#[test]
+fn the_viewer_does_not_scroll_past_the_end() {
+    let mut app = message_view();
+    for _ in 0..50 {
+        app.key(KeyCode::PageDown);
+    }
+    let end = app.buffer_lines();
+    assert_on_screen(&app, "- text/html:");
+
+    app.key(KeyCode::Down);
+    assert_eq!(app.buffer_lines(), end);
+    app.key(KeyCode::Up);
+    assert_ne!(app.buffer_lines(), end);
+}
+
 /// The body has been asked for but has not arrived: the list stays up and the
 /// info bar counts the wait next to a throbber.
 #[test]

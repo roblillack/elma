@@ -725,6 +725,22 @@ struct MailboxState {
     sync_trouble: bool,
 }
 
+impl MessageViewState {
+    /// Scroll by `delta` lines, no further than to the end of the message.
+    fn scroll_by(&mut self, delta: i16) {
+        self.scroll = self
+            .scroll
+            .saturating_add_signed(delta)
+            .min(self.max_scroll);
+    }
+
+    /// Take note of how far down the message goes, and stay within that.
+    pub(crate) fn set_max_scroll(&mut self, rows: usize) {
+        self.max_scroll = u16::try_from(rows).unwrap_or(u16::MAX);
+        self.scroll = self.scroll.min(self.max_scroll);
+    }
+}
+
 /// Snapshot of the currently opened message.
 pub(crate) struct MessageViewState {
     pub(crate) message_id: MessageId,
@@ -733,6 +749,9 @@ pub(crate) struct MessageViewState {
     pub(crate) content: MessageContent,
     pub(crate) body: Vec<BodySection>,
     pub(crate) scroll: u16,
+    /// The last scroll position with a full screen of text, as of the last
+    /// time it was drawn.
+    max_scroll: u16,
     pub(crate) unformatted: bool,
     pub(crate) info_line: Option<String>,
     pub(crate) read_at: Option<Instant>,
@@ -4069,14 +4088,12 @@ impl App {
         self.mailbox.scroll_top = value;
     }
 
-    pub(crate) fn message_view(&self) -> Option<&MessageViewState> {
-        self.message_view.as_ref()
-    }
-
-    /// For tests that need the open message to say something no fixture does.
-    #[cfg(test)]
     pub(crate) fn message_view_mut(&mut self) -> Option<&mut MessageViewState> {
         self.message_view.as_mut()
+    }
+
+    pub(crate) fn message_view(&self) -> Option<&MessageViewState> {
+        self.message_view.as_ref()
     }
 
     pub(crate) fn compose_state(&self) -> Option<&ComposeState> {
@@ -4465,23 +4482,23 @@ impl App {
                 self.open_adjacent_message(-1)?;
             }
             KeyCode::Down => {
-                view.scroll = view.scroll.saturating_add(1);
+                view.scroll_by(1);
             }
             KeyCode::Up => {
-                view.scroll = view.scroll.saturating_sub(1);
+                view.scroll_by(-1);
             }
             KeyCode::Char(' ') => {
                 if key.modifiers.contains(KeyModifiers::SHIFT) {
-                    view.scroll = view.scroll.saturating_sub(5);
+                    view.scroll_by(-5);
                 } else {
-                    view.scroll = view.scroll.saturating_add(5);
+                    view.scroll_by(5);
                 }
             }
             KeyCode::PageDown => {
-                view.scroll = view.scroll.saturating_add(5);
+                view.scroll_by(5);
             }
             KeyCode::PageUp => {
-                view.scroll = view.scroll.saturating_sub(5);
+                view.scroll_by(-5);
             }
             KeyCode::Char('.') | KeyCode::Char('u') | KeyCode::Char('U') => {
                 view.unformatted = !view.unformatted;
@@ -6704,6 +6721,7 @@ impl App {
             content,
             body,
             scroll: 0,
+            max_scroll: 0,
             unformatted: false,
             info_line: None,
             read_at,
@@ -10014,6 +10032,7 @@ mod tests {
             },
             body: Vec::new(),
             scroll: 0,
+            max_scroll: 0,
             unformatted: false,
             info_line: None,
             read_at: None,
