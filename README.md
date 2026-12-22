@@ -58,7 +58,8 @@ Supported backends are:
 `--login`.
 
 `type` is accepted as a spelling of `backend`, and `username` as a spelling of
-`email`.
+`email`. A key Elma does not know is an error, which names the key and where it
+is.
 
 If no configuration is found the client falls back to the mock backend so you
 can continue exploring the UI without network access. New mock messages arrive
