@@ -454,6 +454,8 @@ pub struct AccountState {
     /// Message body being fetched for this account, if any.
     message_loader: Option<MessageLoadOperation>,
     scheduled_actions: Vec<Action>,
+    /// Said once in the status line, when the mailbox has loaded.
+    notice: Option<String>,
     current_mailbox: MailboxKind,
     /// Bumped by every mailbox load, so work started against one list can
     /// tell whether that list is still the one on screen.
@@ -2335,6 +2337,7 @@ impl App {
                     connected: false,
                     message_loader: None,
                     scheduled_actions: Vec::new(),
+                    notice: None,
                     current_mailbox: MailboxKind::Inbox,
                     mailbox_generation: 0,
                     search: None,
@@ -2364,6 +2367,12 @@ impl App {
         }
 
         Ok(app)
+    }
+
+    /// Say `notice` in the status line once the mailbox has loaded, until
+    /// something else takes its place.
+    pub fn set_startup_notice(&mut self, notice: String) {
+        self.current_account_mut().notice = Some(notice);
     }
 
     /// Send mail to these lists as plain text alone, unless the user switches
@@ -3293,7 +3302,7 @@ impl App {
                 } else {
                     self.mailbox_load_progress = None;
                 }
-                self.mailbox.status_line = status.or_else(|| {
+                self.mailbox.status_line = status.or_else(|| self.notice.take()).or_else(|| {
                     Some(format!(
                         "Loaded {loaded}/{total} messages in {}.",
                         self.current_mailbox
@@ -7256,6 +7265,7 @@ mod tests {
             connected: true,
             message_loader: None,
             scheduled_actions: vec![],
+            notice: None,
             current_mailbox: MailboxKind::Inbox,
             mailbox_generation: 0,
             search: None,
@@ -8964,6 +8974,22 @@ mod tests {
         "\u{1b}[?1049h", // EnterAlternateScreen
         "\u{1b}[?2004h", // EnableBracketedPaste
     );
+
+    #[test]
+    fn a_startup_notice_is_shown_once_the_mailbox_has_loaded() {
+        let mut app = test_app(vec![]);
+        app.set_startup_notice("Mind the gap.".to_string());
+        let mut finish_loading = || {
+            app.apply_mailbox_loader_update(MailboxLoadUpdate::Finished {
+                events: mpsc::channel().1,
+                status: None,
+            });
+            app.mailbox.status_line.clone().expect("a status")
+        };
+
+        assert_eq!(finish_loading(), "Mind the gap.");
+        assert!(finish_loading().starts_with("Loaded"));
+    }
 
     #[test]
     fn visual_is_tried_before_editor() {
