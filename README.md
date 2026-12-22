@@ -318,6 +318,7 @@ Message status is indicated by a four symbol character prefix in the message lis
 - `$` commits scheduled actions (removing archived/deleted messages from the list).
 - Arrow keys, `PageUp`/`PageDown`, `Home`, `End` move the cursor in the inbox.
 - While a message is open, `j` / `k` jump to the next/previous message and `.` toggles raw HTML.
+  `d`, `y`, `!` and `$` work as in the list: scheduling an action opens the next message.
 - `g` go to mailbox:
   - `i` Inbox
   - `a` Archive

@@ -3826,6 +3826,31 @@ impl App {
         }
     }
 
+    pub(crate) fn has_scheduled_actions(&self) -> bool {
+        !self.scheduled_actions.is_empty()
+    }
+
+    /// What `y`, `d` and `!` do to the open message.
+    pub(crate) fn viewer_schedule_actions(&self, message: &Message) -> String {
+        let archive = if self.current_mailbox == MailboxKind::Archive {
+            "Unarchive"
+        } else {
+            "Archive"
+        };
+        let delete = if self.current_mailbox == MailboxKind::Trash {
+            "Undelete"
+        } else {
+            "Delete"
+        };
+        let spam =
+            if self.current_mailbox == MailboxKind::Spam || message.status == MessageStatus::Spam {
+                "NoSpam"
+            } else {
+                "Spam"
+            };
+        format!("y:{archive} d:{delete} !:{spam}")
+    }
+
     pub(crate) fn inbox_action_bar(&self) -> String {
         let mut text = String::from("^Q:Quit g:GoToMailbox G:Accounts c:Compose");
 
@@ -4231,19 +4256,7 @@ impl App {
             KeyCode::Char('r') | KeyCode::Char('R') => self.open_reply(ReplyKind::Author)?,
             KeyCode::Char('a') | KeyCode::Char('A') => self.open_reply(ReplyKind::All)?,
             KeyCode::Char('f') | KeyCode::Char('F') => self.open_forward()?,
-            KeyCode::Char('!') => {
-                if let Some(real_idx) = self.real_selected_index()
-                    && let Some(msg) = self.mailbox.messages.get(real_idx)
-                {
-                    if self.current_mailbox == MailboxKind::Spam
-                        || msg.status == MessageStatus::Spam
-                    {
-                        self.schedule_move_to_inbox();
-                    } else {
-                        self.schedule_move_to_spam();
-                    }
-                }
-            }
+            KeyCode::Char('!') => self.schedule_spam(),
             KeyCode::Char('$') => self.commit_actions()?,
             KeyCode::Enter => self.open_selected_entry()?,
             KeyCode::Right => self.open_selected_message()?,
@@ -4261,6 +4274,29 @@ impl App {
     }
 
     fn handle_message_key(&mut self, key: KeyEvent) -> Result<()> {
+        if key.code == KeyCode::Char('q') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.request_quit();
+            return Ok(());
+        }
+
+        // What the message list does with these, done to the open message.
+        match key.code {
+            KeyCode::Char('y' | 'Y') => {
+                self.schedule_archive();
+                return Ok(());
+            }
+            KeyCode::Char('d' | 'D' | '#') | KeyCode::Delete | KeyCode::Backspace => {
+                self.schedule_delete();
+                return Ok(());
+            }
+            KeyCode::Char('!') => {
+                self.schedule_spam();
+                return Ok(());
+            }
+            KeyCode::Char('$') => return self.commit_actions(),
+            _ => {}
+        }
+
         if matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C')) {
             self.open_compose();
             return Ok(());
@@ -6078,160 +6114,99 @@ impl App {
     fn schedule_archive(&mut self) {
         if self.current_mailbox == MailboxKind::Archive {
             self.schedule_move_to_inbox();
-            return;
+        } else {
+            self.schedule_on_target(ActionType::Archive, MessageStatus::Archived);
         }
-
-        let Some(idx) = self.mailbox.selected else {
-            return;
-        };
-
-        let Some(msg) = self.selected_loaded_message_mut() else {
-            self.mailbox
-                .status_line
-                .get_or_insert_with(|| "Message is still loading.".to_string());
-            return;
-        };
-
-        let message_id = msg.id;
-        let current_status = msg.status;
-
-        match self.schedule_action(ActionType::Archive, message_id, current_status) {
-            ScheduleOutcome::AlreadyScheduled => {
-                self.advance_selection_after_action(idx);
-            }
-            ScheduleOutcome::Added | ScheduleOutcome::Replaced => {
-                if let Some(msg) = self
-                    .mailbox
-                    .messages
-                    .iter_mut()
-                    .find(|m| m.id == message_id)
-                {
-                    msg.status = MessageStatus::Archived;
-                }
-                self.advance_selection_after_action(idx);
-            }
-        }
-        self.sync_message_view_state();
     }
 
     fn schedule_delete(&mut self) {
         if self.current_mailbox == MailboxKind::Trash {
             self.schedule_move_to_inbox();
-            return;
+        } else {
+            self.schedule_on_target(ActionType::Delete, MessageStatus::Deleted);
         }
-
-        let Some(idx) = self.mailbox.selected else {
-            return;
-        };
-
-        let Some(msg) = self.selected_loaded_message_mut() else {
-            self.mailbox
-                .status_line
-                .get_or_insert_with(|| "Message is still loading.".to_string());
-            return;
-        };
-
-        let message_id = msg.id;
-        let current_status = msg.status;
-
-        match self.schedule_action(ActionType::Delete, message_id, current_status) {
-            ScheduleOutcome::AlreadyScheduled => {
-                self.advance_selection_after_action(idx);
-            }
-            ScheduleOutcome::Added | ScheduleOutcome::Replaced => {
-                if let Some(msg) = self
-                    .mailbox
-                    .messages
-                    .iter_mut()
-                    .find(|m| m.id == message_id)
-                {
-                    msg.status = MessageStatus::Deleted;
-                }
-                self.advance_selection_after_action(idx);
-            }
-        }
-        self.sync_message_view_state();
     }
 
-    fn schedule_move_to_spam(&mut self) {
-        if self.current_mailbox == MailboxKind::Spam {
+    /// Schedule the message to go to Spam, or out of it if that is where it is
+    /// or was going to be.
+    fn schedule_spam(&mut self) {
+        let is_spam = self
+            .target_message()
+            .is_some_and(|message| message.status == MessageStatus::Spam);
+        if self.current_mailbox == MailboxKind::Spam || is_spam {
             self.schedule_move_to_inbox();
-            return;
+        } else if self.schedule_on_target(ActionType::MoveToSpam, MessageStatus::Spam) {
+            self.mailbox.status_line = None;
         }
-
-        let Some(idx) = self.mailbox.selected else {
-            return;
-        };
-
-        let Some(msg) = self.selected_loaded_message_mut() else {
-            self.mailbox
-                .status_line
-                .get_or_insert_with(|| "Message is still loading.".to_string());
-            return;
-        };
-
-        let message_id = msg.id;
-        let current_status = msg.status;
-
-        match self.schedule_action(ActionType::MoveToSpam, message_id, current_status) {
-            ScheduleOutcome::AlreadyScheduled => {
-                self.advance_selection_after_action(idx);
-            }
-            ScheduleOutcome::Added | ScheduleOutcome::Replaced => {
-                if let Some(msg) = self
-                    .mailbox
-                    .messages
-                    .iter_mut()
-                    .find(|m| m.id == message_id)
-                {
-                    msg.status = MessageStatus::Spam;
-                }
-                self.advance_selection_after_action(idx);
-            }
-        }
-        self.mailbox.status_line = None;
-        self.sync_message_view_state();
     }
 
     fn schedule_move_to_inbox(&mut self) {
-        let Some(idx) = self.mailbox.selected else {
-            return;
-        };
-
-        let Some(msg) = self.selected_loaded_message_mut() else {
-            self.mailbox
-                .status_line
-                .get_or_insert_with(|| "Message is still loading.".to_string());
-            return;
-        };
-
-        let restore_unread = matches!(msg.status, MessageStatus::New);
-        let action_type = if restore_unread {
+        let unread = self
+            .target_message()
+            .is_some_and(|message| message.status == MessageStatus::New);
+        let action_type = if unread {
             ActionType::MoveToInboxUnread
         } else {
             ActionType::MoveToInboxRead
         };
-        let message_id = msg.id;
-        let current_status = msg.status;
+        if self.schedule_on_target(action_type, MessageStatus::PendingInbox) {
+            self.mailbox.status_line = None;
+        }
+    }
+
+    /// Schedule `action_type` for the open message, or else the selected one,
+    /// mark it with `status` and move on to the next.  Answers whether there
+    /// was a message to do that with.
+    fn schedule_on_target(&mut self, action_type: ActionType, status: MessageStatus) -> bool {
+        if self.message_view.is_none() && self.mailbox.selected.is_none() {
+            return false;
+        }
+        let Some(message) = self.target_message() else {
+            self.mailbox
+                .status_line
+                .get_or_insert_with(|| "Message is still loading.".to_string());
+            return false;
+        };
+        let (message_id, current_status) = (message.id, message.status);
 
         match self.schedule_action(action_type, message_id, current_status) {
-            ScheduleOutcome::AlreadyScheduled => {
-                self.advance_selection_after_action(idx);
-            }
+            ScheduleOutcome::AlreadyScheduled => {}
             ScheduleOutcome::Added | ScheduleOutcome::Replaced => {
-                if let Some(msg) = self
-                    .mailbox
-                    .messages
-                    .iter_mut()
-                    .find(|m| m.id == message_id)
-                {
-                    msg.status = MessageStatus::PendingInbox;
+                if let Some(message) = self.target_message_mut() {
+                    message.status = status;
                 }
-                self.advance_selection_after_action(idx);
             }
         }
-        self.mailbox.status_line = None;
         self.sync_message_view_state();
+
+        if self.message_view.is_some() {
+            self.advance_viewer_after_action(status);
+        } else if let Some(selected) = self.mailbox.selected {
+            self.advance_selection_after_action(selected);
+        }
+        true
+    }
+
+    /// Open the message after the one just marked with `status`, the way the
+    /// cursor moves on in the list.  Behind the last one there is nowhere to
+    /// go, so that one stays and says what is going to happen to it.
+    fn advance_viewer_after_action(&mut self, status: MessageStatus) {
+        let before = self.mailbox.selected;
+        if let Err(err) = self.open_adjacent_message(1) {
+            self.mailbox.status_line = Some(format!("Failed to open the next message: {err:#}"));
+        }
+        if self.message_loader.is_some() && self.mailbox.selected != before {
+            return;
+        }
+        let what = match status {
+            MessageStatus::Archived => "archived",
+            MessageStatus::Deleted => "deleted",
+            MessageStatus::Spam => "moved to spam",
+            _ => "moved to the inbox",
+        };
+        if let Some(view) = self.message_view.as_mut() {
+            view.info_line = Some(format!("Scheduled to be {what}. $ commits."));
+        }
     }
 
     fn toggle_unread(&mut self) {
@@ -8824,6 +8799,84 @@ mod tests {
             Thread::answering(&original).references,
             ["a@example.com", "b@example.com"]
         );
+    }
+
+    fn viewing(app: &mut App, id: MessageId) {
+        pump_until(app, "the message to open", |app| {
+            app.message_view
+                .as_ref()
+                .is_some_and(|view| view.message_id == id)
+        });
+    }
+
+    #[test]
+    fn the_viewer_schedules_like_the_list_and_moves_on() {
+        let messages = (1..=4)
+            .map(|id| make_message(id, MessageStatus::Read))
+            .collect();
+        let mut app = test_app(messages);
+        press(&mut app, KeyCode::Enter);
+        viewing(&mut app, 1);
+
+        press(&mut app, KeyCode::Char('d'));
+        // Pressed again before the next one is there, it is still about this
+        // one.
+        press(&mut app, KeyCode::Char('d'));
+        viewing(&mut app, 2);
+        press(&mut app, KeyCode::Char('y'));
+        viewing(&mut app, 3);
+        press(&mut app, KeyCode::Char('!'));
+        viewing(&mut app, 4);
+        press(&mut app, KeyCode::Char('d'));
+
+        let statuses: Vec<_> = app.mailbox.messages.iter().map(|m| m.status).collect();
+        assert_eq!(
+            statuses,
+            [
+                MessageStatus::Deleted,
+                MessageStatus::Archived,
+                MessageStatus::Spam,
+                MessageStatus::Deleted,
+            ]
+        );
+        assert_eq!(app.scheduled_actions.len(), 4);
+        let view = app.message_view.as_ref().expect("the last one stays open");
+        assert_eq!(
+            view.info_line.as_deref(),
+            Some("Scheduled to be deleted. $ commits.")
+        );
+        assert_eq!(view.message.status, MessageStatus::Deleted);
+
+        press(&mut app, KeyCode::Char('$'));
+        assert!(app.scheduled_actions.is_empty());
+        assert!(app.mailbox.messages.is_empty());
+        assert!(app.message_view.is_none(), "the open message is gone");
+    }
+
+    /// Committing leaves a message that was not scheduled open.
+    #[test]
+    fn committing_from_the_viewer_keeps_an_unaffected_message_open() {
+        let messages = (1..=2)
+            .map(|id| make_message(id, MessageStatus::Read))
+            .collect();
+        let mut app = test_app(messages);
+        press(&mut app, KeyCode::Enter);
+        viewing(&mut app, 1);
+        press(&mut app, KeyCode::Char('d'));
+        viewing(&mut app, 2);
+        press(&mut app, KeyCode::Char('$'));
+        assert_eq!(app.mailbox.messages.len(), 1);
+        assert_eq!(app.message_view.as_ref().map(|v| v.message_id), Some(2));
+        assert_eq!(app.message_view.as_ref().map(|v| v.message_index), Some(0));
+    }
+
+    #[test]
+    fn ctrl_q_quits_from_the_viewer() {
+        let mut app = test_app(vec![make_message(1, MessageStatus::Read)]);
+        press(&mut app, KeyCode::Enter);
+        viewing(&mut app, 1);
+        ctrl_q(&mut app);
+        assert!(app.should_quit);
     }
 
     #[test]
