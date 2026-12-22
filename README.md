@@ -314,6 +314,7 @@ Message status is indicated by a four symbol character prefix in the message lis
   [Attachments](#attachments)).
 - `c` composes a new message; `r` replies, `a` replies to all, and `f` forwards
   the selected or open message.
+- `F5` or `Ctrl+R` refreshes the open mailbox. Going to a mailbox that is already open does so too, if loading it had failed.
 - `$` commits scheduled actions (removing archived/deleted messages from the list).
 - Arrow keys, `PageUp`/`PageDown`, `Home`, `End` move the cursor in the inbox.
 - While a message is open, `j` / `k` jump to the next/previous message and `.` toggles raw HTML.

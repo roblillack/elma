@@ -394,8 +394,10 @@ fn render_loading_overlay(
     // many rows it wraps to rather than clipping the half that says why.
     let text_width_available = width.saturating_sub(4).max(1) as usize;
     let detail_rows = text_width(&detail).div_ceil(text_width_available).max(1) as u16;
-    // Two borders and the status line, plus however far the detail wraps.
-    let height = (3 + detail_rows).min(area.height);
+    // Two borders and the status line, plus however far the detail wraps, and
+    // the way out of a failure.
+    let hint_rows = if failed { 1 } else { 0 };
+    let height = (3 + detail_rows + hint_rows).min(area.height);
     if height < 4 {
         return;
     }
@@ -430,10 +432,13 @@ fn render_loading_overlay(
     } else {
         Style::default()
     };
-    let lines = vec![
+    let mut lines = vec![
         Line::from(Span::styled(status, status_style)),
         Line::from(Span::styled(detail, surface.muted_style())),
     ];
+    if failed {
+        lines.push(Line::from("Press F5 to try again."));
+    }
 
     frame.render_widget(
         Paragraph::new(lines)

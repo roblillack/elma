@@ -443,6 +443,8 @@ pub struct AccountState {
     /// Whether a load has ever populated this account, so switching to one that
     /// failed on startup can retry rather than showing a permanently empty list.
     loaded: bool,
+    /// The message to come back to once the mailbox has been loaded again.
+    reselect: Option<MessageId>,
     /// Whether the backend has ever answered for this account, which is the
     /// point from which there is a session to reuse.  Earlier than `loaded`:
     /// that one waits for the whole mailbox, this one only for the first sign
@@ -483,6 +485,8 @@ enum ScheduleOutcome {
 enum NavigationTarget {
     Mailbox(MailboxKind),
     Account(usize),
+    /// The mailbox that is open, loaded again.
+    Refresh,
 }
 
 #[derive(Clone, Copy)]
@@ -2428,6 +2432,7 @@ impl App {
                     mailbox_load_progress: None,
                     loading: None,
                     loaded: false,
+                    reselect: None,
                     connected: false,
                     message_loader: None,
                     scheduled_actions: Vec::new(),
@@ -2830,6 +2835,9 @@ impl App {
                         NavigationTarget::Account(_) => {
                             format!("Queued {queued} actions; switched to {}.", self.name)
                         }
+                        NavigationTarget::Refresh => {
+                            format!("Queued {queued} actions; refreshing.")
+                        }
                     };
                     self.mailbox.status_line = Some(message);
                 }
@@ -2850,6 +2858,9 @@ impl App {
                                 "Discarded {discarded} scheduled actions; switched to {}.",
                                 self.name
                             )
+                        }
+                        NavigationTarget::Refresh => {
+                            format!("Discarded {discarded} scheduled actions; refreshing.")
                         }
                     };
                     self.mailbox.status_line = Some(message);
@@ -2882,6 +2893,7 @@ impl App {
         match target {
             NavigationTarget::Mailbox(kind) => self.switch_mailbox(kind),
             NavigationTarget::Account(index) => self.switch_account(index),
+            NavigationTarget::Refresh => self.refresh_mailbox(),
         }
     }
 
@@ -2967,6 +2979,7 @@ impl App {
             account.mailbox_generation += 1;
             account.mailbox.messages.clear();
             account.mailbox.selected = None;
+            account.reselect = None;
             account.mailbox.scroll_top = 0;
             account.mailbox.event_count = 0;
             let (_tx, placeholder_rx) = std::sync::mpsc::channel();
@@ -2979,6 +2992,9 @@ impl App {
 
     fn switch_mailbox(&mut self, target: MailboxKind) -> Result<()> {
         if target == self.current_mailbox {
+            if self.mailbox_load_failed() {
+                return self.refresh_mailbox();
+            }
             self.mailbox.status_line = Some(format!("Already viewing {target}."));
             return Ok(());
         }
@@ -2986,9 +3002,27 @@ impl App {
         self.begin_mailbox_load(target, Some(format!("Opened {target}.")))
     }
 
+    fn mailbox_load_failed(&self) -> bool {
+        self.loading
+            .as_ref()
+            .is_some_and(|loading| matches!(loading.phase, LoadPhase::Failed(_)))
+    }
+
+    /// Load the open mailbox again, whether or not it loaded the last time.
+    fn refresh_mailbox(&mut self) -> Result<()> {
+        // It is being loaded as it is.
+        if self.mailbox_loader.is_some() {
+            return Ok(());
+        }
+        self.reload_current_mailbox()
+    }
+
     fn reload_current_mailbox(&mut self) -> Result<()> {
         let target = self.current_mailbox;
-        self.begin_mailbox_load(target, None)
+        let selected = self.selected_message_id();
+        self.begin_mailbox_load(target, None)?;
+        self.current_account_mut().reselect = selected;
+        Ok(())
     }
 
     fn switch_account(&mut self, index: usize) -> Result<()> {
@@ -3402,9 +3436,19 @@ impl App {
                         self.current_mailbox
                     ))
                 });
+                let reselect = self.current_account_mut().reselect.take();
                 // Same as for a batch: an open search keeps its selection.
                 if self.search.is_none() {
-                    if let Some(last_loaded) = last_loaded_index(&self.mailbox.messages) {
+                    let previous = reselect.and_then(|id| {
+                        self.mailbox
+                            .messages
+                            .iter()
+                            .position(|message| message.id == id)
+                    });
+                    if let Some(index) = previous {
+                        self.mailbox.selected = Some(index);
+                        self.normalize_scroll();
+                    } else if let Some(last_loaded) = last_loaded_index(&self.mailbox.messages) {
                         self.mailbox.selected = Some(last_loaded);
                         self.normalize_scroll();
                     } else if total > 0 {
@@ -4133,6 +4177,11 @@ impl App {
         if key.code == KeyCode::Char('q') && key.modifiers.contains(KeyModifiers::CONTROL) {
             self.request_quit();
             return Ok(());
+        }
+        if key.code == KeyCode::F(5)
+            || (key.code == KeyCode::Char('r') && key.modifiers.contains(KeyModifiers::CONTROL))
+        {
+            return self.begin_navigation(NavigationTarget::Refresh);
         }
 
         match key.code {
@@ -7344,6 +7393,7 @@ mod tests {
             mailbox_load_progress: None,
             loading: None,
             loaded: true,
+            reselect: None,
             connected: true,
             message_loader: None,
             scheduled_actions: vec![],
@@ -10157,6 +10207,61 @@ mod tests {
             "the overlay has to carry the backend's reason, got {reason:?}"
         );
         assert!(!app.loaded, "a failed load must not count as loaded");
+    }
+
+    #[test]
+    fn choosing_the_open_mailbox_again_retries_a_failed_load() {
+        let (backend, release) = SlowLoadBackend::new(true);
+        let mut app = App::new(vec![AccountDescriptor::new("Work", backend.clone())]).expect("app");
+        for attempt in 1..=3 {
+            release.send(()).expect("release the backend");
+            pump_until(&mut app, "the load to fail", |app| {
+                app.mailbox_loader.is_none() && app.mailbox_load_failed()
+            });
+            assert_eq!(backend.started(), attempt);
+            if attempt == 1 {
+                press(&mut app, KeyCode::Char('g'));
+                press(&mut app, KeyCode::Char('i'));
+            } else {
+                press(&mut app, KeyCode::F(5));
+            }
+            assert!(!app.mailbox_load_failed(), "trying again");
+        }
+    }
+
+    /// Refreshing stays on the message it was on, and asks about actions that
+    /// are still waiting the way leaving the mailbox does.
+    #[test]
+    fn refreshing_keeps_the_place_and_asks_about_scheduled_actions() {
+        let mut app = App::new(vec![AccountDescriptor::new(
+            "Personal",
+            Arc::new(crate::test_harness::FixtureBackend::new()),
+        )])
+        .expect("app");
+        let loaded = |app: &App| app.mailbox_loader.is_none();
+        pump_until(&mut app, "the inbox to load", loaded);
+
+        press(&mut app, KeyCode::Up);
+        press(&mut app, KeyCode::Up);
+        let selected = app.selected_message_id();
+        let generation = app.mailbox_generation;
+        app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL))
+            .unwrap();
+        assert!(app.compose.is_none(), "that was not the reply key");
+        assert_eq!(app.mailbox_generation, generation + 1);
+        pump_until(&mut app, "the inbox to load again", loaded);
+        assert_eq!(app.selected_message_id(), selected);
+
+        press(&mut app, KeyCode::Char('g'));
+        press(&mut app, KeyCode::Char('i'));
+        assert_eq!(app.mailbox_generation, generation + 1, "nothing to retry");
+
+        press(&mut app, KeyCode::Char('d'));
+        press(&mut app, KeyCode::F(5));
+        assert_eq!(app.mailbox_generation, generation + 1, "asks first");
+        press(&mut app, KeyCode::Char('n'));
+        assert_eq!(app.mailbox_generation, generation + 2);
+        assert!(app.scheduled_actions.is_empty());
     }
 
     // -- Asking before throwing work away ---------------------------------------
