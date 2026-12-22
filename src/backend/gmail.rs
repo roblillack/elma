@@ -7,7 +7,8 @@
 use crate::{
     backend::{
         ActionStatus, BackendEvent, FAILURES_BEFORE_REPORT, LeafPart, MailBackend, MailboxSnapshot,
-        OutgoingMessage, build_compose_body, mailer_header, mime::build_message_content,
+        OutgoingMessage,
+        mime::{build_compose_message, build_message_content},
         retry_backoff,
     },
     model::{
@@ -1974,71 +1975,16 @@ impl GmailInner {
     }
 
     /// Build the message to send or, with `keep_bcc`, the draft to store.
-    ///
-    /// lettre leaves the `Bcc` header out by default, which is right for a
-    /// message on its way out and wrong for a draft: the stored draft is the
-    /// only record of who it was going to be blind-copied to.
     fn build_compose_email(
         &self,
         outgoing: OutgoingMessage,
         keep_bcc: bool,
     ) -> Result<LettreEmail> {
-        let protection = outgoing.protection(&self.email, keep_bcc);
-        let OutgoingMessage {
-            to,
-            cc,
-            bcc,
-            subject,
-            text_body,
-            html_body,
-            attachments,
-            ..
-        } = outgoing;
-
-        if to.is_empty() && cc.is_empty() && bcc.is_empty() {
-            return Err(anyhow!("message must have at least one recipient"));
-        }
-
-        let from_mailbox: LettreMailbox = self
+        let from: LettreMailbox = self
             .email
             .parse()
             .with_context(|| format!("invalid Gmail address: {}", self.email))?;
-
-        let mut builder = LettreEmail::builder()
-            .from(from_mailbox)
-            .raw_header(mailer_header());
-
-        for addr in to {
-            let mailbox: LettreMailbox = addr
-                .parse()
-                .with_context(|| format!("invalid To address: {addr}"))?;
-            builder = builder.to(mailbox);
-        }
-
-        for addr in cc {
-            let mailbox: LettreMailbox = addr
-                .parse()
-                .with_context(|| format!("invalid Cc address: {addr}"))?;
-            builder = builder.cc(mailbox);
-        }
-
-        for addr in bcc {
-            let mailbox: LettreMailbox = addr
-                .parse()
-                .with_context(|| format!("invalid Bcc address: {addr}"))?;
-            builder = builder.bcc(mailbox);
-        }
-
-        if keep_bcc {
-            builder = builder.keep_bcc();
-        }
-
-        builder = builder.subject(subject);
-
-        let body = build_compose_body(text_body, html_body, attachments, &protection)?;
-
-        body.finish(builder)
-            .context("serialising compose body for SMTP")
+        build_compose_message(from, outgoing, keep_bcc)
     }
 
     async fn append_raw_message(
@@ -4728,6 +4674,62 @@ mod tests {
             BackendEvent::NewMessage(message) => Some(message.uid),
             _ => None,
         }
+    }
+
+    #[test]
+    fn every_outgoing_message_has_an_id_of_its_own() {
+        let backend = GmailBackend::new("rob@example.com", "secret").expect("a backend");
+        let id = || {
+            let raw = backend
+                .inner
+                .build_compose_email(outgoing_with_bcc(), false)
+                .expect("the message builds")
+                .formatted();
+            let parsed = mailparse::parse_mail(&raw).expect("parsing the message");
+            assert_eq!(parsed.headers.get_first_value("In-Reply-To"), None);
+            assert_eq!(parsed.headers.get_first_value("References"), None);
+            build_message_content(&parsed)
+                .expect("building content")
+                .message_id
+                .expect("a Message-ID")
+        };
+        let first = id();
+        assert!(first.ends_with("@example.com"), "{first}");
+        assert_ne!(first, id());
+    }
+
+    /// Written into a draft and read back from it, a thread is the same -- one
+    /// too long for a line, too.
+    #[test]
+    fn a_draft_keeps_the_thread_it_belongs_to() {
+        let backend = GmailBackend::new("rob@example.com", "secret").expect("a backend");
+        let references: Vec<String> = (0..40)
+            .map(|n| {
+                format!(
+                    "CAF+message-number-{n:04}_{}@mail.example.com",
+                    "x".repeat(40)
+                )
+            })
+            .collect();
+        let outgoing = OutgoingMessage {
+            in_reply_to: vec![references[39].clone(), "in>jec\r\nted: x".to_string()],
+            references: references.clone(),
+            ..outgoing_with_bcc()
+        };
+        let raw = backend
+            .inner
+            .build_compose_email(outgoing, true)
+            .expect("the draft builds")
+            .formatted();
+        assert!(
+            raw.split(|byte| *byte == b'\n')
+                .all(|line| line.len() <= 998),
+            "RFC 5322 allows no longer lines"
+        );
+        let parsed = mailparse::parse_mail(&raw).expect("parsing the draft");
+        let content = build_message_content(&parsed).expect("building content");
+        assert_eq!(content.in_reply_to, references[39..]);
+        assert_eq!(content.references, references);
     }
 
     #[test]

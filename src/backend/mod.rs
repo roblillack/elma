@@ -111,6 +111,10 @@ pub struct OutgoingMessage {
     /// mailing list, most of all.
     pub html_body: Option<String>,
     pub attachments: Vec<OutgoingAttachment>,
+    /// The messages this one answers, by their `Message-ID` without angle
+    /// brackets, and the thread that led there, oldest first.
+    pub in_reply_to: Vec<String>,
+    pub references: Vec<String>,
     /// Sign with the sender's OpenPGP key.
     pub sign: bool,
     /// Encrypt to every recipient's OpenPGP key (and the sender's).
@@ -209,8 +213,6 @@ pub(crate) fn list_post_address(header: &str) -> Option<String> {
         Some(address.to_string())
     })
 }
-
-pub(crate) use mime::build_compose_body;
 
 /// The MIME headers of a leaf body part that decide how to treat it.
 ///
@@ -412,8 +414,10 @@ pub trait MailBackend: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::{
-        Duration, LeafPart, LettreMailbox, OutgoingAttachment, PartRole, build_compose_body,
-        compose_address, list_post_address, mailer_header, mime::Protection, retry_backoff,
+        Duration, LeafPart, LettreMailbox, OutgoingAttachment, PartRole, compose_address,
+        list_post_address, mailer_header,
+        mime::{Protection, build_compose_body},
+        retry_backoff,
     };
     use lettre::Message as LettreEmail;
 
