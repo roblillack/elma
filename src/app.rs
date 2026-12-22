@@ -89,6 +89,7 @@ fn placeholder_message(seq: u32) -> Message {
         important: false,
         answered: false,
         forwarded: false,
+        draft: false,
         status: MessageStatus::Read,
         labels: Vec::new(),
         uid: 0,
@@ -5768,15 +5769,12 @@ impl App {
         self.mailbox.status_line = Some(draft_status_line("Editing draft.", loaded.unavailable));
     }
 
+    /// Whether `message` is one of the user's own drafts.
+    ///
+    /// Sending or saving a draft deletes the stored copy, so this goes by what
+    /// the server says and never by what a label happens to be called.
     fn is_draft_message(&self, message: &Message) -> bool {
-        if self.current_mailbox == MailboxKind::Drafts {
-            return true;
-        }
-
-        message
-            .labels
-            .iter()
-            .any(|label| label.to_ascii_lowercase().contains("draft"))
+        self.current_mailbox == MailboxKind::Drafts || message.draft
     }
 
     fn move_selection(&mut self, delta: isize) {
@@ -7145,6 +7143,7 @@ mod tests {
             important: false,
             answered: false,
             forwarded: false,
+            draft: false,
             status,
             labels: vec![],
             uid: id as u32,
@@ -8573,6 +8572,42 @@ mod tests {
         assert_eq!(outgoing.to, ["\"Doe, John\" <john@example.com>"]);
         assert_eq!(outgoing.cc, ["ann@example.com", "bob@example.com"]);
         assert_eq!(outgoing.bcc, ["boss@example.com"]);
+    }
+
+    /// A received message filed under "RFC drafts" is mail to read: opened for
+    /// editing, it would be deleted once sent.
+    #[test]
+    fn only_a_draft_opens_for_editing_whatever_the_labels_say() {
+        let mut received = make_message(1, MessageStatus::Read);
+        received.labels = vec!["RFC drafts".to_string()];
+        let mut draft = make_message(2, MessageStatus::Read);
+        draft.draft = true;
+        let mut app = test_app(vec![received, draft]);
+
+        press(&mut app, KeyCode::Enter);
+        pump_until(&mut app, "the message to open", |app| {
+            app.message_loader.is_none()
+        });
+        assert!(app.message_view.is_some());
+        assert!(app.compose.is_none());
+
+        press(&mut app, KeyCode::Esc);
+        app.mailbox.selected = Some(1);
+        press(&mut app, KeyCode::Enter);
+        pump_until(&mut app, "the draft to open", |app| {
+            app.message_loader.is_none()
+        });
+        let compose = app.compose.as_ref().expect("the draft opens in compose");
+        assert_eq!(compose.draft_id(), Some(2));
+
+        app.compose = None;
+        app.current_mailbox = MailboxKind::Drafts;
+        app.mailbox.selected = Some(0);
+        press(&mut app, KeyCode::Enter);
+        pump_until(&mut app, "the draft to open", |app| {
+            app.message_loader.is_none()
+        });
+        assert!(app.compose.is_some(), "everything in Drafts is a draft");
     }
 
     #[test]

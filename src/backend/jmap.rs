@@ -2560,6 +2560,10 @@ fn build_message(
         .keywords
         .iter()
         .any(|kw| kw.eq_ignore_ascii_case("$forwarded"));
+    let draft = data
+        .keywords
+        .iter()
+        .any(|kw| kw.eq_ignore_ascii_case("$draft"));
 
     // Every message listed in a mailbox is by definition part of it, so the
     // mailbox that is currently open never earns a label of its own — only the
@@ -2604,6 +2608,7 @@ fn build_message(
         important,
         answered,
         forwarded,
+        draft,
         status,
         labels,
         uid,
@@ -2674,6 +2679,7 @@ fn flags_changed(before: &Message, after: &Message) -> bool {
         || before.important != after.important
         || before.answered != after.answered
         || before.forwarded != after.forwarded
+        || before.draft != after.draft
         || before.has_attachments != after.has_attachments
         || before.labels != after.labels
 }
@@ -4008,6 +4014,19 @@ mod tests {
             ["dev@lists.example.org", "Bob <bob@example.com>"]
         );
         assert_eq!(content.list_post.as_deref(), Some("dev@lists.example.org"));
+    }
+
+    #[test]
+    fn a_draft_is_told_by_its_keyword_and_not_by_a_mailbox_name() {
+        let cache = cache(&[("m1", "RFC drafts", None), ("m2", "Notes", None)]);
+        let is_draft = |data: &FetchedEmail| {
+            build_message(1, 1, 1, data, &cache, MailboxKind::Inbox)
+                .unwrap()
+                .draft
+        };
+
+        assert!(!is_draft(&email(&["m1"], &["$seen"])));
+        assert!(is_draft(&email(&["m2"], &["$draft", "$seen"])));
     }
 
     #[test]

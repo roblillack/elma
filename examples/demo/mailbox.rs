@@ -141,6 +141,7 @@ impl Entry {
             important: self.important,
             answered: self.answered,
             forwarded: false,
+            draft: false,
             status: self.status,
             labels: self.labels.iter().map(|label| label.to_string()).collect(),
             uid: 4000 + self.id as u32,
