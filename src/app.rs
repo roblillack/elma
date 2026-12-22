@@ -26,7 +26,7 @@ use crossterm::{
 use shell_words::split as shell_split;
 use std::{
     cmp::{max, min},
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     env, fs,
     io::{self, Cursor, Write},
     ops::{Deref, DerefMut},
@@ -153,6 +153,50 @@ fn resequence_messages(messages: &mut [Message]) {
     }
 }
 
+/// Put `message` back into the list it was taken out of, where it was.
+///
+/// `order` is that list as it was, by id.  Messages have come and gone since,
+/// so what counts is the nearest neighbour that is still there.
+fn reinsert_message(messages: &mut Vec<Message>, order: &[MessageId], message: Message) {
+    if messages.iter().any(|existing| existing.id == message.id) {
+        return;
+    }
+    let present: HashMap<MessageId, usize> = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, message)| !message.is_placeholder())
+        .map(|(index, message)| (message.id, index))
+        .collect();
+    let index = order
+        .iter()
+        .position(|id| *id == message.id)
+        .and_then(|at| {
+            let before = (0..at)
+                .rev()
+                .find_map(|i| present.get(&order[i]).map(|index| (at - i, index + 1)));
+            let after = (at + 1..order.len())
+                .find_map(|i| present.get(&order[i]).map(|index| (i - at, *index)));
+            before
+                .into_iter()
+                .chain(after)
+                .min_by_key(|(distance, _)| *distance)
+        })
+        .map_or(0, |(_, index)| index);
+    messages.insert(index, message);
+}
+
+/// Why the actions in `failed` did, for the status line.
+fn failure_reason(failed: &[(Action, String)]) -> String {
+    let Some((_, first)) = failed.first() else {
+        return String::new();
+    };
+    if failed.iter().any(|(_, error)| error != first) {
+        format!("{first} (and other errors)")
+    } else {
+        first.clone()
+    }
+}
+
 /// Data required to bootstrap an account within the application.
 pub struct AccountDescriptor {
     pub name: String,
@@ -183,6 +227,9 @@ struct CommitBatchState {
     /// this batch was committed.  Stored so they can be re-inserted if the
     /// backend reports a failure.
     removed_messages: Vec<Message>,
+    /// The ids of the whole list, in order, from before they were removed: what
+    /// tells where they belong.
+    order: Vec<MessageId>,
     /// The mailbox the batch was committed in, and which load of it
     /// ([`AccountState::mailbox_generation`]).  A failure is only folded back
     /// into the list if that list is still the one on screen.
@@ -206,6 +253,7 @@ impl CommitBatchState {
             finished: false,
             immediate: false,
             removed_messages: Vec::new(),
+            order: Vec::new(),
             mailbox,
             mailbox_generation,
         }
@@ -3591,9 +3639,10 @@ impl App {
                 // they were, so saying what failed is all there is to do.
                 if !batch.failed.is_empty() {
                     self.mailbox.status_line = Some(format!(
-                        "Failed to apply {} action(s) in {}.",
+                        "Failed to apply {} action(s) in {}: {}",
                         batch.failed.len(),
-                        batch.mailbox
+                        batch.mailbox,
+                        failure_reason(&batch.failed)
                     ));
                 } else if !batch.immediate {
                     self.mailbox.status_line = Some("Actions committed.".to_string());
@@ -3624,13 +3673,18 @@ impl App {
                             }
                         }
                     }
-                    let summary = format!("Failed to apply {} action(s).", batch.failed.len());
+                    let summary = format!(
+                        "Failed to apply {} action(s): {}",
+                        batch.failed.len(),
+                        failure_reason(&batch.failed)
+                    );
                     self.mailbox.status_line = Some(summary);
                 }
             } else {
                 // Messages were already optimistically removed in
-                // commit_actions().  On failure, re-insert them with their
-                // original status restored.
+                // commit_actions().  Those whose action failed go back to
+                // where they were, still marked with it: it stays scheduled,
+                // and the next commit tries again.
                 if batch.failed.is_empty() {
                     self.mailbox.status_line = Some("Actions committed.".to_string());
                 } else {
@@ -3640,24 +3694,28 @@ impl App {
                         .map(|(action, _)| action.message_id)
                         .collect();
 
-                    for mut msg in batch.removed_messages {
-                        if !failed_ids.contains(&msg.id) {
-                            continue;
+                    let selected_id = self.selected_message_id();
+                    for msg in batch.removed_messages {
+                        if failed_ids.contains(&msg.id) {
+                            reinsert_message(&mut self.mailbox.messages, &batch.order, msg);
                         }
-                        // Find the original_status from the failed action.
-                        if let Some((action, _)) =
-                            batch.failed.iter().find(|(a, _)| a.message_id == msg.id)
-                            && let Some(original) = action.original_status
-                        {
-                            msg.status = original;
-                        }
-                        self.mailbox.messages.push(msg);
+                    }
+                    resequence_messages(&mut self.mailbox.messages);
+                    if self.search.is_some() {
+                        self.refilter_keeping(selected_id);
+                    } else if let Some(index) = selected_id
+                        .and_then(|id| self.mailbox.messages.iter().position(|m| m.id == id))
+                    {
+                        self.mailbox.selected = Some(index);
+                    } else if self.mailbox.selected.is_none() {
+                        self.mailbox.selected = last_loaded_index(&self.mailbox.messages);
                     }
 
-                    resequence_messages(&mut self.mailbox.messages);
-
-                    let summary = format!("Failed to apply {} actions.", batch.failed.len());
-                    self.mailbox.status_line = Some(summary);
+                    self.mailbox.status_line = Some(format!(
+                        "Failed to apply {} action(s), still scheduled: {}",
+                        batch.failed.len(),
+                        failure_reason(&batch.failed)
+                    ));
                     self.scheduled_actions
                         .extend(batch.failed.into_iter().map(|(action, _error)| action));
                 }
@@ -6438,6 +6496,7 @@ impl App {
         // search is active.
         let selected_id = self.selected_message_id();
 
+        let order = self.mailbox.messages.iter().map(|msg| msg.id).collect();
         let mut removed = Vec::new();
         let mut kept = Vec::new();
         for msg in self.mailbox.messages.drain(..) {
@@ -6451,6 +6510,7 @@ impl App {
 
         if let Some(batch) = self.commit_batches.back_mut() {
             batch.removed_messages = removed;
+            batch.order = order;
         }
 
         resequence_messages(&mut self.mailbox.messages);
@@ -8062,7 +8122,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_actions_reinsert_messages_with_original_status() {
+    fn failed_actions_put_messages_back_where_they_were_and_stay_scheduled() {
         let backend = Arc::new(DeferredBackend::new());
         let messages: Vec<Message> = (1..=10)
             .map(|id| make_message(id, MessageStatus::Read))
@@ -8093,14 +8153,25 @@ mod tests {
         let fail_ids: std::collections::HashSet<MessageId> = [2, 4].iter().copied().collect();
         backend.complete_with_failures(&fail_ids);
 
+        // New mail in the meantime goes to the end.
+        app.mailbox
+            .messages
+            .push(make_message(11, MessageStatus::New));
+        app.mailbox.selected = Some(1);
+
         // Poll and finalize.
         app.poll_commit_updates();
 
-        // Messages 2 and 4 should be re-inserted with original status (Read).
+        let ids: Vec<_> = app.mailbox.messages.iter().map(|m| m.id).collect();
+        assert_eq!(ids, [2, 4, 6, 7, 8, 9, 10, 11], "back in their places");
         assert_eq!(
-            app.mailbox.messages.len(),
-            7,
-            "5 remaining + 2 re-inserted = 7"
+            app.selected_message_id(),
+            Some(7),
+            "the cursor stays where it was"
+        );
+        assert_eq!(
+            app.mailbox.status_line.as_deref(),
+            Some("Failed to apply 2 action(s), still scheduled: simulated failure")
         );
 
         for id in [2, 4] {
@@ -8112,8 +8183,8 @@ mod tests {
                 .unwrap_or_else(|| panic!("message {id} should have been re-inserted"));
             assert_eq!(
                 msg.status,
-                MessageStatus::Read,
-                "message {id} should have original status restored"
+                MessageStatus::Deleted,
+                "message {id} should show what is still scheduled for it"
             );
         }
 
@@ -8131,6 +8202,30 @@ mod tests {
             app.scheduled_actions.iter().map(|a| a.message_id).collect();
         assert!(requeued_ids.contains(&2));
         assert!(requeued_ids.contains(&4));
+
+        // Undoing one of them brings its own status back.
+        app.mailbox.selected = Some(0);
+        app.toggle_unread();
+        assert_eq!(app.mailbox.messages[0].status, MessageStatus::Read);
+        assert_eq!(app.scheduled_actions.len(), 1);
+    }
+
+    #[test]
+    fn a_message_goes_back_next_to_its_nearest_neighbour() {
+        let put_back = |present: &[MessageId], order: &[MessageId], id| {
+            let mut messages: Vec<_> = present
+                .iter()
+                .map(|id| make_message(*id, MessageStatus::Read))
+                .collect();
+            reinsert_message(&mut messages, order, make_message(id, MessageStatus::Read));
+            messages.iter().map(|m| m.id).collect::<Vec<_>>()
+        };
+        assert_eq!(put_back(&[1, 2, 4], &[1, 2, 3, 4], 3), [1, 2, 3, 4]);
+        assert_eq!(put_back(&[1, 5], &[1, 2, 3, 4, 5], 4), [1, 4, 5]);
+        assert_eq!(put_back(&[2, 9], &[1, 2], 1), [1, 2, 9]);
+        assert_eq!(put_back(&[1, 9], &[1, 2], 2), [1, 2, 9]);
+        assert_eq!(put_back(&[9], &[1, 2], 2), [2, 9]);
+        assert_eq!(put_back(&[1, 2], &[1, 2], 2), [1, 2], "already back");
     }
 
     // -- Commits settle where they were made -----------------------------------
@@ -8169,7 +8264,7 @@ mod tests {
         assert!(app.scheduled_actions.is_empty());
         assert_eq!(
             app.mailbox.status_line.as_deref(),
-            Some("Failed to apply 1 action(s) in Inbox.")
+            Some("Failed to apply 1 action(s) in Inbox: simulated failure")
         );
     }
 
