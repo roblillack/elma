@@ -1114,6 +1114,13 @@ impl JmapInner {
             ActionType::MarkAsUnstarred => {
                 self.set_keyword(action.message_id, "$flagged", false).await
             }
+            ActionType::MarkAsAnswered => {
+                self.set_keyword(action.message_id, "$answered", true).await
+            }
+            ActionType::MarkAsForwarded => {
+                self.set_keyword(action.message_id, "$forwarded", true)
+                    .await
+            }
             ActionType::MarkAsImportant => {
                 self.set_keyword(action.message_id, "$important", true)
                     .await
