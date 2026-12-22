@@ -2052,6 +2052,15 @@ fn split_addresses(input: &str) -> Vec<String> {
         .collect()
 }
 
+/// Whether `key` is a character held down with Ctrl or Alt.  That is another
+/// key than the character alone, and none of the single-letter shortcuts.
+fn is_modified_char(key: &KeyEvent) -> bool {
+    matches!(key.code, KeyCode::Char(_))
+        && key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+}
+
 fn text_len(text: &str) -> usize {
     text.chars().count()
 }
@@ -2584,7 +2593,7 @@ impl App {
         // A pending question takes the key, whatever view is up: `y` goes
         // ahead, anything else backs out.
         if let Some(pending) = self.confirmation.take() {
-            if matches!(key.code, KeyCode::Char('y' | 'Y')) {
+            if matches!(key.code, KeyCode::Char('y' | 'Y')) && !is_modified_char(&key) {
                 match pending.kind {
                     Confirmation::DiscardCompose => self.cancel_compose(),
                     Confirmation::Quit => self.should_quit = true,
@@ -2694,7 +2703,7 @@ impl App {
                     Some("Shortcut cancelled.".to_string());
                 Ok(true)
             }
-            KeyCode::Char(ch) => {
+            KeyCode::Char(ch) if !is_modified_char(&key) => {
                 let action = state.action_for(ch);
                 self.pending_shortcut = None;
                 match action {
@@ -2853,7 +2862,7 @@ impl App {
                 self.mailbox.status_line = Some("Switch cancelled.".to_string());
                 Ok(true)
             }
-            KeyCode::Char('y' | 'Y') => {
+            KeyCode::Char('y' | 'Y') if !is_modified_char(&key) => {
                 let queued = self.scheduled_actions.len();
                 self.commit_actions()?;
                 self.pending_navigation = None;
@@ -2874,7 +2883,7 @@ impl App {
                 }
                 Ok(true)
             }
-            KeyCode::Char('n' | 'N') => {
+            KeyCode::Char('n' | 'N') if !is_modified_char(&key) => {
                 let target = pending.target;
                 let discarded = self.discard_scheduled_actions()?;
                 self.pending_navigation = None;
@@ -4239,6 +4248,9 @@ impl App {
         {
             return self.begin_navigation(NavigationTarget::Refresh);
         }
+        if is_modified_char(&key) {
+            return Ok(());
+        }
 
         match key.code {
             KeyCode::Up => self.move_selection(-1),
@@ -4279,6 +4291,10 @@ impl App {
             return Ok(());
         }
 
+        if is_modified_char(&key) {
+            return Ok(());
+        }
+
         // What the message list does with these, done to the open message.
         match key.code {
             KeyCode::Char('y' | 'Y') => {
@@ -4302,26 +4318,17 @@ impl App {
             return Ok(());
         }
 
-        if matches!(key.code, KeyCode::Char('r') | KeyCode::Char('R'))
-            && !key.modifiers.contains(KeyModifiers::CONTROL)
-            && !key.modifiers.contains(KeyModifiers::ALT)
-        {
+        if matches!(key.code, KeyCode::Char('r') | KeyCode::Char('R')) {
             self.open_reply(ReplyKind::Author)?;
             return Ok(());
         }
 
-        if matches!(key.code, KeyCode::Char('a') | KeyCode::Char('A'))
-            && !key.modifiers.contains(KeyModifiers::CONTROL)
-            && !key.modifiers.contains(KeyModifiers::ALT)
-        {
+        if matches!(key.code, KeyCode::Char('a') | KeyCode::Char('A')) {
             self.open_reply(ReplyKind::All)?;
             return Ok(());
         }
 
-        if matches!(key.code, KeyCode::Char('f') | KeyCode::Char('F'))
-            && !key.modifiers.contains(KeyModifiers::CONTROL)
-            && !key.modifiers.contains(KeyModifiers::ALT)
-        {
+        if matches!(key.code, KeyCode::Char('f') | KeyCode::Char('F')) {
             self.open_forward()?;
             return Ok(());
         }
@@ -8868,6 +8875,49 @@ mod tests {
         assert_eq!(app.mailbox.messages.len(), 1);
         assert_eq!(app.message_view.as_ref().map(|v| v.message_id), Some(2));
         assert_eq!(app.message_view.as_ref().map(|v| v.message_index), Some(0));
+    }
+
+    #[test]
+    fn a_letter_with_ctrl_or_alt_is_no_shortcut() {
+        let press_modified = |app: &mut App| {
+            for modifiers in [
+                KeyModifiers::CONTROL,
+                KeyModifiers::ALT,
+                KeyModifiers::ALT | KeyModifiers::SHIFT,
+            ] {
+                for ch in "sSyYuUcCaAfFdD#!$+=-/.jJkKgG ".chars() {
+                    app.handle_key(KeyEvent::new(KeyCode::Char(ch), modifiers))
+                        .unwrap();
+                }
+            }
+        };
+        let messages = (1..=3)
+            .map(|id| make_message(id, MessageStatus::Read))
+            .collect();
+        let mut app = test_app(messages);
+
+        press_modified(&mut app);
+        let unchanged = |app: &App| {
+            assert!(app.scheduled_actions.is_empty());
+            assert!(app.commit_batches.is_empty());
+            assert!(app.compose.is_none() && app.search.is_none());
+            assert!(app.message_loader.is_none() && app.pending_shortcut.is_none());
+            assert_eq!(app.mailbox.selected, Some(0));
+        };
+        unchanged(&app);
+
+        press(&mut app, KeyCode::Enter);
+        viewing(&mut app, 1);
+        press_modified(&mut app);
+        unchanged(&app);
+        let view = app.message_view.as_ref().expect("still open");
+        assert!(!view.unformatted);
+        assert_eq!(view.scroll, 0);
+
+        // Shift alone is how some of them are typed.
+        app.handle_key(KeyEvent::new(KeyCode::Char('!'), KeyModifiers::SHIFT))
+            .unwrap();
+        assert_eq!(app.scheduled_actions.len(), 1);
     }
 
     #[test]
