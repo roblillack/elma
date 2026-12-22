@@ -259,6 +259,15 @@ impl LeafPart<'_> {
             return PartRole::Attachment;
         }
 
+        let is_text = self.major_type.eq_ignore_ascii_case("text");
+
+        // A Content-ID on text without a file name is not there for the body to
+        // point at: the part is the body, named as the root of a
+        // `multipart/related`.
+        if self.has_content_id && is_text && !self.has_filename {
+            return PartRole::Body;
+        }
+
         // A Content-ID on a part the sender did not mark as an attachment is
         // there for the body to reference as `cid:…` — the logo in an HTML
         // mail. Whether the body *does* reference it cannot be checked from the
@@ -278,9 +287,7 @@ impl LeafPart<'_> {
 
         // What is left is either body text or something the reader cannot see
         // any other way.
-        if self.major_type.eq_ignore_ascii_case("multipart")
-            || self.major_type.eq_ignore_ascii_case("text")
-        {
+        if is_text || self.major_type.eq_ignore_ascii_case("multipart") {
             PartRole::Body
         } else {
             PartRole::Attachment

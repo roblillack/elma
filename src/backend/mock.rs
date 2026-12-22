@@ -597,10 +597,6 @@ impl MockBackend {
                 // here is referenced by the body.
                 inline: false,
             });
-            content_state.parts.push(MessageContentPart {
-                content_type: attachment.mime_type.clone(),
-                content: attachment.data.clone(),
-            });
         }
 
         let mut mailboxes = self.mailboxes.lock().expect("mailboxes mutex poisoned");
