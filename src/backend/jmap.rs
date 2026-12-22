@@ -2620,6 +2620,10 @@ fn build_message(
     })
 }
 
+/// The status a message is listed with.
+///
+/// Being in Archive is not one: that is where the message is, and saying so
+/// would leave no room for whether it has been read.
 fn determine_status(data: &FetchedEmail, cache: &MailboxCache) -> MessageStatus {
     let contains = |kind: MailboxKind| {
         if let Some(id) = cache.id_for_kind(kind) {
@@ -2633,8 +2637,6 @@ fn determine_status(data: &FetchedEmail, cache: &MailboxCache) -> MessageStatus 
         MessageStatus::Deleted
     } else if contains(MailboxKind::Spam) {
         MessageStatus::Spam
-    } else if !contains(MailboxKind::Inbox) && contains(MailboxKind::Archive) {
-        MessageStatus::Archived
     } else if data
         .keywords
         .iter()
@@ -3969,6 +3971,19 @@ mod tests {
             ("mb-archive", "Archive", Some(MailboxKind::Archive)),
             ("mb-news", "Newsletters", None),
         ])
+    }
+
+    #[test]
+    fn an_archived_message_shows_whether_it_has_been_read() {
+        let cache = cache(&[
+            ("mb-archive", "Archive", Some(MailboxKind::Archive)),
+            ("mb-trash", "Trash", Some(MailboxKind::Trash)),
+        ]);
+        let status = |mailbox, keywords| determine_status(&email(&[mailbox], keywords), &cache);
+
+        assert_eq!(status("mb-archive", &[]), MessageStatus::New);
+        assert_eq!(status("mb-archive", &["$seen"]), MessageStatus::Read);
+        assert_eq!(status("mb-trash", &["$seen"]), MessageStatus::Deleted);
     }
 
     #[test]

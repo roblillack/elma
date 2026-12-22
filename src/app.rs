@@ -3934,7 +3934,11 @@ impl App {
 
             match msg.status {
                 MessageStatus::New | MessageStatus::Read => {
-                    text.push_str(" r:Reply y:Archive d:Delete");
+                    text.push_str(if in_archive {
+                        " r:Reply y:Unarchive d:Delete"
+                    } else {
+                        " r:Reply y:Archive d:Delete"
+                    });
                 }
                 MessageStatus::Deleted => {
                     if in_trash {
@@ -9126,6 +9130,36 @@ mod tests {
         backend.complete_with_failures(&[1].into_iter().collect());
         app.poll_commit_updates();
         assert_eq!(marks(&app), (false, false), "the server has neither");
+    }
+
+    #[test]
+    fn u_toggles_unread_in_the_archive() {
+        let backend = Arc::new(DeferredBackend::new());
+        let mut app = test_app_with_backend(
+            vec![make_message(1, MessageStatus::New)],
+            Arc::clone(&backend) as Arc<dyn MailBackend>,
+        );
+        app.current_mailbox = MailboxKind::Archive;
+        assert!(app.inbox_action_bar().contains("y:Unarchive"));
+
+        for (status, action) in [
+            (MessageStatus::Read, ActionType::MarkAsRead),
+            (MessageStatus::New, ActionType::MarkAsUnread),
+        ] {
+            press(&mut app, KeyCode::Char('u'));
+            assert_eq!(app.mailbox.messages[0].status, status);
+            assert!(app.scheduled_actions.is_empty());
+            let pending = backend.pending.lock().unwrap();
+            let (actions, _) = pending.last().expect("a submitted action");
+            assert_eq!(actions[0].action_type, action);
+        }
+
+        // Unread mail returns to the Inbox unread.
+        press(&mut app, KeyCode::Char('y'));
+        assert_eq!(
+            app.scheduled_actions[0].action_type,
+            ActionType::MoveToInboxUnread
+        );
     }
 
     #[test]
