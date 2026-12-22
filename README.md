@@ -64,6 +64,10 @@ If no configuration is found the client falls back to the mock backend so you
 can continue exploring the UI without network access. New mock messages arrive
 every few seconds to keep the inbox active.
 
+A file with a password or token in it should be yours alone to read
+(`chmod 600 ~/.elmarc`). On Unix, Elma warns at startup if the group or others
+have access to it.
+
 ### Credentials from a command
 
 A password or token does not have to be in the file. `password_command` and

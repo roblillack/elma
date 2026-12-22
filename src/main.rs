@@ -62,6 +62,13 @@ fn main() -> Result<()> {
     let config_file = ConfigFile::new(config);
     let config = config_file.load()?;
 
+    let exposure = config
+        .as_ref()
+        .and_then(|config| config_file.exposure(config));
+    if let Some(warning) = &exposure {
+        eprintln!("Warning: {warning}");
+    }
+
     // Sign-in runs with the terminal to itself, before the alternate screen is
     // entered: it has a URL to show and a browser to wait for.
     if let Some(account) = login {
@@ -104,6 +111,10 @@ fn main() -> Result<()> {
         app.listen_for_passphrases(prompts);
     }
     app.set_plain_text_lists(plain_text_lists);
+    // What was printed above is out of sight while the interface is up.
+    if let Some(warning) = exposure {
+        app.set_startup_notice(warning);
+    }
     run(&mut app, theme).context("failed while running application loop")
 }
 
@@ -287,6 +298,31 @@ impl ConfigFile {
         let config = toml::from_str(&raw)
             .with_context(|| format!("unable to parse configuration file {self}"))?;
         Ok(Some(config))
+    }
+
+    /// What to say if `config`, read from this file, has a password or token
+    /// in it that other users of the machine can get at.
+    #[cfg(unix)]
+    fn exposure(&self, config: &Config) -> Option<String> {
+        use std::os::unix::fs::PermissionsExt;
+
+        const GROUP_AND_OTHERS: u32 = 0o077;
+
+        let path = self.path.as_ref()?;
+        let mode = fs::metadata(path).ok()?.permissions().mode();
+        if !config.holds_credentials() || mode & GROUP_AND_OTHERS == 0 {
+            return None;
+        }
+        Some(format!(
+            "{self} contains credentials and is accessible by other users; run `chmod go-rwx {}`",
+            shell_words::quote(&path.to_string_lossy())
+        ))
+    }
+
+    /// Only Unix permissions are checked.
+    #[cfg(not(unix))]
+    fn exposure(&self, _config: &Config) -> Option<String> {
+        None
     }
 }
 
@@ -865,6 +901,17 @@ struct Config {
     accounts: Option<Vec<AccountConfig>>,
 }
 
+#[cfg(unix)]
+impl Config {
+    /// Whether a password or token is written out in the file.
+    fn holds_credentials(&self) -> bool {
+        self.accounts
+            .iter()
+            .flatten()
+            .any(|account| account.password.is_some() || account.token.is_some())
+    }
+}
+
 #[derive(Clone, Deserialize)]
 struct AccountConfig {
     name: Option<String>,
@@ -1075,6 +1122,39 @@ mod tests {
             named: false,
         };
         assert!(default.load().expect("no error").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn credentials_that_others_can_access_are_warned_about() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let path = directory.path().join("my config.toml");
+        let exposure = |setting: &str, mode: u32| {
+            fs::write(
+                &path,
+                format!("[[accounts]]\nbackend = \"jmap\"\n{setting}\n"),
+            )
+            .expect("the file to be written");
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode))
+                .expect("the permissions to be set");
+            let file = ConfigFile::new(Some(path.clone()));
+            let config = file.load().unwrap().unwrap();
+            file.exposure(&config)
+        };
+
+        for setting in ["password = \"s3cret\"", "token = \"s3cret\""] {
+            for mode in [0o644, 0o640, 0o604, 0o620] {
+                let warning = exposure(setting, mode).expect("others have access");
+                assert!(
+                    warning.contains(&format!("chmod go-rwx '{}'", path.display())),
+                    "{warning}"
+                );
+            }
+            assert_eq!(exposure(setting, 0o600), None);
+        }
+        assert_eq!(exposure("password_command = \"pass mail\"", 0o644), None);
     }
 
     #[test]
