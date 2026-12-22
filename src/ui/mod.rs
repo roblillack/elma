@@ -2101,13 +2101,14 @@ fn security_line(security: &SecurityInfo, theme: Theme) -> Line<'static> {
 fn message_metadata_lines(view: &MessageViewState, width: u16) -> Vec<Line<'static>> {
     let message = &view.message;
     let date_line = {
-        let year = message.sent.year();
-        let month = message.sent.month() as u8;
-        let day = message.sent.day();
-        let hour = message.sent.hour();
-        let minute = message.sent.minute();
-        let second = message.sent.second();
-        let total_minutes = message.sent.offset().whole_minutes() as i32;
+        let sent = clock::to_local(message.sent);
+        let year = sent.year();
+        let month = sent.month() as u8;
+        let day = sent.day();
+        let hour = sent.hour();
+        let minute = sent.minute();
+        let second = sent.second();
+        let total_minutes = sent.offset().whole_minutes() as i32;
         let sign = if total_minutes < 0 { '-' } else { '+' };
         let abs_minutes = total_minutes.abs();
         let offset_hours = abs_minutes / 60;
