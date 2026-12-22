@@ -30,39 +30,36 @@ const TICK_RATE: Duration = Duration::from_millis(100);
 const DEFAULT_JMAP_SESSION_URL: &str = "https://api.fastmail.com/jmap/session";
 
 fn main() -> Result<()> {
-    let mut args = std::env::args().skip(1).peekable();
-    let mut demo_mode = false;
-    let mut no_colour = false;
-    let mut login: Option<Option<String>> = None;
-
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "-D" | "--demo" => demo_mode = true,
-            "--no-color" | "--no-colour" => no_colour = true,
-            "-L" | "--login" => {
-                // The account is optional: with a single OAuth account there is
-                // nothing to disambiguate.
-                let named = args.peek().is_some_and(|next| !next.starts_with('-'));
-                login = Some(if named { args.next() } else { None });
-            }
-            "-h" | "--help" => {
-                print_usage();
-                return Ok(());
-            }
-            _ => {
-                eprintln!("Unknown argument: {arg}");
-                print_usage();
-                return Ok(());
-            }
+    let options = match parse_args(std::env::args().skip(1))? {
+        Invocation::Run(options) => options,
+        Invocation::Help => {
+            print_usage();
+            return Ok(());
         }
-    }
+        Invocation::Version => {
+            println!("elma {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        Invocation::Unknown(arg) => {
+            eprintln!("Unknown argument: {arg}");
+            print_usage();
+            return Ok(());
+        }
+    };
+    let Options {
+        demo_mode,
+        no_colour,
+        login,
+        config,
+    } = options;
 
-    let config = load_config()?;
+    let config_file = ConfigFile::new(config);
+    let config = config_file.load()?;
 
     // Sign-in runs with the terminal to itself, before the alternate screen is
     // entered: it has a URL to show and a browser to wait for.
     if let Some(account) = login {
-        return sign_in_to_account(config, account.as_deref());
+        return sign_in_to_account(config, &config_file, account.as_deref());
     }
 
     let theme = ThemePreference::resolve(
@@ -70,7 +67,7 @@ fn main() -> Result<()> {
         config.as_ref().and_then(|config| config.theme.as_deref()),
         terminal::no_colour_in_env(),
     )
-    .with_context(|| format!("invalid theme in {}", config_path_display()))?;
+    .with_context(|| format!("invalid theme in {config_file}"))?;
 
     // Like `--login`, before the alternate screen is entered.
     if !demo_mode && let Some(config) = &config {
@@ -83,7 +80,7 @@ fn main() -> Result<()> {
             .and_then(|config| config.plain_text_lists.as_deref())
             .unwrap_or_default(),
     )
-    .with_context(|| format!("invalid plain_text_lists in {}", config_path_display()))?;
+    .with_context(|| format!("invalid plain_text_lists in {config_file}"))?;
 
     // Workers that find a key locked ask through `asker`; the UI answers
     // from `prompts`.
@@ -94,7 +91,7 @@ fn main() -> Result<()> {
             prompts
         });
 
-    let accounts = load_accounts(demo_mode, config)?;
+    let accounts = load_accounts(demo_mode, config, &config_file)?;
 
     let mut app = App::new(accounts).context("failed to initialize application state")?;
     if let Some(prompts) = prompts {
@@ -102,6 +99,54 @@ fn main() -> Result<()> {
     }
     app.set_plain_text_lists(plain_text_lists);
     run(&mut app, theme).context("failed while running application loop")
+}
+
+/// What the command line asks for.
+#[derive(Debug, PartialEq, Eq)]
+enum Invocation {
+    Run(Options),
+    Help,
+    Version,
+    /// An argument that means nothing to Elma.
+    Unknown(String),
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Options {
+    demo_mode: bool,
+    no_colour: bool,
+    /// Sign in instead of starting, to the account named, if one is.
+    login: Option<Option<String>>,
+    /// The configuration file to read instead of `~/.elmarc`.
+    config: Option<PathBuf>,
+}
+
+fn parse_args(args: impl Iterator<Item = String>) -> Result<Invocation> {
+    let mut args = args.peekable();
+    let mut options = Options::default();
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-D" | "--demo" => options.demo_mode = true,
+            "--no-color" | "--no-colour" => options.no_colour = true,
+            "-L" | "--login" => {
+                // The account is optional: with a single OAuth account there is
+                // nothing to disambiguate.
+                options.login = Some(args.next_if(|next| !next.starts_with('-')));
+            }
+            "--config" => {
+                let path = args
+                    .next_if(|next| !next.is_empty() && !next.starts_with('-'))
+                    .ok_or_else(|| anyhow!("--config needs the path of a configuration file"))?;
+                options.config = Some(PathBuf::from(path));
+            }
+            "-V" | "--version" => return Ok(Invocation::Version),
+            "-h" | "--help" => return Ok(Invocation::Help),
+            _ => return Ok(Invocation::Unknown(arg)),
+        }
+    }
+
+    Ok(Invocation::Run(options))
 }
 
 fn run(app: &mut App, theme_preference: ThemePreference) -> Result<()> {
@@ -150,19 +195,25 @@ USAGE:
     elma [OPTIONS]
 
 OPTIONS:
-    -D, --demo             Show a built-in demo mailbox instead of the accounts
-                           in ~/.elmarc (also shown if none are configured)
+    -D, --demo             Show a built-in demo mailbox instead of the configured
+                           accounts (also shown if none are configured)
         --no-color         Draw without colour, in bold and reverse video only
                            (also honours the NO_COLOR environment variable)
     -L, --login [ACCOUNT]  Sign in to a JMAP account in the browser and
                            store the token, then exit
+        --config <PATH>    Read this configuration file instead of ~/.elmarc
+    -V, --version          Show the version
     -h, --help             Show this help message";
 
 fn print_usage() {
     println!("{USAGE}");
 }
 
-fn load_accounts(demo_mode: bool, config: Option<Config>) -> Result<Vec<AccountDescriptor>> {
+fn load_accounts(
+    demo_mode: bool,
+    config: Option<Config>,
+    config_file: &ConfigFile,
+) -> Result<Vec<AccountDescriptor>> {
     if demo_mode {
         return Ok(vec![AccountDescriptor::new(
             "Demo",
@@ -183,8 +234,7 @@ fn load_accounts(demo_mode: bool, config: Option<Config>) -> Result<Vec<AccountD
         }
         None => {
             eprintln!(
-                "No configuration file at {}; using demo backend (use --demo to hide this message).",
-                config_path_display()
+                "No configuration file at {config_file}; using demo backend (use --demo to hide this message)."
             );
             Ok(vec![AccountDescriptor::new(
                 "Demo",
@@ -194,26 +244,54 @@ fn load_accounts(demo_mode: bool, config: Option<Config>) -> Result<Vec<AccountD
     }
 }
 
-/// Read and parse `~/.elmarc`, if there is one.
-///
-/// Everything the file configures is worked out from the one value this
-/// returns, so a run cannot end up reading it twice and disagreeing with
-/// itself.
-fn load_config() -> Result<Option<Config>> {
-    let path = match config_path() {
-        Some(path) => path,
-        None => return Ok(None),
-    };
+/// The configuration file of this run: `~/.elmarc`, or the one `--config`
+/// names.
+struct ConfigFile {
+    /// `None` if there is no home directory to look in.
+    path: Option<PathBuf>,
+    /// Whether `--config` named it.  Such a file has to exist: starting with
+    /// the demo mailbox instead would hide a mistyped path.
+    named: bool,
+}
 
-    if !path.exists() {
-        return Ok(None);
+impl ConfigFile {
+    fn new(named: Option<PathBuf>) -> Self {
+        Self {
+            named: named.is_some(),
+            path: named.or_else(default_config_path),
+        }
     }
 
-    let raw = fs::read_to_string(&path)
-        .with_context(|| format!("unable to read configuration file {}", path.display()))?;
-    let config = toml::from_str(&raw)
-        .with_context(|| format!("unable to parse configuration file {}", path.display()))?;
-    Ok(Some(config))
+    /// Read and parse the file, if there is one.
+    ///
+    /// Everything the file configures is worked out from the one value this
+    /// returns, so a run cannot end up reading it twice and disagreeing with
+    /// itself.
+    fn load(&self) -> Result<Option<Config>> {
+        let Some(path) = &self.path else {
+            return Ok(None);
+        };
+
+        if !self.named && !path.exists() {
+            return Ok(None);
+        }
+
+        let raw = fs::read_to_string(path)
+            .with_context(|| format!("unable to read configuration file {self}"))?;
+        let config = toml::from_str(&raw)
+            .with_context(|| format!("unable to parse configuration file {self}"))?;
+        Ok(Some(config))
+    }
+}
+
+/// Where the configuration is, or would be, for a message about it.
+impl std::fmt::Display for ConfigFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.path {
+            Some(path) => path.display().fmt(f),
+            None => f.write_str(".elmarc"),
+        }
+    }
 }
 
 fn accounts_from_config(config: Option<Config>) -> Result<Option<Vec<AccountDescriptor>>> {
@@ -422,7 +500,11 @@ fn jmap_setup_from_config(config: &mut AccountConfig, index: usize) -> Result<Jm
 ///
 /// Runs instead of the application rather than inside it: the flow has a URL to
 /// show, a browser to wait for, and nothing to draw.
-fn sign_in_to_account(config: Option<Config>, requested: Option<&str>) -> Result<()> {
+fn sign_in_to_account(
+    config: Option<Config>,
+    config_file: &ConfigFile,
+    requested: Option<&str>,
+) -> Result<()> {
     let entries = config
         .and_then(|config| config.accounts)
         .unwrap_or_default();
@@ -434,8 +516,7 @@ fn sign_in_to_account(config: Option<Config>, requested: Option<&str>) -> Result
 
     if candidates.is_empty() {
         return Err(anyhow!(
-            "no JMAP account is configured in {}, so there is nothing to sign in to",
-            config_path_display()
+            "no JMAP account is configured in {config_file}, so there is nothing to sign in to"
         ));
     }
 
@@ -591,15 +672,8 @@ fn account_label(entry: &AccountConfig, index: usize) -> String {
 
 /// `.elmarc` in the home directory: `$HOME` on Unix, the user profile
 /// (`%USERPROFILE%`) on Windows, where `HOME` is usually not set at all.
-fn config_path() -> Option<PathBuf> {
+fn default_config_path() -> Option<PathBuf> {
     std::env::home_dir().map(|home| home.join(".elmarc"))
-}
-
-/// Where the configuration would be, for an error message about what is in it.
-fn config_path_display() -> String {
-    config_path()
-        .map(|path| path.display().to_string())
-        .unwrap_or_else(|| ".elmarc".to_string())
 }
 
 /// The `[pgp]` table.  Every field is optional: with none of them, GnuPG's
@@ -815,6 +889,78 @@ mod tests {
     fn pgp(toml_source: &str) -> Option<openpgp::Settings> {
         let config: Config = toml::from_str(toml_source).expect("configuration should parse");
         pgp_settings(config.pgp.as_ref())
+    }
+
+    fn parse(args: &[&str]) -> Result<Invocation> {
+        parse_args(args.iter().map(|arg| arg.to_string()))
+    }
+
+    #[test]
+    fn the_command_line_is_read_into_options() {
+        assert_eq!(parse(&[]).unwrap(), Invocation::Run(Options::default()));
+        assert_eq!(
+            parse(&["--login", "--config", "work.toml", "--no-color", "-D"]).unwrap(),
+            Invocation::Run(Options {
+                demo_mode: true,
+                no_colour: true,
+                login: Some(None),
+                config: Some(PathBuf::from("work.toml")),
+            })
+        );
+        assert_eq!(
+            parse(&["-L", "Work"]).unwrap(),
+            Invocation::Run(Options {
+                login: Some(Some("Work".to_string())),
+                ..Options::default()
+            })
+        );
+        for version in ["-V", "--version"] {
+            assert_eq!(parse(&[version]).unwrap(), Invocation::Version);
+        }
+        assert_eq!(
+            parse(&["--colour"]).unwrap(),
+            Invocation::Unknown("--colour".to_string())
+        );
+    }
+
+    #[test]
+    fn the_config_option_needs_a_path() {
+        assert!(parse(&["--config"]).is_err());
+        assert!(parse(&["--config", "--demo"]).is_err());
+    }
+
+    #[test]
+    fn a_configuration_file_named_on_the_command_line_is_read() {
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let path = directory.path().join("work.toml");
+        fs::write(&path, "theme = \"mono\"\n").expect("the file to be written");
+
+        let config = ConfigFile::new(Some(path))
+            .load()
+            .expect("the file should be read")
+            .expect("the file exists");
+        assert_eq!(config.theme.as_deref(), Some("mono"));
+    }
+
+    /// Unlike `~/.elmarc`, whose absence starts the demo mailbox.
+    #[test]
+    fn a_configuration_file_named_on_the_command_line_has_to_exist() {
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let path = directory.path().join("missing.toml");
+
+        let error = ConfigFile::new(Some(path.clone()))
+            .load()
+            .expect_err("a missing file is a mistake");
+        assert!(
+            error.to_string().contains(&path.display().to_string()),
+            "{error}"
+        );
+
+        let default = ConfigFile {
+            path: Some(path),
+            named: false,
+        };
+        assert!(default.load().expect("no error").is_none());
     }
 
     #[test]

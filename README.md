@@ -54,6 +54,9 @@ Supported backends are:
 - `demo`: A mock backend that generates fake messages for demonstration
   purposes.
 
+`--config <path>` reads another file instead of `~/.elmarc`, also together with
+`--login`.
+
 `type` is accepted as a spelling of `backend`, and `username` as a spelling of
 `email`.
 
