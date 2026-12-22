@@ -5951,7 +5951,8 @@ impl App {
         // Re-saving replaces the old draft, so whatever is left out here is
         // gone for good.
         let content = &loaded.content;
-        let to = if content.to.is_empty() {
+        let named = !(content.to.is_empty() && content.cc.is_empty() && content.bcc.is_empty());
+        let to = if !named {
             &message.recipients
         } else {
             &content.to

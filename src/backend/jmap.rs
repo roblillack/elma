@@ -11,7 +11,7 @@ use crate::{
         OutgoingMessage, PartRole, compose_address, list_post_address,
         mime::{
             build_compose_message, build_message_content as build_raw_message_content,
-            looks_protected,
+            looks_protected, unfinished_header,
         },
         oauth::OAuthCredential,
         retry_backoff,
@@ -1041,6 +1041,9 @@ impl JmapInner {
             EmailProperty::Header(email::Header::as_text("X-Mailer", false)),
             EmailProperty::Header(mail_followup_to_header()),
             EmailProperty::Header(list_post_header()),
+            EmailProperty::Header(unfinished("To")),
+            EmailProperty::Header(unfinished("Cc")),
+            EmailProperty::Header(unfinished("Bcc")),
         ]);
         {
             let args = get.arguments();
@@ -2017,12 +2020,8 @@ impl JmapInner {
         Ok((identity, own_addresses))
     }
 
-    /// Build the message to submit or, with `keep_bcc`, the draft to store.
-    fn build_compose_email(
-        &self,
-        outgoing: OutgoingMessage,
-        keep_bcc: bool,
-    ) -> Result<LettreEmail> {
+    /// Build the message to submit or, with `draft`, the draft to store.
+    fn build_compose_email(&self, outgoing: OutgoingMessage, draft: bool) -> Result<LettreEmail> {
         let from = LettreMailbox::new(
             self.identity.name.clone(),
             self.identity
@@ -2030,7 +2029,7 @@ impl JmapInner {
                 .parse()
                 .with_context(|| format!("invalid identity email: {}", self.identity.email))?,
         );
-        build_compose_message(from, outgoing, keep_bcc)
+        build_compose_message(from, outgoing, draft)
     }
 }
 
@@ -2790,9 +2789,9 @@ fn build_message_content(email: &JmapEmail) -> Result<MessageContent> {
         mailer,
         parts,
         attachments,
-        to: compose_addresses(email.to()),
-        cc: compose_addresses(email.cc()),
-        bcc: compose_addresses(email.bcc()),
+        to: recipients(email, "To", email.to()),
+        cc: recipients(email, "Cc", email.cc()),
+        bcc: recipients(email, "Bcc", email.bcc()),
         from: compose_addresses(email.from()),
         reply_to: compose_addresses(email.reply_to()),
         mail_followup_to: match email.header(&mail_followup_to_header()) {
@@ -2808,6 +2807,24 @@ fn build_message_content(email: &JmapEmail) -> Result<MessageContent> {
         },
         security: None,
     })
+}
+
+/// The recipients in `field`, with those a draft of Elma's has not finished.
+fn recipients(
+    email: &JmapEmail,
+    field: &str,
+    addresses: Option<&[email::EmailAddress]>,
+) -> Vec<String> {
+    let mut recipients = compose_addresses(addresses);
+    if let Some(email::HeaderValue::AsText(text)) = email.header(&unfinished(field)) {
+        recipients.push(text.trim().to_string());
+    }
+    recipients
+}
+
+/// [`unfinished_header`] in the form it is asked for and looked up by.
+fn unfinished(field: &str) -> email::Header {
+    email::Header::as_text(unfinished_header(field), false)
 }
 
 /// `Mail-Followup-To`, which JMAP has no property of its own for.  The request
@@ -3946,6 +3963,21 @@ mod tests {
         );
         assert_eq!(content.cc, ["Bob <bob@example.com>"]);
         assert_eq!(content.bcc, ["boss@example.com"]);
+    }
+
+    #[test]
+    fn a_draft_reads_back_the_recipients_that_are_not_finished() {
+        let email: JmapEmail = serde_json::from_value(serde_json::json!({
+            "id": "M1",
+            "to": [{"name": null, "email": "ann@example.com"}],
+            "header:X-Elma-Unfinished-To:asText": "john@, bob",
+            "header:X-Elma-Unfinished-Cc:asText": null,
+        }))
+        .expect("parsing the canned email");
+
+        let content = build_message_content(&email).expect("content builds");
+        assert_eq!(content.to, ["ann@example.com", "john@, bob"]);
+        assert!(content.cc.is_empty());
     }
 
     /// The forms RFC 8621 (section 4.1.2) allows for each header.  A server
