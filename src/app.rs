@@ -5353,7 +5353,7 @@ impl App {
             argv.push(editor_command);
         }
 
-        let mut temp_file = match NamedTempFile::new() {
+        let mut temp_file = match editor_temp_file() {
             Ok(file) => file,
             Err(err) => {
                 if let Some(compose) = self.compose.as_mut() {
@@ -6722,6 +6722,12 @@ fn editor_command(visual: Option<String>, editor: Option<String>) -> String {
         .flatten()
         .find(|command| !command.trim().is_empty())
         .unwrap_or_else(|| "vi".to_string())
+}
+
+/// The file a message is edited in.  Its body is Markdown, which the suffix
+/// tells the editor.
+fn editor_temp_file() -> io::Result<NamedTempFile> {
+    tempfile::Builder::new().suffix(".md").tempfile()
 }
 
 /// Append a warning to `base` when attachments could not be carried over.
@@ -8967,6 +8973,15 @@ mod tests {
         assert_eq!(editor_command(set(""), set("ed")), "ed");
         assert_eq!(editor_command(set("code --wait"), None), "code --wait");
         assert_eq!(editor_command(None, None), "vi");
+    }
+
+    #[test]
+    fn the_editor_is_given_a_markdown_file() {
+        let file = editor_temp_file().expect("temp file");
+        assert_eq!(
+            file.path().extension().and_then(|suffix| suffix.to_str()),
+            Some("md")
+        );
     }
 
     /// Drive the editor helper the way [`App::edit_compose_body`] does.
