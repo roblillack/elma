@@ -136,6 +136,9 @@ minute. Sent messages are saved to the Sent folder.
 
 ### JMAP accounts
 
+New mail and other changes show up as soon as the server announces them. A
+server without an event stream is asked every 45 seconds.
+
 A JMAP account signs in one of three ways, and reads its session object from
 `url` — which defaults to Fastmail's endpoint:
 
