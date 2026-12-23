@@ -1,13 +1,16 @@
-//! Gmail backend built on the IMAP protocol.
+//! Backend for mail servers that speak IMAP and SMTP, Gmail among them.
 //!
 //! The implementation shares the same public contract as the mock backend but runs
 //! all network I/O on an internal Tokio runtime.  Actions are processed asynchronously
-//! so the terminal UI never blocks while Gmail applies flag and mailbox updates.
+//! so the terminal UI never blocks while the server applies flag and mailbox updates.
+//!
+//! What only some servers can do -- Gmail's labels, `MOVE`, `IDLE` -- is in
+//! [`Features`], and everything else gets by without.
 
 use crate::{
     backend::{
         ActionStatus, BackendEvent, FAILURES_BEFORE_REPORT, LeafPart, MailBackend, MailboxSnapshot,
-        OutgoingMessage,
+        NotStored, OutgoingMessage,
         mime::{build_compose_message, build_message_content},
         retry_backoff,
     },
@@ -27,7 +30,11 @@ use imap_proto::{
     MailboxDatum, NameAttribute, Response, Status,
 };
 use lettre::{
-    Message as LettreEmail, SmtpTransport, Transport, message::Mailbox as LettreMailbox,
+    Message as LettreEmail, SmtpTransport, Transport,
+    message::{
+        Mailbox as LettreMailbox, Mailboxes as LettreMailboxes,
+        header::{Bcc, Headers as LettreHeaders},
+    },
     transport::smtp::authentication::Credentials,
 };
 use mailparse;
@@ -47,6 +54,7 @@ use std::{
 use time::OffsetDateTime;
 use tokio::time as tokio_time;
 use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
     runtime::Runtime,
     sync::{Mutex as AsyncMutex, oneshot},
@@ -75,7 +83,7 @@ mod debug_logging {
     const MAX_PENDING_BYTES: usize = 64 * 1024;
 
     fn logger() -> Result<Arc<DebugLog>> {
-        DebugLog::global(LogKind::GmailImap)
+        DebugLog::global(LogKind::Imap)
     }
 
     /// Register the account password so it can never reach the trace, no matter
@@ -619,7 +627,7 @@ mod debug_logging {
 
 use debug_logging::{LoggedTlsStream, log_backend_event, register_secret, wrap_stream};
 
-/// What an IMAP session runs over: TLS to Gmail, or a scripted server in tests.
+/// What an IMAP session runs over: TLS, or a bare connection.
 trait ImapStream:
     tokio::io::AsyncRead + tokio::io::AsyncWrite + std::fmt::Debug + Send + Unpin
 {
@@ -633,8 +641,6 @@ impl<T> ImapStream for T where
 type AsyncSession = Session<LoggedTlsStream>;
 type AsyncIdleHandle = IdleHandle<LoggedTlsStream>;
 
-const GMAIL_HOST: &str = "imap.gmail.com";
-const GMAIL_PORT: u16 = 993;
 const DEFAULT_STARRED_LABEL: &str = "[Gmail]/Starred";
 const DEFAULT_IMPORTANT_LABEL: &str = "[Gmail]/Important";
 const DEFAULT_ARCHIVE_LABEL: &str = "[Gmail]/All Mail";
@@ -650,8 +656,8 @@ const FETCH_MESSAGE_QUERY: &str = "(FLAGS INTERNALDATE RFC822.SIZE ENVELOPE UID 
 const FETCH_MESSAGE_QUERY_WITHOUT_STRUCTURE: &str = "(FLAGS INTERNALDATE RFC822.SIZE ENVELOPE UID)";
 /// Format of the IMAP `INTERNALDATE` attribute (RFC 3501 section 2.3.3).
 const INTERNAL_DATE_FORMAT: &str = "%d-%b-%Y %H:%M:%S %z";
-/// How many times [`GmailInner::drain_exists`] re-enters
-/// [`GmailInner::handle_exists`] before leaving the rest to the IDLE loop.
+/// How many times [`ImapInner::drain_exists`] re-enters
+/// [`ImapInner::handle_exists`] before leaving the rest to the IDLE loop.
 const MAX_EXISTS_DRAIN_ROUNDS: usize = 4;
 /// How many times a backfill run redials *without a batch succeeding in
 /// between* before leaving the rest of the mailbox to the next attempt.
@@ -672,11 +678,106 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 /// The slowest a message body may download, or a draft upload, before it
 /// counts as stalled: 8 kbit/s.  See [`transfer_timeout`].
 const MIN_TRANSFER_RATE: usize = 1024;
-/// How long [`GmailInner::pause_idle`] waits for the IDLE task to hand the
+/// How long [`ImapInner::pause_idle`] waits for the IDLE task to hand the
 /// session back before giving up on it.
 const IDLE_STOP_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// TLS settings shared by every connection to Gmail.
+/// How often a server without IDLE is asked for news.
+const POLL_INTERVAL: Duration = Duration::from_secs(60);
+
+/// How the connection to a server is protected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Security {
+    /// TLS from the first byte.
+    Tls,
+    /// TLS after asking for it, and no login without.
+    StartTls,
+    /// Nothing at all: the password can be read along the way.
+    None,
+}
+
+/// Where a server listens.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Server {
+    pub host: String,
+    pub port: u16,
+    pub security: Security,
+}
+
+/// An account on an IMAP and an SMTP server.
+pub struct ImapConfig {
+    /// The address mail is sent from.
+    pub email: String,
+    /// What recipients see next to the address.
+    pub display_name: Option<String>,
+    pub imap: Server,
+    pub username: String,
+    pub password: String,
+    pub smtp: Server,
+    pub smtp_username: String,
+    pub smtp_password: String,
+}
+
+/// What a server can do beyond plain IMAP.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Features {
+    /// Gmail's extensions, and all that comes with them: folders are labels,
+    /// and what is sent is stored by the server.
+    gmail: bool,
+    /// `UID MOVE` (RFC 6851).
+    moves: bool,
+    /// `IDLE` (RFC 2177).
+    idle: bool,
+    /// `UID EXPUNGE` (RFC 4315).
+    uid_expunge: bool,
+    /// Folders are marked with what they are for (RFC 6154).
+    special_use: bool,
+}
+
+impl Features {
+    const GMAIL: Self = Self {
+        gmail: true,
+        moves: true,
+        idle: true,
+        uid_expunge: true,
+        special_use: true,
+    };
+}
+
+/// Ask for TLS on `stream`, up to where the handshake begins.
+///
+/// This reads a byte at a time.  Whatever someone slips in after the answer
+/// goes to the handshake, which fails on it, and never passes for something
+/// the server said under encryption.
+async fn request_tls(stream: &mut TcpStream) -> Result<()> {
+    async fn read_line(stream: &mut TcpStream) -> Result<String> {
+        let mut line = Vec::new();
+        while !line.ends_with(b"\n") {
+            if line.len() > 8192 {
+                return Err(anyhow!("the server does not speak IMAP"));
+            }
+            line.push(stream.read_u8().await?);
+        }
+        Ok(String::from_utf8_lossy(&line).trim_end().to_string())
+    }
+
+    let greeting = read_line(stream).await.context("reading IMAP greeting")?;
+    if !greeting.to_ascii_uppercase().starts_with("* OK") {
+        return Err(anyhow!("unexpected IMAP greeting: {greeting}"));
+    }
+    stream.write_all(b"TLS STARTTLS\r\n").await?;
+    loop {
+        let line = read_line(stream).await?;
+        if let Some(answer) = line.strip_prefix("TLS ") {
+            if answer.to_ascii_uppercase().starts_with("OK") {
+                return Ok(());
+            }
+            return Err(anyhow!("the server refuses STARTTLS: {answer}"));
+        }
+    }
+}
+
+/// TLS settings shared by every connection.
 ///
 /// Certificates are checked against the operating system's trust store, so a CA
 /// the machine has been told to trust — a corporate TLS-inspecting proxy, an
@@ -700,24 +801,23 @@ fn tls_config() -> Result<Arc<rustls::ClientConfig>> {
     Ok(Arc::clone(CONFIG.get_or_init(|| config)))
 }
 
-/// Production backend that communicates with Gmail over IMAP.
+/// Production backend that communicates with a server over IMAP.
 ///
 /// A small Tokio runtime is embedded inside the struct so the rest of the
 /// application can stay synchronous.  All long-running work (IDLE loop, action
 /// commits, message downloads) is scheduled onto that runtime.
-pub struct GmailBackend {
-    inner: Arc<GmailInner>,
+pub struct ImapBackend {
+    inner: Arc<ImapInner>,
 }
 
-/// Shared state for the Gmail backend.
+/// Shared state for the IMAP backend.
 ///
-/// `GmailInner` owns the runtime, caches, and mutable data structures so tasks can
+/// `ImapInner` owns the runtime, caches, and mutable data structures so tasks can
 /// coordinate through `Arc` and async locks.
-struct GmailInner {
-    email: String,
-    /// What recipients see next to the address.
-    display_name: Option<String>,
-    password: String,
+struct ImapInner {
+    account: ImapConfig,
+    /// What the server said it can do when last connected.
+    features: Mutex<Features>,
     runtime: Arc<Runtime>,
     session: AsyncMutex<Option<AsyncSession>>,
     state: AsyncMutex<SharedState>,
@@ -752,12 +852,9 @@ struct GmailInner {
     /// [`start_idle_loop`] may re-take the IMAP session before the other
     /// task's [`apply_action_internal`] can use it.
     action_lock: AsyncMutex<()>,
-    /// Where a scripted server listens on loopback, in place of Gmail.
-    #[cfg(test)]
-    test_port: Option<u16>,
 }
 
-/// Cached view of the Gmail mailbox.
+/// Cached view of the open mailbox.
 #[derive(Default)]
 struct SharedState {
     messages: HashMap<MessageId, StoredMessage>,
@@ -792,78 +889,206 @@ struct OpenedSession {
     renumbered: bool,
 }
 
-/// Metadata we retain for every message Gmail reports.
+/// Metadata we retain for every message the server reports.
 struct StoredMessage {
     message: Message,
     seq: u32,
     uid: u32,
 }
 
-/// User-specific Gmail labels that correspond to archive/trash.
-#[derive(Clone)]
+/// A line of `LIST` output.
+struct ListedMailbox {
+    name: String,
+    delimiter: Option<String>,
+    attributes: Vec<NameAttribute<'static>>,
+}
+
+impl ListedMailbox {
+    /// What the server says the mailbox is for.
+    fn role(&self, gmail: bool) -> Option<MailboxKind> {
+        if has_important_attribute(&self.attributes) {
+            return Some(MailboxKind::Important);
+        }
+        self.attributes
+            .iter()
+            .find_map(|attribute| match attribute {
+                // Everywhere else, this one is a view of all folders, and nothing
+                // can be moved into it.
+                NameAttribute::All if gmail => Some(MailboxKind::Archive),
+                NameAttribute::Archive => Some(MailboxKind::Archive),
+                NameAttribute::Trash => Some(MailboxKind::Trash),
+                NameAttribute::Junk => Some(MailboxKind::Spam),
+                NameAttribute::Flagged => Some(MailboxKind::Starred),
+                NameAttribute::Sent => Some(MailboxKind::Sent),
+                NameAttribute::Drafts => Some(MailboxKind::Drafts),
+                _ => None,
+            })
+    }
+
+    /// What the mailbox is for going by its name, where the server does not
+    /// say.
+    fn role_by_name(&self, gmail: bool) -> Option<MailboxKind> {
+        let name = self.name.to_ascii_lowercase();
+        if gmail {
+            // Only correct for English-locale accounts.
+            return (name == "important" || name.ends_with("/important"))
+                .then_some(MailboxKind::Important);
+        }
+        if !is_selectable(&self.attributes) {
+            return None;
+        }
+        // Some servers keep every folder below the Inbox.
+        let delimiter = self.delimiter.as_deref().unwrap_or("/");
+        let name = name
+            .strip_prefix("inbox")
+            .and_then(|rest| rest.strip_prefix(delimiter))
+            .unwrap_or(&name);
+        match name {
+            "sent" | "sent items" | "sent messages" | "sent mail" => Some(MailboxKind::Sent),
+            "drafts" | "draft" => Some(MailboxKind::Drafts),
+            "trash" | "deleted items" | "deleted messages" | "bin" => Some(MailboxKind::Trash),
+            "junk" | "spam" | "junk e-mail" | "junk email" | "junk mail" => Some(MailboxKind::Spam),
+            "archive" | "archives" => Some(MailboxKind::Archive),
+            _ => None,
+        }
+    }
+}
+
+/// The names of the account's folders for archive, trash and so on, as far as
+/// it has them.
+#[derive(Clone, Default)]
 struct SpecialMailboxes {
-    starred: String,
-    important: String,
-    archive: String,
-    spam: String,
-    sent: String,
-    drafts: String,
-    trash: String,
+    starred: Option<String>,
+    important: Option<String>,
+    archive: Option<String>,
+    spam: Option<String>,
+    sent: Option<String>,
+    drafts: Option<String>,
+    trash: Option<String>,
 }
 
 impl SpecialMailboxes {
     /// The IMAP name of `mailbox`.
-    fn name(&self, mailbox: MailboxKind) -> String {
-        match mailbox {
-            MailboxKind::Inbox => "INBOX".to_string(),
-            MailboxKind::Starred => self.starred.clone(),
-            MailboxKind::Important => self.important.clone(),
-            MailboxKind::Sent => self.sent.clone(),
-            MailboxKind::Drafts => self.drafts.clone(),
-            MailboxKind::Archive => self.archive.clone(),
-            MailboxKind::Spam => self.spam.clone(),
-            MailboxKind::Trash => self.trash.clone(),
-            MailboxKind::Folder(folder) => folder.id.clone(),
-        }
+    fn name(&self, mailbox: MailboxKind) -> Result<String> {
+        let name = match mailbox {
+            MailboxKind::Inbox => return Ok("INBOX".to_string()),
+            MailboxKind::Folder(folder) => return Ok(folder.id.clone()),
+            MailboxKind::Starred => &self.starred,
+            MailboxKind::Important => &self.important,
+            MailboxKind::Sent => &self.sent,
+            MailboxKind::Drafts => &self.drafts,
+            MailboxKind::Archive => &self.archive,
+            MailboxKind::Spam => &self.spam,
+            MailboxKind::Trash => &self.trash,
+        };
+        name.clone()
+            .ok_or_else(|| anyhow!("there is no {mailbox} folder on this account"))
     }
-}
 
-impl Default for SpecialMailboxes {
-    fn default() -> Self {
+    /// What Gmail calls them in English.
+    fn gmail() -> Self {
+        let name = |name: &str| Some(name.to_string());
         Self {
-            starred: DEFAULT_STARRED_LABEL.to_string(),
-            important: DEFAULT_IMPORTANT_LABEL.to_string(),
-            archive: DEFAULT_ARCHIVE_LABEL.to_string(),
-            spam: DEFAULT_SPAM_LABEL.to_string(),
-            sent: DEFAULT_SENT_LABEL.to_string(),
-            drafts: DEFAULT_DRAFTS_LABEL.to_string(),
-            trash: DEFAULT_TRASH_LABEL.to_string(),
+            starred: name(DEFAULT_STARRED_LABEL),
+            important: name(DEFAULT_IMPORTANT_LABEL),
+            archive: name(DEFAULT_ARCHIVE_LABEL),
+            spam: name(DEFAULT_SPAM_LABEL),
+            sent: name(DEFAULT_SENT_LABEL),
+            drafts: name(DEFAULT_DRAFTS_LABEL),
+            trash: name(DEFAULT_TRASH_LABEL),
+        }
+    }
+
+    /// Find them among `listed`: by what the server says they are for, and
+    /// for the rest, by the names other programs give them.
+    fn find(listed: &[ListedMailbox], gmail: bool) -> Self {
+        let mut found = Self::default();
+        let by_role = listed.iter().map(|entry| (entry, entry.role(gmail)));
+        let by_name = listed
+            .iter()
+            .map(|entry| (entry, entry.role_by_name(gmail)));
+        for (entry, role) in by_role.chain(by_name) {
+            let slot = match role {
+                Some(MailboxKind::Starred) => &mut found.starred,
+                Some(MailboxKind::Important) => &mut found.important,
+                Some(MailboxKind::Sent) => &mut found.sent,
+                Some(MailboxKind::Drafts) => &mut found.drafts,
+                Some(MailboxKind::Archive) => &mut found.archive,
+                Some(MailboxKind::Spam) => &mut found.spam,
+                Some(MailboxKind::Trash) => &mut found.trash,
+                _ => continue,
+            };
+            slot.get_or_insert_with(|| entry.name.clone());
+        }
+        if !gmail {
+            return found;
+        }
+        let usual = Self::gmail();
+        Self {
+            starred: found.starred.or(usual.starred),
+            important: found.important.or(usual.important),
+            archive: found.archive.or(usual.archive),
+            spam: found.spam.or(usual.spam),
+            sent: found.sent.or(usual.sent),
+            drafts: found.drafts.or(usual.drafts),
+            trash: found.trash.or(usual.trash),
         }
     }
 }
 
-impl GmailBackend {
-    /// Create a Gmail backend bound to the given account.
-    ///
-    /// A dedicated Tokio runtime is created up front so subsequent operations can
-    /// spawn tasks without blocking the caller.
-    pub fn new<E, P>(email: E, password: P) -> Result<Self>
+impl ImapBackend {
+    /// Create a backend for a Gmail account.
+    pub fn gmail<E, P>(email: E, password: P) -> Result<Self>
     where
         E: Into<String>,
         P: Into<String>,
     {
+        let email = email.into();
+        let password = password.into();
+        let server = |host: &str, port| Server {
+            host: host.to_string(),
+            port,
+            security: Security::Tls,
+        };
+        Self::with_features(
+            ImapConfig {
+                imap: server("imap.gmail.com", 993),
+                smtp: server("smtp.gmail.com", 465),
+                username: email.clone(),
+                password: password.clone(),
+                smtp_username: email.clone(),
+                smtp_password: password,
+                email,
+                display_name: None,
+            },
+            Features::GMAIL,
+        )
+    }
+
+    /// Create a backend for an account on any server.
+    pub fn new(account: ImapConfig) -> Result<Self> {
+        Self::with_features(account, Features::default())
+    }
+
+    /// A dedicated Tokio runtime is created up front so subsequent operations can
+    /// spawn tasks without blocking the caller.
+    fn with_features(account: ImapConfig, features: Features) -> Result<Self> {
         let runtime =
-            Arc::new(Runtime::new().context("failed to create Tokio runtime for Gmail backend")?);
+            Arc::new(Runtime::new().context("failed to create Tokio runtime for IMAP backend")?);
+        let labels = if features.gmail {
+            SpecialMailboxes::gmail()
+        } else {
+            SpecialMailboxes::default()
+        };
 
         Ok(Self {
-            inner: Arc::new(GmailInner {
-                email: email.into(),
-                display_name: None,
-                password: password.into(),
+            inner: Arc::new(ImapInner {
+                account,
+                features: Mutex::new(features),
                 runtime,
                 session: AsyncMutex::new(None),
                 state: AsyncMutex::new(SharedState::default()),
-                labels: AsyncMutex::new(SpecialMailboxes::default()),
+                labels: AsyncMutex::new(labels),
                 folders: AsyncMutex::new(Vec::new()),
                 current_mailbox: AsyncMutex::new(MailboxKind::Inbox),
                 events: Mutex::new(None),
@@ -874,26 +1099,24 @@ impl GmailBackend {
                 backfill_active: AtomicBool::new(false),
                 sync_trouble_reported: AtomicBool::new(false),
                 action_lock: AsyncMutex::new(()),
-                #[cfg(test)]
-                test_port: None,
             }),
         })
     }
 }
 
-impl GmailBackend {
+impl ImapBackend {
     /// Send mail as `name <address>`.
     pub fn with_display_name(mut self, name: &str) -> Self {
         let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
         let inner = Arc::get_mut(&mut self.inner).expect("nothing runs yet");
-        inner.display_name = (!name.is_empty()).then_some(name);
+        inner.account.display_name = (!name.is_empty()).then_some(name);
         self
     }
 }
 
-impl MailBackend for GmailBackend {
+impl MailBackend for ImapBackend {
     fn own_addresses(&self) -> Vec<String> {
-        vec![self.inner.email.clone()]
+        vec![self.inner.account.email.clone()]
     }
 
     /// The folders the last connect listed.
@@ -913,7 +1136,7 @@ impl MailBackend for GmailBackend {
         Ok(folders)
     }
 
-    /// Fetch `mailbox` and subscribe to Gmail's IDLE notifications for it.
+    /// Fetch `mailbox` and subscribe to the server's notifications for it.
     fn load_mailbox(
         &self,
         mailbox: MailboxKind,
@@ -999,7 +1222,7 @@ impl MailBackend for GmailBackend {
         })
     }
 
-    /// Schedule a batch of Gmail actions on the internal runtime.
+    /// Schedule a batch of actions on the internal runtime.
     ///
     /// Each action is processed sequentially so we can interleave the IMAP commands
     /// with pauses in the IDLE loop.  The returned channel yields an [`ActionStatus`]
@@ -1037,7 +1260,7 @@ impl MailBackend for GmailBackend {
     }
 }
 
-impl GmailInner {
+impl ImapInner {
     /// Fetch the body of `message_id`, connecting first if need be.
     ///
     /// The caller has paused IDLE and backfill.
@@ -1079,7 +1302,7 @@ impl GmailInner {
             .await?;
 
             let label_exists = self
-                .fetch_gmail_labels_command(session, &format!("UID FETCH {uid} (UID X-GM-LABELS)"))
+                .fetch_labels(session, &format!("UID FETCH {uid}"))
                 .await?;
             self.drain_exists(session, label_exists).await?;
             Ok::<_, anyhow::Error>(content)
@@ -1172,36 +1395,77 @@ impl GmailInner {
         // Flags and labels as well, for the messages most likely to be looked
         // at.
         if let Some((start, end)) = recent {
-            let command = format!("FETCH {start}:{end} (UID FLAGS X-GM-LABELS)");
-            let refreshed = self.fetch_gmail_labels_command(session, &command).await;
+            let labels = if self.features().gmail {
+                " X-GM-LABELS"
+            } else {
+                ""
+            };
+            let command = format!("FETCH {start}:{end} (UID FLAGS{labels})");
+            let refreshed = self.run_reading_updates(session, &command).await;
             tolerate("refreshing flags", refreshed.map(|_| ()))?;
         }
 
         Ok(Some((uids, reconciled)))
     }
 
-    /// An encrypted connection to Gmail, with nothing said on it yet.
-    async fn dial(&self) -> Result<Box<dyn ImapStream>> {
-        #[cfg(test)]
-        if let Some(port) = self.test_port {
-            return Ok(Box::new(TcpStream::connect(("127.0.0.1", port)).await?));
+    /// What the server can do, as far as it has said so.
+    fn features(&self) -> Features {
+        *self.features.lock().unwrap()
+    }
+
+    /// Ask what the server can do.  Gmail's answer is known.
+    async fn determine_features(&self, session: &mut AsyncSession) -> Result<()> {
+        if self.features() == Features::GMAIL {
+            return Ok(());
+        }
+        let offered = bounded(session.capabilities())
+            .await
+            .context("asking what the server can do")?;
+        let features = if offered.has_str("X-GM-EXT-1") {
+            Features::GMAIL
+        } else {
+            Features {
+                gmail: false,
+                moves: offered.has_str("MOVE"),
+                idle: offered.has_str("IDLE"),
+                uid_expunge: offered.has_str("UIDPLUS"),
+                special_use: offered.has_str("SPECIAL-USE"),
+            }
+        };
+        log_backend_event("BACKEND", &format!("server offers {features:?}"));
+        *self.features.lock().unwrap() = features;
+        Ok(())
+    }
+
+    /// A connection to the server that is as private as it is going to be, and
+    /// whether the server's greeting is still to come.
+    async fn dial(&self) -> Result<(Box<dyn ImapStream>, bool)> {
+        let Server {
+            host,
+            port,
+            security,
+        } = &self.account.imap;
+        let mut tcp = TcpStream::connect((host.as_str(), *port))
+            .await
+            .with_context(|| format!("connecting to {host}"))?;
+        match security {
+            Security::None => return Ok((Box::new(tcp), true)),
+            Security::StartTls => request_tls(&mut tcp).await?,
+            Security::Tls => {}
         }
 
-        let tcp = TcpStream::connect((GMAIL_HOST, GMAIL_PORT))
-            .await
-            .context("connecting to Gmail IMAP server")?;
         let connector = TlsConnector::from(tls_config()?);
-        let server_name = rustls::pki_types::ServerName::try_from(GMAIL_HOST)
+        let server_name = rustls::pki_types::ServerName::try_from(host.as_str())
             .context("invalid TLS server name")?
             .to_owned();
         let stream = connector
             .connect(server_name, tcp)
             .await
-            .context("starting TLS handshake with Gmail")?;
-        Ok(Box::new(stream))
+            .with_context(|| format!("starting TLS handshake with {host}"))?;
+        Ok((Box::new(stream), *security == Security::Tls))
     }
 
-    /// Dial Gmail, log in, and open the current mailbox: a session ready for
+    /// Dial the server, log in, and open the current mailbox: a session ready for
     /// UID commands, which nobody else has seen yet.
     ///
     /// The cached list is brought up to date on the way, except for new mail.
@@ -1209,25 +1473,28 @@ impl GmailInner {
         // Registered before the connection exists, so the debug log can scrub
         // the password out of everything it writes -- whichever way the
         // protocol, or a future version of async-imap, happens to frame it.
-        register_secret(&self.password);
+        register_secret(&self.account.password);
 
         let mut session = bounded_by(CONNECT_TIMEOUT, async {
-            let stream =
-                wrap_stream(self.dial().await?).context("enabling Gmail IMAP debug logging")?;
+            let (stream, greets) = self.dial().await?;
+            let stream = wrap_stream(stream).context("enabling IMAP debug logging")?;
             let mut client = async_imap::Client::new(stream);
+            if greets {
+                client
+                    .read_response()
+                    .await
+                    .context("reading IMAP greeting")?
+                    .ok_or_else(|| anyhow!("connection closed before IMAP greeting"))?;
+            }
             client
-                .read_response()
-                .await
-                .context("reading IMAP greeting")?
-                .ok_or_else(|| anyhow!("connection closed before IMAP greeting"))?;
-            client
-                .login(&self.email, &self.password)
+                .login(&self.account.username, &self.account.password)
                 .await
                 .map_err(|(err, _)| err)
-                .context("logging in to Gmail")
+                .with_context(|| format!("logging in to {}", self.account.imap.host))
         })
         .await?;
 
+        self.determine_features(&mut session).await?;
         self.determine_special_mailboxes(&mut session).await?;
 
         // Re-select the current mailbox so the session is ready for UID
@@ -1482,12 +1749,8 @@ impl GmailInner {
         if to_emit_ids.is_empty() {
             cancel.store(true, Ordering::SeqCst);
         } else if !cancel.load(Ordering::SeqCst) {
-            let command = if start == end {
-                format!("FETCH {start} (UID X-GM-LABELS)")
-            } else {
-                format!("FETCH {start}:{end} (UID X-GM-LABELS)")
-            };
-            match self.fetch_gmail_labels_command(session, &command).await {
+            let command = format!("FETCH {}", sequence_range(start, end));
+            match self.fetch_labels(session, &command).await {
                 Ok(exists) => label_exists = exists,
                 Err(err) => {
                     log_backend_event("BACKEND", &format!("backfill label fetch failed: {err:?}"));
@@ -1534,7 +1797,7 @@ impl GmailInner {
 
     /// Resolve the IMAP mailbox name for `mailbox`.
     async fn mailbox_name(&self, mailbox: MailboxKind) -> Result<String> {
-        Ok(self.labels.lock().await.name(mailbox))
+        self.labels.lock().await.name(mailbox)
     }
 
     /// Select the given mailbox so subsequent fetches operate on the right context.
@@ -1601,12 +1864,8 @@ impl GmailInner {
 
                 let mut label_exists = None;
                 if !message_ids.is_empty() {
-                    let command = if start == end {
-                        format!("FETCH {start} (UID X-GM-LABELS)")
-                    } else {
-                        format!("FETCH {start}:{end} (UID X-GM-LABELS)")
-                    };
-                    label_exists = self.fetch_gmail_labels_command(session, &command).await?;
+                    let command = format!("FETCH {}", sequence_range(start, end));
+                    label_exists = self.fetch_labels(session, &command).await?;
                 }
 
                 // Mail that landed while we were reading the initial slice sits
@@ -1811,103 +2070,115 @@ impl GmailInner {
         Ok(highest_exists)
     }
 
-    /// Discover the Gmail archive and trash mailboxes so we can move messages later.
-    async fn determine_special_mailboxes(&self, session: &mut AsyncSession) -> Result<()> {
-        let names = bounded(async {
-            session
-                .list(Some(""), Some("*"))
-                .await?
-                .try_collect::<Vec<_>>()
-                .await
-        })
-        .await
-        .context("listing mailboxes")?;
-
-        let mut archive = None;
-        let mut trash = None;
-        let mut spam = None;
-        let mut starred = None;
-        let mut important = None;
-        let mut sent = None;
-        let mut drafts = None;
-
-        for name in &names {
-            let attrs = name.attributes();
-            let entry_name = name.name().to_string();
-            if attrs.iter().any(|attr| matches!(attr, NameAttribute::All)) {
-                archive = Some(entry_name.clone());
-            }
-            if attrs
-                .iter()
-                .any(|attr| matches!(attr, NameAttribute::Trash))
-            {
-                trash = Some(entry_name.clone());
-            }
-            if attrs.iter().any(|attr| matches!(attr, NameAttribute::Junk)) {
-                spam = Some(entry_name.clone());
-            }
-            if attrs
-                .iter()
-                .any(|attr| matches!(attr, NameAttribute::Flagged))
-            {
-                starred = Some(entry_name.clone());
-            }
-            if has_important_attribute(attrs) {
-                important = Some(entry_name.clone());
-            } else if important.is_none() {
-                // Fallback for servers that omit the attribute: match the
-                // English name.  Only correct for English-locale accounts, so
-                // the attribute above always wins.
-                let lower = entry_name.to_ascii_lowercase();
-                if lower == "important" || lower.ends_with("/important") {
-                    important = Some(entry_name.clone());
+    /// Every mailbox `command`, some form of `LIST`, comes up with.
+    async fn list_mailboxes(
+        &self,
+        session: &mut AsyncSession,
+        command: &str,
+    ) -> Result<Vec<ListedMailbox>> {
+        bounded(async {
+            let tag = session.run_command(command).await?;
+            let mut listed = Vec::new();
+            loop {
+                let Some(response) = session.read_response().await? else {
+                    return Err(anyhow::Error::new(ConnectionLost));
+                };
+                match response.parsed() {
+                    Response::MailboxData(MailboxDatum::List(entry)) => {
+                        let entry = entry.clone().into_owned();
+                        listed.push(ListedMailbox {
+                            name: entry.name.into_owned(),
+                            delimiter: entry.delimiter.map(Cow::into_owned),
+                            attributes: entry.name_attributes,
+                        });
+                    }
+                    Response::Done {
+                        tag: done,
+                        status,
+                        outcome,
+                    } if *done == tag => {
+                        return match status {
+                            Status::Ok => Ok(listed),
+                            _ => Err(anyhow!(
+                                "the server refuses: {}",
+                                outcome.information.as_deref().unwrap_or("no reason given")
+                            )),
+                        };
+                    }
+                    Response::Data {
+                        status: Status::Bye,
+                        ..
+                    } => return Err(ConnectionLost.into()),
+                    _ => {}
                 }
             }
-            if attrs.iter().any(|attr| matches!(attr, NameAttribute::Sent)) {
-                sent = Some(entry_name.clone());
-            }
-            if attrs
-                .iter()
-                .any(|attr| matches!(attr, NameAttribute::Drafts))
+        })
+        .await
+        .context("listing mailboxes")
+    }
+
+    /// Discover the archive, the trash and so on, so we can move messages later.
+    async fn determine_special_mailboxes(&self, session: &mut AsyncSession) -> Result<()> {
+        let features = self.features();
+        let mut listed = self.list_mailboxes(session, "LIST \"\" \"*\"").await?;
+
+        // Some servers only say what a folder is for when asked.
+        let unmarked = listed
+            .iter()
+            .all(|entry| entry.role(features.gmail).is_none());
+        if features.special_use && !features.gmail && unmarked {
+            match self
+                .list_mailboxes(session, "LIST (SPECIAL-USE) \"\" \"*\"")
+                .await
             {
-                drafts = Some(entry_name);
+                Ok(marked) => {
+                    for entry in marked {
+                        match listed.iter_mut().find(|other| other.name == entry.name) {
+                            Some(known) => known.attributes.extend(entry.attributes),
+                            None => listed.push(entry),
+                        }
+                    }
+                }
+                Err(err) => tolerate("finding special folders", Err(err))?,
             }
         }
 
-        {
-            let mut labels = self.labels.lock().await;
-            if let Some(value) = archive {
-                labels.archive = value;
-            }
-            if let Some(value) = trash {
-                labels.trash = value;
-            }
-            if let Some(value) = spam {
-                labels.spam = value;
-            }
-            if let Some(value) = starred {
-                labels.starred = value;
-            }
-            if let Some(value) = important {
-                labels.important = value;
-            }
-            if let Some(value) = sent {
-                labels.sent = value;
-            }
-            if let Some(value) = drafts {
-                labels.drafts = value;
-            }
-
-            *self.folders.lock().await = names
-                .iter()
-                .filter_map(|name| folder_for_listing(name.name(), name.attributes(), &labels))
-                .collect();
-        }
-
+        let labels = SpecialMailboxes::find(&listed, features.gmail);
+        *self.folders.lock().await = listed
+            .iter()
+            .filter_map(|entry| folder_for_listing(&entry.name, &entry.attributes, &labels))
+            .collect();
+        *self.labels.lock().await = labels;
         Ok(())
     }
 
-    async fn fetch_gmail_labels_command(
+    /// Fetch the labels of the messages that `command`, a `FETCH` without its
+    /// query, is about.  Without Gmail there are none.
+    async fn fetch_labels(&self, session: &mut AsyncSession, command: &str) -> Result<Option<u32>> {
+        if !self.features().gmail {
+            return Ok(None);
+        }
+        self.run_reading_updates(session, &format!("{command} (UID X-GM-LABELS)"))
+            .await
+    }
+
+    /// Ask a server without IDLE for what has changed in the open mailbox.
+    async fn poll_changes(&self) -> Result<()> {
+        let mut guard = self.session.lock().await;
+        let session = guard
+            .as_mut()
+            .ok_or_else(|| anyhow!("IMAP session is not available"))?;
+        let polled = async {
+            let exists = self.run_reading_updates(session, "NOOP").await?;
+            self.drain_exists(session, exists).await
+        }
+        .await;
+        retire_if_lost(&mut guard, polled)
+    }
+
+    /// Run `command` and apply every change it brings news of to the cached
+    /// list.  Returns the number of messages, if that was among them.
+    async fn run_reading_updates(
         &self,
         session: &mut AsyncSession,
         command: &str,
@@ -1922,11 +2193,9 @@ impl GmailInner {
         loop {
             let Some(response) = bounded(session.read_response())
                 .await
-                .context("reading Gmail label response")?
+                .with_context(|| format!("reading the response to `{command_text}`"))?
             else {
-                return Err(anyhow!(
-                    "IMAP connection closed while fetching Gmail labels"
-                ));
+                return Err(ConnectionLost.into());
             };
 
             let parsed = response.parsed();
@@ -1937,6 +2206,8 @@ impl GmailInner {
                 Response::Done { tag: done_tag, .. } if done_tag == &tag => break,
                 Response::Expunge(seq) => {
                     self.handle_expunge(*seq).await;
+                    // Counted before the message went away.
+                    highest_exists = highest_exists.map(|count| count.saturating_sub(1));
                 }
                 Response::MailboxData(MailboxDatum::Exists(count)) => {
                     highest_exists =
@@ -1954,18 +2225,44 @@ impl GmailInner {
     }
 
     async fn send_via_smtp(self: Arc<Self>, outgoing: OutgoingMessage) -> Result<()> {
+        let hidden: LettreMailboxes = outgoing
+            .bcc
+            .iter()
+            .filter_map(|address| address.parse::<LettreMailbox>().ok())
+            .collect();
         let email = self
             .build_compose_email(outgoing, false)
             .context("building SMTP message")?;
-        let account = self.email.clone();
-        let password = self.password.clone();
+        // As sent, except that it says who got a blind copy: the one place where
+        // the user can look that up.
+        let mut stored = Vec::new();
+        if hidden.iter().next().is_some() {
+            let mut headers = LettreHeaders::new();
+            headers.set(Bcc::from(hidden));
+            stored.extend(headers.to_string().into_bytes());
+        }
+        stored.extend(email.formatted());
+
+        let creds = Credentials::new(
+            self.account.smtp_username.clone(),
+            self.account.smtp_password.clone(),
+        );
+        let Server {
+            host,
+            port,
+            security,
+        } = self.account.smtp.clone();
 
         tokio::task::spawn_blocking(move || -> Result<()> {
-            let creds = Credentials::new(account, password);
-            let transport = SmtpTransport::relay("smtp.gmail.com")
-                .context("configuring Gmail SMTP relay")?
-                .credentials(creds)
-                .build();
+            let transport = match security {
+                Security::Tls => SmtpTransport::relay(&host),
+                Security::StartTls => SmtpTransport::starttls_relay(&host),
+                Security::None => Ok(SmtpTransport::builder_dangerous(&host)),
+            }
+            .with_context(|| format!("configuring SMTP for {host}"))?
+            .port(port)
+            .credentials(creds)
+            .build();
             transport
                 .send(&email)
                 .map_err(|err| anyhow!("SMTP send failed: {err}"))?;
@@ -1974,7 +2271,32 @@ impl GmailInner {
         .await
         .context("joining SMTP sender task")??;
 
-        Ok(())
+        // It is on its way now, so whatever goes wrong from here on must not
+        // look as if it were not.
+        self.store_sent(&stored)
+            .await
+            .map_err(|err| NotStored(format!("{err:#}")).into())
+    }
+
+    /// Put a message that has been sent into the Sent folder, unless the
+    /// server does that itself.
+    async fn store_sent(self: &Arc<Self>, raw: &[u8]) -> Result<()> {
+        if self.features().gmail {
+            return Ok(());
+        }
+        self.pause_idle().await?;
+        let stored = async {
+            self.ensure_connected().await?;
+            // A server says so only once it has been connected to.
+            if self.features().gmail {
+                return Ok(());
+            }
+            self.append_raw_message(MailboxKind::Sent, raw, &["\\Seen"])
+                .await
+        }
+        .await;
+        self.start_idle_loop().await?;
+        stored
     }
 
     async fn save_draft(self: Arc<Self>, outgoing: OutgoingMessage) -> Result<()> {
@@ -1995,11 +2317,15 @@ impl GmailInner {
 
     /// Build the message to send or, with `draft`, the draft to store.
     fn build_compose_email(&self, outgoing: OutgoingMessage, draft: bool) -> Result<LettreEmail> {
-        let address = self
-            .email
+        let ImapConfig {
+            email,
+            display_name,
+            ..
+        } = &self.account;
+        let address = email
             .parse()
-            .with_context(|| format!("invalid Gmail address: {}", self.email))?;
-        let from = LettreMailbox::new(self.display_name.clone(), address);
+            .with_context(|| format!("invalid address: {email}"))?;
+        let from = LettreMailbox::new(display_name.clone(), address);
         build_compose_message(from, outgoing, draft)
     }
 
@@ -2029,7 +2355,7 @@ impl GmailInner {
         Ok(())
     }
 
-    /// Spawn the IDLE task that listens for new Gmail events.
+    /// Spawn the IDLE task that listens for new events.
     async fn start_idle_loop(self: &Arc<Self>) -> Result<()> {
         // A backfill run owns the session until it finishes and restarts IDLE
         // itself.  Starting one here would take the session out from under the
@@ -2110,7 +2436,8 @@ impl GmailInner {
         result
     }
 
-    /// Long-lived task that keeps Gmail notifications flowing via the IDLE extension.
+    /// Long-lived task that keeps notifications flowing via the IDLE extension,
+    /// or by asking for them where the server does not have it.
     ///
     /// Everything that can go wrong here is a connection that will not stay up,
     /// which is ordinary: Gmail hangs up on long sessions, and the machine the
@@ -2141,6 +2468,22 @@ impl GmailInner {
                 log_backend_event("BACKEND", &format!("backfill not started: {err:?}"));
             }
 
+            if !self.features().idle {
+                self.note_synced(&mut failures);
+                tokio::select! {
+                    _ = &mut stop_rx => return,
+                    _ = tokio_time::sleep(self.poll_interval()) => {}
+                }
+                if let Err(err) = self.poll_changes().await
+                    && !self
+                        .idle_setback("polling", &err, &mut failures, &mut stop_rx)
+                        .await
+                {
+                    return;
+                }
+                continue;
+            }
+
             let session = {
                 let mut guard = self.session.lock().await;
                 guard.take()
@@ -2162,18 +2505,7 @@ impl GmailInner {
                 continue;
             }
 
-            // Listening again, which is as close to "the connection is fine" as
-            // this loop gets to know.
-            if failures > 0 {
-                log_backend_event(
-                    "BACKEND",
-                    &format!("idle recovered after {failures} failed attempt(s)"),
-                );
-                failures = 0;
-            }
-            if self.sync_trouble_reported.swap(false, Ordering::SeqCst) {
-                self.emit_event(BackendEvent::SyncRecovered);
-            }
+            self.note_synced(&mut failures);
 
             let (wait_fut, stopper) = idle_handle.wait_with_timeout(Duration::from_secs(300));
             let result = tokio::select! {
@@ -2275,6 +2607,29 @@ impl GmailInner {
         }
     }
 
+    fn poll_interval(&self) -> Duration {
+        if cfg!(test) {
+            Duration::from_millis(20)
+        } else {
+            POLL_INTERVAL
+        }
+    }
+
+    /// Note that the connection is up and listening, which is as close to "it
+    /// is fine" as [`Self::idle_task`] gets to know.
+    fn note_synced(&self, failures: &mut u32) {
+        if *failures > 0 {
+            log_backend_event(
+                "BACKEND",
+                &format!("idle recovered after {failures} failed attempt(s)"),
+            );
+            *failures = 0;
+        }
+        if self.sync_trouble_reported.swap(false, Ordering::SeqCst) {
+            self.emit_event(BackendEvent::SyncRecovered);
+        }
+    }
+
     /// Note that the IDLE session could not be kept up, and wait before trying
     /// again.  Answers whether the loop should carry on.
     ///
@@ -2369,9 +2724,9 @@ impl GmailInner {
             .map(|uid| uid.to_string())
             .collect::<Vec<_>>()
             .join(",");
-        let command = format!("UID FETCH {uid_set} (UID X-GM-LABELS)");
+        let command = format!("UID FETCH {uid_set}");
         let refreshed = async {
-            let label_exists = self.fetch_gmail_labels_command(session, &command).await?;
+            let label_exists = self.fetch_labels(session, &command).await?;
             self.drain_exists(session, label_exists).await
         }
         .await;
@@ -2445,8 +2800,9 @@ impl GmailInner {
             return Ok(fetch_exists);
         };
 
-        let command = format!("FETCH {range} (UID X-GM-LABELS)");
-        let label_exists = self.fetch_gmail_labels_command(session, &command).await?;
+        let label_exists = self
+            .fetch_labels(session, &format!("FETCH {range}"))
+            .await?;
         Ok(max_exists(fetch_exists, label_exists))
     }
 
@@ -2473,11 +2829,7 @@ impl GmailInner {
             return Ok((None, None));
         }
 
-        let range = if start == remote_count {
-            start.to_string()
-        } else {
-            format!("{start}:{remote_count}")
-        };
+        let range = sequence_range(start, remote_count);
 
         let (stored_messages, fetch_exists) = self
             .fetch_message_range(session, start, remote_count)
@@ -2512,7 +2864,7 @@ impl GmailInner {
 
     async fn handle_fetch_update(
         &self,
-        _seq: u32,
+        seq: u32,
         attrs: &[AttributeValue<'_>],
     ) -> Result<Option<u32>> {
         let mut flags: Option<Vec<String>> = None;
@@ -2537,9 +2889,17 @@ impl GmailInner {
             }
         }
 
+        // A server that reports a change on its own need not say the UID.
         let uid = match uid {
             Some(uid) => uid,
-            None => return Ok(None),
+            None => {
+                let state = self.state.lock().await;
+                let known = state.seq_to_id.get(&seq);
+                match known.and_then(|id| state.messages.get(id)) {
+                    Some(stored) => stored.uid,
+                    None => return Ok(None),
+                }
+            }
         };
 
         let mut updated_message = None;
@@ -2547,15 +2907,23 @@ impl GmailInner {
             let mut state = self.state.lock().await;
             let mut changed = false;
 
+            let mut importance = None;
             if let Some(flag_list) = flags {
-                let (status, starred, answered, forwarded, _, draft) =
+                let (status, starred, answered, forwarded, important, draft) =
                     summarize_flags_from_names(flag_list.iter().map(|s| s.as_str()));
+                importance = (!self.features().gmail).then_some(important);
                 if state
                     .apply_flag_values(uid, status, starred, answered, forwarded, draft)
                     .is_some()
                 {
                     changed = true;
                 }
+            }
+
+            if let Some(important) = importance
+                && state.apply_importance(uid, important).is_some()
+            {
+                changed = true;
             }
 
             if let Some(label_list) = labels
@@ -2600,7 +2968,7 @@ impl GmailInner {
             message_location(id).ok_or_else(|| anyhow!("message {id} names no folder"))?;
         let commands = {
             let labels = self.labels.lock().await;
-            ActionCommand::for_action(action.action_type, folder, &labels)
+            ActionCommand::for_action(action.action_type, folder, &labels, self.features().gmail)?
         };
 
         let open = *self.current_mailbox.lock().await;
@@ -2647,9 +3015,7 @@ impl GmailInner {
                 .with_context(|| format!("selecting mailbox {folder_name}"))?;
             for command in commands {
                 match command {
-                    ActionCommand::Move(target) => {
-                        bounded(session.uid_mv(uid.to_string(), target)).await
-                    }
+                    ActionCommand::Move(target) => self.move_uid(session, uid, target).await,
                     ActionCommand::Flags(query) => {
                         let command = format!("UID STORE {uid} {query}");
                         bounded(session.run_command_and_check_ok(command)).await
@@ -2713,6 +3079,40 @@ impl GmailInner {
         result
     }
 
+    /// Move the message with `uid` out of the open mailbox to `target`.
+    async fn move_uid(&self, session: &mut AsyncSession, uid: u32, target: &str) -> Result<()> {
+        let features = self.features();
+        if features.moves {
+            return bounded(session.uid_mv(uid.to_string(), target)).await;
+        }
+
+        bounded(session.uid_copy(uid.to_string(), target)).await?;
+        let mark =
+            |uids: &str, sign: char| format!("UID STORE {uids} {sign}FLAGS.SILENT (\\Deleted)");
+        bounded(session.run_command_and_check_ok(mark(&uid.to_string(), '+'))).await?;
+        if features.uid_expunge {
+            return bounded(session.run_command_and_check_ok(format!("UID EXPUNGE {uid}"))).await;
+        }
+
+        // EXPUNGE takes everything that is marked, and what another program
+        // marked is not ours to remove.  So those lose the mark for as long as
+        // it takes.
+        let others = bounded(session.uid_search("DELETED"))
+            .await?
+            .into_iter()
+            .filter(|other| *other != uid)
+            .map(|other| other.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        if others.is_empty() {
+            return bounded(session.run_command_and_check_ok("EXPUNGE")).await;
+        }
+        bounded(session.run_command_and_check_ok(mark(&others, '-'))).await?;
+        let expunged = bounded(session.run_command_and_check_ok("EXPUNGE")).await;
+        let marked = bounded(session.run_command_and_check_ok(mark(&others, '+'))).await;
+        expunged.and(marked)
+    }
+
     async fn move_message(&self, message_id: MessageId, target: &str) -> Result<()> {
         let (uid, seq) = {
             let state = self.state.lock().await;
@@ -2723,12 +3123,11 @@ impl GmailInner {
             (stored.uid, stored.seq)
         };
 
-        let uid_arg = uid.to_string();
         let mut guard = self.session.lock().await;
         let session = guard
             .as_mut()
             .ok_or_else(|| anyhow!("IMAP session is not available"))?;
-        let moved = bounded(session.uid_mv(&uid_arg, target)).await;
+        let moved = self.move_uid(session, uid, target).await;
         retire_if_lost(&mut guard, moved)
             .with_context(|| format!("moving message {message_id} to {target}"))?;
 
@@ -2786,7 +3185,7 @@ impl GmailInner {
             .await;
 
             for fetch in retire_if_lost(&mut guard, stored)? {
-                let (status, starred, answered, forwarded, _, draft) =
+                let (status, starred, answered, forwarded, important, draft) =
                     summarize_flags_from_flag_iter(fetch.flags());
                 let mut state = self.state.lock().await;
                 if let Some(message) = state.apply_flag_values(
@@ -2797,6 +3196,12 @@ impl GmailInner {
                     forwarded,
                     draft,
                 ) {
+                    updated = Some(message);
+                }
+                if !self.features().gmail
+                    && let Some(message) =
+                        state.apply_importance(fetch.uid.unwrap_or(uid), important)
+                {
                     updated = Some(message);
                 }
             }
@@ -2832,7 +3237,7 @@ impl GmailInner {
                 .as_mut()
                 .ok_or_else(|| anyhow!("IMAP session is not available"))?;
             let updated = async {
-                let label_exists = self.fetch_gmail_labels_command(session, &command).await?;
+                let label_exists = self.run_reading_updates(session, &command).await?;
                 self.drain_exists(session, label_exists).await
             }
             .await;
@@ -2995,7 +3400,8 @@ impl SharedState {
 
         // Note: `important` is intentionally NOT updated here.  Gmail does not
         // include `\Important` in standard IMAP FLAGS — it only appears in
-        // X-GM-LABELS, which is handled by `update_labels`.
+        // X-GM-LABELS, which is handled by `update_labels`.  For everyone
+        // else there is `apply_importance`.
         let changed = status != updated.status
             || starred != updated.starred
             || answered != updated.answered
@@ -3014,6 +3420,17 @@ impl SharedState {
         } else {
             None
         }
+    }
+
+    /// Note whether a message has the `$Important` keyword.
+    fn apply_importance(&mut self, uid: u32, important: bool) -> Option<Message> {
+        let id = self.uid_to_id.get(&uid)?;
+        let message = &mut self.messages.get_mut(id)?.message;
+        if message.important == important {
+            return None;
+        }
+        message.important = important;
+        Some(message.clone())
     }
 
     fn update_labels(&mut self, uid: u32, labels: Vec<String>) -> Option<Message> {
@@ -3053,8 +3470,8 @@ fn has_important_attribute(attrs: &[NameAttribute<'_>]) -> bool {
 
 /// The id of the message with `uid` in `mailbox`.
 ///
-/// Gmail numbers messages per folder, so UID 7 in the Inbox and UID 7 in All
-/// Mail are as a rule two different messages.  The folder goes into the upper
+/// UIDs count per folder, so UID 7 in the Inbox and UID 7 in the Archive
+/// are as a rule two different messages.  The folder goes into the upper
 /// half of the id, which keeps ids apart across folders and lets an action
 /// find its way back to the folder the message was listed in.
 ///
@@ -3081,6 +3498,27 @@ fn message_location(id: MessageId) -> Option<(MailboxKind, u32)> {
     Some((mailbox, id as u32))
 }
 
+/// Whether a line of `LIST` output is about a mailbox that can be opened.
+fn is_selectable(attrs: &[NameAttribute<'_>]) -> bool {
+    !attrs.iter().any(|attr| match attr {
+        NameAttribute::NoSelect => true,
+        // RFC 5258's, which the parser does not know by name.
+        NameAttribute::Extension(name) => name
+            .trim_start_matches('\\')
+            .eq_ignore_ascii_case("NonExistent"),
+        _ => false,
+    })
+}
+
+/// The messages `start` to `end`, the way IMAP writes it.
+fn sequence_range(start: u32, end: u32) -> String {
+    if start == end {
+        start.to_string()
+    } else {
+        format!("{start}:{end}")
+    }
+}
+
 /// The mailbox a line of `LIST` output opens, or `None` for one that cannot
 /// be opened -- a parent like `[Gmail]` that only holds other folders.
 ///
@@ -3091,15 +3529,7 @@ fn folder_for_listing(
     attrs: &[NameAttribute<'_>],
     labels: &SpecialMailboxes,
 ) -> Option<MailboxKind> {
-    let unselectable = attrs.iter().any(|attr| match attr {
-        NameAttribute::NoSelect => true,
-        // RFC 5258's, which the parser does not know by name.
-        NameAttribute::Extension(name) => name
-            .trim_start_matches('\\')
-            .eq_ignore_ascii_case("NonExistent"),
-        _ => false,
-    });
-    if unselectable {
+    if !is_selectable(attrs) {
         return None;
     }
     if name.eq_ignore_ascii_case("INBOX") {
@@ -3117,7 +3547,7 @@ fn folder_for_listing(
     Some(
         known
             .into_iter()
-            .find(|(label, _)| *label == name)
+            .find(|(label, _)| label.as_deref() == Some(name))
             .map(|(_, kind)| kind)
             .unwrap_or_else(|| {
                 MailboxKind::Folder(Folder::intern(name, &decode_mailbox_name(name)))
@@ -3182,28 +3612,36 @@ impl ActionCommand {
         action_type: ActionType,
         folder: MailboxKind,
         labels: &SpecialMailboxes,
-    ) -> Vec<Self> {
-        match action_type {
-            ActionType::Archive => vec![Self::Move(labels.archive.clone())],
-            ActionType::Delete => vec![Self::Move(labels.trash.clone())],
-            ActionType::MoveToSpam => vec![Self::Move(labels.spam.clone())],
-            ActionType::MoveToFolder { to, .. } => Self::file(labels.name(to), folder),
-            ActionType::MoveToInboxUnread => Self::restore("-FLAGS.SILENT (\\Seen)", folder),
-            ActionType::MoveToInboxRead => Self::restore("+FLAGS.SILENT (\\Seen)", folder),
+        gmail: bool,
+    ) -> Result<Vec<Self>> {
+        let move_to = |mailbox| labels.name(mailbox).map(|name| vec![Self::Move(name)]);
+        Ok(match action_type {
+            ActionType::Archive => move_to(MailboxKind::Archive)?,
+            ActionType::Delete => move_to(MailboxKind::Trash)?,
+            ActionType::MoveToSpam => move_to(MailboxKind::Spam)?,
+            ActionType::MoveToFolder { to, .. } if gmail => Self::file(labels.name(to)?, folder),
+            ActionType::MoveToFolder { to, .. } => move_to(to)?,
+            ActionType::MoveToInboxUnread => Self::restore("-FLAGS.SILENT (\\Seen)", folder, gmail),
+            ActionType::MoveToInboxRead => Self::restore("+FLAGS.SILENT (\\Seen)", folder, gmail),
             ActionType::MarkAsRead => vec![Self::Flags("+FLAGS.SILENT (\\Seen)")],
             ActionType::MarkAsUnread => vec![Self::Flags("-FLAGS.SILENT (\\Seen)")],
             ActionType::MarkAsStarred => vec![Self::Flags("+FLAGS.SILENT (\\Flagged)")],
             ActionType::MarkAsUnstarred => vec![Self::Flags("-FLAGS.SILENT (\\Flagged)")],
             ActionType::MarkAsAnswered => vec![Self::Flags("+FLAGS.SILENT (\\Answered)")],
             ActionType::MarkAsForwarded => vec![Self::Flags("+FLAGS.SILENT ($Forwarded)")],
-            ActionType::MarkAsImportant => vec![Self::Labels("+X-GM-LABELS (\\Important)".into())],
-            ActionType::MarkAsUnimportant => {
+            ActionType::MarkAsImportant if gmail => {
+                vec![Self::Labels("+X-GM-LABELS (\\Important)".into())]
+            }
+            ActionType::MarkAsUnimportant if gmail => {
                 vec![Self::Labels("-X-GM-LABELS (\\Important)".into())]
             }
-        }
+            // The keyword RFC 8457 has for it.
+            ActionType::MarkAsImportant => vec![Self::Flags("+FLAGS.SILENT ($Important)")],
+            ActionType::MarkAsUnimportant => vec![Self::Flags("-FLAGS.SILENT ($Important)")],
+        })
     }
 
-    /// Move a message listed in `folder` to the mailbox `target`.
+    /// Move a message listed in `folder` to the mailbox `target`, on Gmail.
     ///
     /// Where the message only shows up for being starred or sent, say, moving
     /// it would undo that, and moving it out of All Mail would take all of its
@@ -3227,13 +3665,16 @@ impl ActionCommand {
     /// Bring a message listed in `folder` back to the Inbox, setting `\Seen`
     /// as `seen` says.
     ///
-    /// Out of Trash and Spam the message has to move.  Everywhere else it is
+    /// Out of Trash and Spam the message has to move, and without Gmail out of
+    /// every folder.  Everywhere else on Gmail it is
     /// still in All Mail, and the Inbox is just a label to add back: moving it
     /// would expunge it from the folder, and expunging from All Mail is how
     /// Gmail sends a message to the Trash.  The flag goes first, since once
     /// the message has moved its UID in `folder` no longer names it.
-    fn restore(seen: &'static str, folder: MailboxKind) -> Vec<Self> {
+    fn restore(seen: &'static str, folder: MailboxKind, gmail: bool) -> Vec<Self> {
         let back = match folder {
+            MailboxKind::Inbox if !gmail => return vec![Self::Flags(seen)],
+            _ if !gmail => Self::Move("INBOX".to_string()),
             MailboxKind::Trash | MailboxKind::Spam => Self::Move("INBOX".to_string()),
             _ => Self::Labels("+X-GM-LABELS (\\Inbox)".into()),
         };
@@ -3657,7 +4098,7 @@ where
             "\\Seen" => seen = true,
             "\\Flagged" => starred = true,
             "\\Answered" => answered = true,
-            "\\Important" => important = true,
+            "\\Important" | "$Important" => important = true,
             "\\Draft" => draft = true,
             value
                 if value.eq_ignore_ascii_case("\\Forwarded")
@@ -3695,7 +4136,12 @@ where
             Flag::Flagged => starred = true,
             Flag::Answered => answered = true,
             Flag::Draft => draft = true,
-            Flag::Custom(name) if name.eq_ignore_ascii_case("\\Important") => important = true,
+            Flag::Custom(name)
+                if name.eq_ignore_ascii_case("\\Important")
+                    || name.eq_ignore_ascii_case("$Important") =>
+            {
+                important = true
+            }
             Flag::Custom(name)
                 if name.eq_ignore_ascii_case("\\Forwarded")
                     || name.eq_ignore_ascii_case("$Forwarded") =>
@@ -3715,12 +4161,12 @@ where
     (status, starred, answered, forwarded, important, draft)
 }
 
-/// A Gmail account on loopback, scripted just far enough to run the backend
+/// An account on loopback, scripted just far enough to run the backend
 /// against: one mailbox, whose content a test changes behind the client's back.
 #[cfg(test)]
 mod fake_server {
     use std::{
-        io::{BufRead, BufReader, ErrorKind, Write},
+        io::{BufRead, BufReader, ErrorKind, Read, Write},
         net::{Shutdown, TcpListener, TcpStream},
         sync::{Arc, Mutex, MutexGuard},
         time::Duration,
@@ -3733,6 +4179,16 @@ mod fake_server {
         pub(super) uids: Vec<u32>,
         /// UIDs of the messages that are read.
         pub(super) seen: Vec<u32>,
+        /// UIDs of the messages marked for `EXPUNGE`.
+        pub(super) deleted: Vec<u32>,
+        /// What the server says it can do.
+        pub(super) capabilities: &'static str,
+        /// What `LIST` comes up with besides the Inbox, and what it says when
+        /// asked for special folders.
+        pub(super) folders: &'static str,
+        pub(super) special_folders: &'static str,
+        /// What has been stored with `APPEND`.
+        pub(super) appended: Vec<String>,
         /// Refuse to hand out message bodies.
         pub(super) refuse_bodies: bool,
         /// Refuse to log anyone in.
@@ -3769,6 +4225,15 @@ mod fake_server {
                 }
             });
             server
+        }
+
+        /// Where to connect to.
+        pub(super) fn address(&self) -> super::Server {
+            super::Server {
+                host: "127.0.0.1".to_string(),
+                port: self.port,
+                security: super::Security::None,
+            }
         }
 
         pub(super) fn account(&self) -> MutexGuard<'_, Account> {
@@ -3821,6 +4286,33 @@ mod fake_server {
                         .ok()?;
                     continue;
                 }
+                if command.starts_with("APPEND") {
+                    let size = command.rsplit_once('{')?.1.trim_end_matches('}');
+                    // With the line break that ends the command.
+                    let mut message = vec![0; size.parse::<usize>().ok()? + 2];
+                    out.write_all(b"+ go on\r\n").ok()?;
+                    reader.read_exact(&mut message).ok()?;
+                    let message = String::from_utf8(message).ok()?;
+                    self.account().appended.push(message);
+                }
+                if command == "NOOP" {
+                    // What `IDLE` would have said.
+                    let count = self.account().uids.len();
+                    if count > announced {
+                        announced = count;
+                        out.write_all(format!("* {count} EXISTS\r\n").as_bytes())
+                            .ok()?;
+                    }
+                    let read = self.account().seen.first().copied();
+                    if let Some(read) = read {
+                        // Without saying which UID that is.
+                        let seq = self.account().uids.iter().position(|uid| *uid == read)? + 1;
+                        out.write_all(
+                            format!("* {seq} FETCH (FLAGS (\\Seen $Important))\r\n").as_bytes(),
+                        )
+                        .ok()?;
+                    }
+                }
                 if command.starts_with("SELECT") {
                     announced = self.account().uids.len();
                 }
@@ -3861,14 +4353,57 @@ mod fake_server {
         }
 
         fn answer(&self, tag: &str, command: &str) -> String {
-            let account = self.account();
+            let mut account = self.account();
             let count = account.uids.len();
             let ok = format!("{tag} OK done\r\n");
             if command.starts_with("LOGIN") && account.refuse_logins {
                 return format!("{tag} NO try again later\r\n");
             }
+            if command == "STARTTLS" {
+                return format!("{tag} NO not here\r\n");
+            }
+            if command == "CAPABILITY" {
+                return format!("* CAPABILITY IMAP4rev1 {}\r\n{ok}", account.capabilities);
+            }
+            if command.starts_with("LIST (SPECIAL-USE)") {
+                return format!("{}{ok}", account.special_folders);
+            }
             if command.starts_with("LIST") {
-                return format!("* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n{ok}");
+                return format!(
+                    "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n{}{ok}",
+                    account.folders
+                );
+            }
+            if command.contains("FLAGS.SILENT (\\Deleted)") {
+                let uids = command.split(' ').nth(2).expect("UIDs");
+                for uid in uids.split(',').map(|uid| uid.parse().expect("a UID")) {
+                    account.deleted.retain(|deleted| *deleted != uid);
+                    if command.contains("+FLAGS") {
+                        account.deleted.push(uid);
+                    }
+                }
+                return ok;
+            }
+            if let Some(only) = command
+                .strip_prefix("UID EXPUNGE ")
+                .or((command == "EXPUNGE").then_some(""))
+            {
+                let mut out = String::new();
+                for uid in std::mem::take(&mut account.deleted) {
+                    if !only.is_empty() && only != uid.to_string() {
+                        account.deleted.push(uid);
+                        continue;
+                    }
+                    let seq = account.uids.iter().position(|known| *known == uid);
+                    let seq = seq.expect("a message");
+                    account.uids.remove(seq);
+                    out.push_str(&format!("* {} EXPUNGE\r\n", seq + 1));
+                }
+                return out + &ok;
+            }
+            if command == "UID SEARCH DELETED" {
+                let uids = account.deleted.iter().map(|uid| format!(" {uid}"));
+                return format!("* SEARCH{}\r\n{ok}", uids.collect::<String>());
             }
             if command.starts_with("SELECT") {
                 return format!(
@@ -4401,7 +4936,7 @@ mod tests {
     /// Bcc included -- while what is sent must still not show its Bcc.
     #[test]
     fn a_saved_draft_keeps_its_bcc_and_a_sent_message_does_not() {
-        let backend = GmailBackend::new("rob@example.com", "unused").expect("backend builds");
+        let backend = ImapBackend::gmail("rob@example.com", "unused").expect("backend builds");
 
         let draft = backend
             .inner
@@ -4431,7 +4966,7 @@ mod tests {
             (Some("Rob Example"), "Rob Example <rob@example.com>"),
             (Some("Example,\n Röb"), "\"Example, Röb\" <rob@example.com>"),
         ] {
-            let mut backend = GmailBackend::new("rob@example.com", "unused").expect("a backend");
+            let mut backend = ImapBackend::gmail("rob@example.com", "unused").expect("a backend");
             if let Some(name) = name {
                 backend = backend.with_display_name(name);
             }
@@ -4739,11 +5274,12 @@ mod tests {
     }
 
     /// An account on `server`, with its inbox open.
-    fn open_inbox(server: &FakeServer) -> (GmailBackend, MailboxSnapshot, Receiver<BackendEvent>) {
-        let mut backend = GmailBackend::new("rob@example.com", "secret").expect("a backend");
+    fn open_inbox(server: &FakeServer) -> (ImapBackend, MailboxSnapshot, Receiver<BackendEvent>) {
+        let mut backend = ImapBackend::gmail("rob@example.com", "secret").expect("a backend");
         Arc::get_mut(&mut backend.inner)
             .expect("nobody else has it yet")
-            .test_port = Some(server.port);
+            .account
+            .imap = server.address();
         let (snapshot, events) = backend.load_mailbox(MailboxKind::Inbox).expect("the inbox");
         (backend, snapshot, events)
     }
@@ -4767,9 +5303,231 @@ mod tests {
         }
     }
 
+    /// An account on `server` that is not Gmail's.
+    fn plain_account(server: &FakeServer, smtp: Server) -> ImapBackend {
+        ImapBackend::new(ImapConfig {
+            email: "rob@example.com".to_string(),
+            display_name: Some("Rob".to_string()),
+            imap: server.address(),
+            username: "rob".to_string(),
+            password: "secret".to_string(),
+            smtp,
+            smtp_username: "rob-smtp".to_string(),
+            smtp_password: "secret-smtp".to_string(),
+        })
+        .expect("a backend")
+    }
+
+    const PLAIN_FOLDERS: &str = "* LIST () \".\" \"INBOX.Sent\"\r\n\
+         * LIST () \".\" \"INBOX.Trash\"\r\n* LIST () \".\" \"Receipts\"\r\n";
+
+    fn apply(backend: &ImapBackend, action: Action) -> Result<(), String> {
+        backend
+            .apply_actions(vec![action])
+            .expect("the action to be taken")
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the action to finish")
+            .result
+    }
+
+    /// No IDLE, no MOVE, nothing said about folders, and no labels to ask for.
+    #[test]
+    fn a_server_with_nothing_but_the_basics_will_do() {
+        let server = FakeServer::start([5, 6, 7]);
+        server.account().folders = PLAIN_FOLDERS;
+        // Another program is not done with this one.
+        server.account().deleted = vec![6];
+        let backend = plain_account(&server, server.address());
+        let (snapshot, events) = backend.load_mailbox(MailboxKind::Inbox).expect("the inbox");
+        assert_eq!(snapshot.messages.len(), 3);
+        assert_eq!(
+            backend.list_folders().expect("folders"),
+            [
+                MailboxKind::Inbox,
+                MailboxKind::Sent,
+                MailboxKind::Trash,
+                MailboxKind::Folder(Folder::intern("Receipts", "Receipts")),
+            ]
+        );
+
+        server.account().uids.push(8);
+        assert_eq!(wait_for(&events, new_uid), 8);
+
+        server.account().seen.push(7);
+        let changed = wait_for(&events, |event| match event {
+            BackendEvent::MessageFlagsChanged(message) => Some(message),
+            _ => None,
+        });
+        assert_eq!(changed.uid, 7);
+        assert_eq!(changed.status, MessageStatus::Read);
+        assert!(changed.important);
+        server.account().seen.clear();
+
+        let id = snapshot.messages[0].id;
+        apply(&backend, Action::new(ActionType::Delete, id)).expect("deleted");
+        {
+            let account = server.account();
+            assert_eq!(account.uids, [6, 7, 8]);
+            assert_eq!(account.deleted, [6], "still marked, and still there");
+            assert!(
+                account
+                    .commands
+                    .iter()
+                    .any(|command| command == "UID COPY 5 \"INBOX.Trash\"")
+            );
+            assert!(!account.commands.iter().any(|command| {
+                command.contains("X-GM")
+                    || command == "IDLE"
+                    || command.starts_with("UID MOVE")
+                    || command.starts_with("LIST (")
+            }));
+        }
+
+        let id = snapshot.messages[2].id;
+        let error = apply(&backend, Action::new(ActionType::Archive, id)).unwrap_err();
+        assert!(
+            error.contains("there is no Archive folder on this account"),
+            "{error}"
+        );
+        // Neither copied nor marked.
+        assert_eq!(server.account().uids, [6, 7, 8]);
+        apply(&backend, Action::new(ActionType::MarkAsImportant, id)).expect("a keyword");
+        assert!(
+            server
+                .account()
+                .commands
+                .contains(&"UID STORE 7 +FLAGS.SILENT ($Important)".to_string())
+        );
+    }
+
+    #[test]
+    fn a_server_that_can_do_more_is_asked_to() {
+        let server = FakeServer::start([5, 6]);
+        {
+            let mut account = server.account();
+            account.capabilities = "IDLE UIDPLUS SPECIAL-USE";
+            account.folders = PLAIN_FOLDERS;
+            account.special_folders = "* LIST (\\Trash) \".\" \"Receipts\"\r\n";
+            account.deleted = vec![6];
+        }
+        let backend = plain_account(&server, server.address());
+        let (snapshot, _events) = backend.load_mailbox(MailboxKind::Inbox).expect("the inbox");
+        server.wait_for_idle();
+
+        let id = snapshot.messages[0].id;
+        apply(&backend, Action::new(ActionType::Delete, id)).expect("deleted");
+        let account = server.account();
+        assert_eq!(account.uids, [6]);
+        let command = |text: &str| account.commands.iter().any(|command| command == text);
+        // Over the one that is only called like it.
+        assert!(command("UID COPY 5 \"Receipts\""));
+        assert!(command("UID EXPUNGE 5"));
+    }
+
+    #[test]
+    fn no_password_goes_to_a_server_that_refuses_to_encrypt() {
+        let server = FakeServer::start([5]);
+        let mut backend = plain_account(&server, server.address());
+        Arc::get_mut(&mut backend.inner)
+            .expect("nobody else has it yet")
+            .account
+            .imap
+            .security = Security::StartTls;
+        let error = backend.load_mailbox(MailboxKind::Inbox).err();
+        let error = format!("{:#}", error.expect("no connection"));
+        assert!(error.contains("refuses STARTTLS"), "{error}");
+        assert_eq!(server.account().commands, ["STARTTLS"]);
+    }
+
+    /// Take one message over SMTP, and return what the client had to say.
+    fn smtp_server() -> (Server, std::thread::JoinHandle<String>) {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback port");
+        let address = Server {
+            host: "127.0.0.1".to_string(),
+            port: listener.local_addr().expect("an address").port(),
+            security: Security::None,
+        };
+        let heard = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("a client");
+            let mut out = stream.try_clone().expect("a second handle");
+            out.write_all(b"220 ready\r\n").expect("written");
+            let mut heard = String::new();
+            let mut in_message = false;
+            for line in BufReader::new(stream).lines() {
+                let line = line.expect("a line");
+                let answer = match line.as_str() {
+                    "." => "250 taken\r\n",
+                    _ if in_message => "",
+                    "DATA" => "354 go on\r\n",
+                    "QUIT" => "221 bye\r\n",
+                    line if line.starts_with("EHLO") => "250-here\r\n250 AUTH PLAIN\r\n",
+                    line if line.starts_with("AUTH") => "235 fine\r\n",
+                    _ => "250 fine\r\n",
+                };
+                in_message = (in_message || line == "DATA") && line != ".";
+                heard.push_str(&line);
+                heard.push('\n');
+                out.write_all(answer.as_bytes()).expect("written");
+                if line == "." {
+                    break;
+                }
+            }
+            heard
+        });
+        (address, heard)
+    }
+
+    #[test]
+    fn a_sent_message_is_stored_with_its_blind_copies() {
+        let server = FakeServer::start([5]);
+        server.account().folders = PLAIN_FOLDERS;
+        let (smtp, heard) = smtp_server();
+        let backend = plain_account(&server, smtp);
+        backend
+            .send_message(outgoing_with_bcc())
+            .expect("the message to go out");
+
+        let heard = heard.join().expect("the server to finish");
+        assert!(heard.contains("RCPT TO:<boss@example.com>"));
+        assert!(heard.contains("From: Rob <rob@example.com>") || heard.contains("From: \"Rob\""));
+        assert!(!heard.contains("Bcc:"));
+
+        let account = server.account();
+        let [stored] = &account.appended[..] else {
+            panic!("one copy");
+        };
+        assert!(stored.starts_with("Bcc: boss@example.com\r\n"));
+        let id = |text: &str| {
+            let line = text.lines().find(|line| line.starts_with("Message-ID:"));
+            line.expect("a Message-ID").to_string()
+        };
+        assert_eq!(id(stored), id(&heard));
+        assert!(
+            account
+                .commands
+                .iter()
+                .any(|command| command.starts_with("APPEND \"INBOX.Sent\" (\\Seen)"))
+        );
+    }
+
+    #[test]
+    fn a_message_that_could_not_be_stored_was_sent_nevertheless() {
+        let server = FakeServer::start([5]);
+        let (smtp, heard) = smtp_server();
+        let backend = plain_account(&server, smtp);
+        let error = backend.send_message(outgoing_with_bcc()).unwrap_err();
+        assert!(error.is::<NotStored>(), "{error:#}");
+        assert_eq!(
+            error.to_string(),
+            "not saved to Sent: there is no Sent folder on this account"
+        );
+        heard.join().expect("the server to finish");
+    }
+
     #[test]
     fn every_outgoing_message_has_an_id_of_its_own() {
-        let backend = GmailBackend::new("rob@example.com", "secret").expect("a backend");
+        let backend = ImapBackend::gmail("rob@example.com", "secret").expect("a backend");
         let id = || {
             let raw = backend
                 .inner
@@ -4793,7 +5551,7 @@ mod tests {
     /// be sent, a message needs addresses.
     #[test]
     fn a_draft_needs_no_finished_recipients() {
-        let backend = GmailBackend::new("rob@example.com", "secret").expect("a backend");
+        let backend = ImapBackend::gmail("rob@example.com", "secret").expect("a backend");
         let build = |outgoing: &OutgoingMessage, draft| {
             backend
                 .inner
@@ -4838,7 +5596,7 @@ mod tests {
     /// too long for a line, too.
     #[test]
     fn a_draft_keeps_the_thread_it_belongs_to() {
-        let backend = GmailBackend::new("rob@example.com", "secret").expect("a backend");
+        let backend = ImapBackend::gmail("rob@example.com", "secret").expect("a backend");
         let references: Vec<String> = (0..40)
             .map(|n| {
                 format!(
@@ -4911,7 +5669,7 @@ mod tests {
     }
 
     /// The seq and UID of every cached message, in order.
-    async fn cached(backend: &GmailBackend) -> Vec<(u32, u32)> {
+    async fn cached(backend: &ImapBackend) -> Vec<(u32, u32)> {
         let state = backend.inner.state.lock().await;
         state
             .seq_to_id
@@ -5242,14 +6000,14 @@ mod tests {
 
     #[test]
     fn a_listed_folder_with_a_role_opens_as_that_role() {
-        let labels = SpecialMailboxes::default();
+        let labels = SpecialMailboxes::gmail();
 
         assert_eq!(
             folder_for_listing("INBOX", &[], &labels),
             Some(MailboxKind::Inbox)
         );
         assert_eq!(
-            folder_for_listing(&labels.trash, &[NameAttribute::Trash], &labels),
+            folder_for_listing(DEFAULT_TRASH_LABEL, &[NameAttribute::Trash], &labels),
             Some(MailboxKind::Trash)
         );
         assert_eq!(
@@ -5263,7 +6021,7 @@ mod tests {
 
     #[test]
     fn a_folder_that_cannot_be_opened_is_not_listed() {
-        let labels = SpecialMailboxes::default();
+        let labels = SpecialMailboxes::gmail();
 
         assert_eq!(
             folder_for_listing("[Gmail]", &[NameAttribute::NoSelect], &labels),
@@ -5281,7 +6039,7 @@ mod tests {
 
     #[test]
     fn a_message_is_filed_without_losing_what_else_is_known_about_it() {
-        let labels = SpecialMailboxes::default();
+        let labels = SpecialMailboxes::gmail();
         let to = MailboxKind::Folder(Folder::intern("Bills \"old\"", "Bills \"old\""));
         for from in [
             MailboxKind::Inbox,
@@ -5289,8 +6047,13 @@ mod tests {
             MailboxKind::Spam,
             MailboxKind::Folder(Folder::intern("Receipts", "Receipts")),
         ] {
-            let steps =
-                ActionCommand::for_action(ActionType::MoveToFolder { from, to }, from, &labels);
+            let steps = ActionCommand::for_action(
+                ActionType::MoveToFolder { from, to },
+                from,
+                &labels,
+                true,
+            )
+            .expect("the folders exist");
             assert!(
                 matches!(&steps[..], [ActionCommand::Move(target)] if target == "Bills \"old\""),
                 "{from}"
@@ -5301,8 +6064,13 @@ mod tests {
             MailboxKind::Starred,
             MailboxKind::Sent,
         ] {
-            let steps =
-                ActionCommand::for_action(ActionType::MoveToFolder { from, to }, from, &labels);
+            let steps = ActionCommand::for_action(
+                ActionType::MoveToFolder { from, to },
+                from,
+                &labels,
+                true,
+            )
+            .expect("the folders exist");
             let [ActionCommand::Labels(add), ActionCommand::Labels(remove)] = &steps[..] else {
                 panic!("{from}: two label changes");
             };
@@ -5315,10 +6083,12 @@ mod tests {
     /// the id carries -- not by whichever folder is open when the action runs.
     #[test]
     fn a_restore_moves_out_of_trash_and_spam_and_relabels_elsewhere() {
-        let labels = SpecialMailboxes::default();
+        let labels = SpecialMailboxes::gmail();
 
         for folder in [MailboxKind::Trash, MailboxKind::Spam] {
-            let steps = ActionCommand::for_action(ActionType::MoveToInboxUnread, folder, &labels);
+            let steps =
+                ActionCommand::for_action(ActionType::MoveToInboxUnread, folder, &labels, true)
+                    .expect("the folders exist");
             assert!(
                 matches!(
                     steps.as_slice(),
@@ -5332,7 +6102,9 @@ mod tests {
         }
 
         for folder in [MailboxKind::Archive, MailboxKind::Starred] {
-            let steps = ActionCommand::for_action(ActionType::MoveToInboxRead, folder, &labels);
+            let steps =
+                ActionCommand::for_action(ActionType::MoveToInboxRead, folder, &labels, true)
+                    .expect("the folders exist");
             assert!(
                 matches!(
                     steps.as_slice(),
@@ -5346,7 +6118,9 @@ mod tests {
         }
 
         // Marking unread is a flag and nothing more, wherever the message is.
-        let steps = ActionCommand::for_action(ActionType::MarkAsUnread, MailboxKind::Sent, &labels);
+        let steps =
+            ActionCommand::for_action(ActionType::MarkAsUnread, MailboxKind::Sent, &labels, true)
+                .expect("the folders exist");
         assert!(matches!(
             steps.as_slice(),
             [ActionCommand::Flags("-FLAGS.SILENT (\\Seen)")]
@@ -5515,7 +6289,7 @@ mod tests {
     /// silent connection used to hold up every action behind `pause_idle`.
     #[test]
     fn an_idle_task_that_will_not_stop_is_abandoned() {
-        let backend = GmailBackend::new("user@example.com", "secret").expect("the backend");
+        let backend = ImapBackend::gmail("user@example.com", "secret").expect("the backend");
         // Its own runtime, with time paused, so the limit passes at once.  Not
         // the backend's: that one must not be dropped from inside a runtime.
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -5749,7 +6523,7 @@ mod tests {
         line.into_bytes()
     }
 
-    /// The reason [`GmailInner::fetch_message_range`] has to step around such
+    /// The reason [`ImapInner::fetch_message_range`] has to step around such
     /// a message.  Should imap-proto learn to read it, this fails, and the
     /// detour can go.
     #[test]

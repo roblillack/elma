@@ -19,12 +19,24 @@ use std::{sync::mpsc::Receiver, time::Duration};
 
 #[cfg(debug_assertions)]
 mod debug_log;
-pub mod gmail;
+pub mod imap;
 pub mod jmap;
 pub(crate) mod mime;
 pub mod mock;
 pub mod oauth;
 pub mod unavailable;
+
+/// A message has been sent, but there is no copy of it in the Sent folder.
+#[derive(Debug)]
+pub struct NotStored(pub String);
+
+impl std::fmt::Display for NotStored {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "not saved to Sent: {}", self.0)
+    }
+}
+
+impl std::error::Error for NotStored {}
 
 /// Notifications that backends emit when something about the mailbox changes.
 ///
@@ -370,6 +382,8 @@ pub trait MailBackend: Send + Sync {
         self.apply_actions(actions)
     }
     /// Send a fully composed message.
+    ///
+    /// Fails with [`NotStored`] if it went out all the same.
     ///
     /// Called from a worker thread; uploading megabytes of attachments here is
     /// expected and does not stall the UI.
