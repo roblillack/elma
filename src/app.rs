@@ -6188,12 +6188,26 @@ impl App {
             *mark = true;
         }
 
+        self.submit_flag(action)
+    }
+
+    /// Send off a flag change the list already shows, or take it back if that
+    /// fails.
+    fn submit_flag(&mut self, action: Action) -> Result<()> {
         let result = self.submit_immediate_actions(vec![action.clone()]);
         if result.is_err() {
             self.revert_flag(&action);
         }
         self.sync_message_view_state();
         result
+    }
+
+    /// The same, with the status line saying what became of it.
+    fn change_flag(&mut self, action: Action) {
+        self.mailbox.status_line = self
+            .submit_flag(action)
+            .err()
+            .map(|err| format!("Failed to apply 1 action(s): {err:#}"));
     }
 
     /// Show the flag `action` was to change as it was before.
@@ -6243,12 +6257,7 @@ impl App {
         };
         let message_id = msg.id;
 
-        let action = Action::new(action_type, message_id);
-        if let Err(_err) = self.submit_immediate_actions(vec![action]) {
-            self.mailbox.status_line = Some("Failed to apply star change.".to_string());
-        }
-        self.mailbox.status_line = None;
-        self.sync_message_view_state();
+        self.change_flag(Action::new(action_type, message_id));
     }
 
     fn mark_selected_important(&mut self, important: bool) {
@@ -6275,12 +6284,7 @@ impl App {
         };
         let message_id = msg.id;
 
-        let action = Action::new(action_type, message_id);
-        if let Err(_err) = self.submit_immediate_actions(vec![action]) {
-            self.mailbox.status_line = Some("Failed to apply importance change.".to_string());
-        }
-        self.mailbox.status_line = None;
-        self.sync_message_view_state();
+        self.change_flag(Action::new(action_type, message_id));
     }
 
     fn schedule_archive(&mut self) {
@@ -6409,11 +6413,8 @@ impl App {
                     ActionType::MarkAsRead
                 };
                 let message_id = msg.id;
-                let action = Action::new(action_type, message_id);
-                if let Err(_err) = self.submit_immediate_actions(vec![action]) {
-                    self.mailbox.status_line =
-                        Some("Failed to apply read/unread change.".to_string());
-                }
+                self.change_flag(Action::new(action_type, message_id));
+                return;
             }
             MessageStatus::Deleted | MessageStatus::Archived | MessageStatus::Spam => {
                 let message_id = msg.id;
@@ -7476,12 +7477,15 @@ mod tests {
     struct DeferredBackend {
         /// Each `apply_actions` call pushes `(actions, sender)` here.
         pending: Mutex<Vec<(Vec<Action>, mpsc::Sender<ActionStatus>)>>,
+        /// Take no actions at all.
+        refuse: AtomicBool,
     }
 
     impl DeferredBackend {
         fn new() -> Self {
             Self {
                 pending: Mutex::new(Vec::new()),
+                refuse: AtomicBool::new(false),
             }
         }
 
@@ -7544,6 +7548,9 @@ mod tests {
             &self,
             actions: Vec<Action>,
         ) -> anyhow::Result<mpsc::Receiver<ActionStatus>> {
+            if self.refuse.load(std::sync::atomic::Ordering::SeqCst) {
+                anyhow::bail!("not connected");
+            }
             let (tx, rx) = mpsc::channel();
             self.pending.lock().unwrap().push((actions, tx));
             Ok(rx)
@@ -9123,6 +9130,42 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Char('!'), KeyModifiers::SHIFT))
             .unwrap();
         assert_eq!(app.scheduled_actions.len(), 1);
+    }
+
+    /// A backend that does not even take the action, let alone carry it out.
+    #[test]
+    fn a_flag_change_that_cannot_be_submitted_is_reported_and_taken_back() {
+        let backend = Arc::new(DeferredBackend::new());
+        let mut app = test_app_with_backend(
+            vec![make_message(1, MessageStatus::Read)],
+            Arc::clone(&backend) as Arc<dyn MailBackend>,
+        );
+        backend
+            .refuse
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let flags = |app: &App| {
+            let message = &app.mailbox.messages[0];
+            (message.starred, message.important, message.status)
+        };
+        let before = flags(&app);
+
+        for key in ['s', '+', 'u'] {
+            app.mailbox.status_line = None;
+            press(&mut app, KeyCode::Char(key));
+            assert_eq!(
+                app.mailbox.status_line.as_deref(),
+                Some("Failed to apply 1 action(s): not connected"),
+                "after {key}"
+            );
+            assert_eq!(flags(&app), before, "after {key}");
+        }
+
+        backend
+            .refuse
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        press(&mut app, KeyCode::Char('s'));
+        assert_eq!(app.mailbox.status_line, None);
+        assert!(app.mailbox.messages[0].starred);
     }
 
     #[test]
