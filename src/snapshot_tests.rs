@@ -819,6 +819,27 @@ fn folder_opened_from_picker() {
     assert_svg("folder_opened_from_picker", &mut app);
 }
 
+/// `m` picks from the same list, less the places nothing can be moved to.
+#[test]
+fn move_to_folder() {
+    let mut app = inbox();
+    app.char('m');
+    assert_on_screen(&app, "Move to folder");
+    assert!(
+        !app.buffer_lines()
+            .iter()
+            .any(|line| line.contains("Starred") || line.contains("(current)")),
+        "only folders a message can be moved to are listed"
+    );
+    assert_svg("move_to_folder", &mut app);
+
+    app.type_text("rec");
+    app.key(KeyCode::Enter);
+    assert_on_screen(&app, "1 scheduled action");
+    assert_on_screen(&app, "Will be moved to Receipts.");
+    assert_svg("moved_to_folder", &mut app);
+}
+
 // -- Help ------------------------------------------------------------------
 
 /// `?` lists the keys of the view it is pressed in, and gives the view back

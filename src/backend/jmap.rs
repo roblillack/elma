@@ -1165,6 +1165,10 @@ impl JmapInner {
                 self.move_exclusively(action.message_id, MailboxKind::Spam)
                     .await
             }
+            ActionType::MoveToFolder { from, to } => {
+                self.move_to_mailbox(action.message_id, move_sources(&from), to)
+                    .await
+            }
         }
     }
 
@@ -2684,6 +2688,19 @@ fn format_address(addr: &email::EmailAddress) -> String {
     match (addr.name(), addr.email()) {
         (Some(name), email) if !name.is_empty() => format!("{name} <{email}>"),
         (_, email) => email.to_string(),
+    }
+}
+
+/// What moving a message listed in `from` takes it out of.
+///
+/// Being starred or important is not a place to take it out of.  What such a
+/// message leaves is the inbox or the archive, whichever it is in.
+fn move_sources(from: &MailboxKind) -> &[MailboxKind] {
+    match from {
+        MailboxKind::Starred | MailboxKind::Important => {
+            &[MailboxKind::Inbox, MailboxKind::Archive]
+        }
+        _ => std::slice::from_ref(from),
     }
 }
 
@@ -4653,6 +4670,17 @@ mod tests {
         assert_eq!(
             moved(&["mb-inbox", "mb-news"], &ARCHIVE_FROM, "mb-archive"),
             ids(&["mb-news", "mb-archive"])
+        );
+    }
+
+    #[test]
+    fn filing_a_message_takes_it_out_of_the_folder_it_is_listed_in() {
+        let news = MailboxKind::Folder(Folder::intern("mb-news", "News"));
+        assert_eq!(move_sources(&news), [news]);
+        assert_eq!(move_sources(&MailboxKind::Trash), [MailboxKind::Trash]);
+        assert_eq!(
+            move_sources(&MailboxKind::Starred),
+            [MailboxKind::Inbox, MailboxKind::Archive]
         );
     }
 

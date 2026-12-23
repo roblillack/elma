@@ -278,6 +278,7 @@ Message status is indicated by a four symbol character prefix in the message lis
    - `A`: Scheduled for archival
    - `!`: Scheduled to move to spam
    - `I`: Scheduled to move to inbox
+   - `M`: Scheduled to move to another folder
 2. Starred/unstarred and important status:
    - ` `: Regular message
    - `*`: Starred
@@ -312,7 +313,8 @@ Message status is indicated by a four symbol character prefix in the message lis
 - `d`, `Delete`, or `Backspace` schedule the message for deletion.
 - `y` schedules the message for archival.
 - `!` schedules the message to move to spam.
-- `u` unschedules a pending action (delete/archive/spam/move-to-inbox), or toggles unread/read state on normal messages.
+- `m` schedules the message to move to any folder: type part of its name to narrow the list, and press `Enter`.
+- `u` unschedules a pending action (delete/archive/spam/move), or toggles unread/read state on normal messages.
 - `s` toggles the star flag. In the message list `S` does the same; in the
   message viewer `S` opens the _Save attachment_ dialog instead (see
   [Attachments](#attachments)).
@@ -323,8 +325,8 @@ Message status is indicated by a four symbol character prefix in the message lis
 - Arrow keys, `j`/`k`, `PageUp`/`PageDown`, `Home`, `End` move the cursor in the inbox.
   `PageUp`/`PageDown` move by a screenful, there and in an open message.
 - While a message is open, `j` / `k` jump to the next/previous message and `.` toggles raw HTML.
+  `d`, `y`, `!`, `m` and `$` work as in the list: scheduling an action opens the next message.
 - `h` in an open message shows all of its headers.
-  `d`, `y`, `!` and `$` work as in the list: scheduling an action opens the next message.
 - `U` in an open message unsubscribes from the mailing list it came over, if its `List-Unsubscribe` header says how: with a single request (RFC 8058), by mail, or on a page in the browser. Elma asks first, naming where the request goes.
 - An invitation (`text/calendar`) is shown in a box with its time, in your time zone, its place and its participants.
   A large green check mark, red cross or yellow question mark says that it was accepted, declined or tentatively

@@ -6,8 +6,9 @@
 
 use crate::app::{
     ActiveView, App, AttachmentUse, ComposeButton, ComposeField, ComposeFocus, ComposeState,
-    FolderListState, FolderPicker, LoadPhase, LoadingState, MessageViewState, ProgressMode,
-    SaveAttachmentDialog, SaveAttachmentFocus, SecurityToggle, ShortcutMenu, byte_index_for,
+    FolderListState, FolderPicker, FolderPurpose, LoadPhase, LoadingState, MessageViewState,
+    ProgressMode, SaveAttachmentDialog, SaveAttachmentFocus, SecurityToggle, ShortcutMenu,
+    byte_index_for,
 };
 use crate::calendar::{Answer, Invitation};
 use crate::clock;
@@ -1756,17 +1757,17 @@ fn render_folder_picker(
     let y = frame_area.y + frame_area.height.saturating_sub(height) / 2;
     let area = Rect::new(x, y, width, height);
 
+    let (title, verb) = match picker.purpose() {
+        FolderPurpose::Open => ("Go to folder", "Open"),
+        FolderPurpose::Move => ("Move to folder", "Move"),
+    };
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(surface.border_style())
         .border_type(surface.border_type())
         .style(surface.style())
-        .title_top(surface.title("Go to folder"))
-        .title_bottom(surface.key_hints(&[
-            ("Up/Down", "Pick"),
-            ("Enter", "Open"),
-            ("Esc", "Cancel"),
-        ]))
+        .title_top(surface.title(title))
+        .title_bottom(surface.key_hints(&[("Up/Down", "Pick"), ("Enter", verb), ("Esc", "Cancel")]))
         .padding(Padding::horizontal(1));
     let inner = block.inner(area);
 
