@@ -9,6 +9,7 @@ use crate::app::{
     FolderListState, FolderPicker, LoadPhase, LoadingState, MessageViewState, ProgressMode,
     SaveAttachmentDialog, SaveAttachmentFocus, SecurityToggle, ShortcutMenu, byte_index_for,
 };
+use crate::calendar::Invitation;
 use crate::clock;
 use crate::help::HelpTopic;
 use crate::model::{MailboxKind, MessageAttachment, SecurityInfo, SecurityLevel, format_size};
@@ -2092,6 +2093,75 @@ fn render_message_body(
 
 /// Everything there is to see of the open message, before it is wrapped to
 /// `area_width`.
+/// The event a message is about, with its description if there is no other
+/// text to read.
+fn invitation_lines(
+    invitation: &Invitation,
+    with_description: bool,
+    width: u16,
+) -> Vec<Line<'static>> {
+    /// As much room as a long list of participants gets.
+    const MAX_FIELD_LINES: usize = 6;
+    const LABEL_WIDTH: usize = 14;
+
+    let title = match invitation.title.as_str() {
+        "" => "(no title)",
+        title => title,
+    };
+    let bold = Style::default().add_modifier(Modifier::BOLD);
+    let width = usize::from(width).max(LABEL_WIDTH + 1);
+    let mut lines: Vec<_> = wrap_words(
+        &format!("{}: {title}", invitation.kind.label()),
+        width,
+        MAX_FIELD_LINES,
+    )
+    .into_iter()
+    .map(|line| Line::from(Span::styled(line, bold)))
+    .collect();
+
+    let participants = invitation.participants.join(", ");
+    for (label, value) in [
+        ("When:", invitation.when.as_str()),
+        (
+            "Repeats:",
+            invitation.repeats.as_deref().unwrap_or_default(),
+        ),
+        ("Where:", &invitation.place),
+        (
+            "Organiser:",
+            invitation.organiser.as_deref().unwrap_or_default(),
+        ),
+        ("Participants:", &participants),
+    ] {
+        if value.is_empty() {
+            continue;
+        }
+        let wrapped = wrap_words(value, width - LABEL_WIDTH, MAX_FIELD_LINES);
+        for (index, text) in wrapped.into_iter().enumerate() {
+            let label = if index == 0 { label } else { "" };
+            lines.push(Line::raw(format!("{label:<LABEL_WIDTH$}{text}")));
+        }
+    }
+    if invitation.others > 0 {
+        lines.push(Line::raw(format!(
+            "And {} more event(s) in this message.",
+            invitation.others
+        )));
+    }
+
+    if with_description && !invitation.description.is_empty() {
+        lines.push(Line::raw(""));
+        for line in invitation.description.lines() {
+            lines.extend(
+                wrap_words(line, width, usize::MAX)
+                    .into_iter()
+                    .map(Line::raw),
+            );
+        }
+    }
+    lines
+}
+
 fn message_lines(view: &MessageViewState, area_width: u16, theme: Theme) -> Vec<Line<'static>> {
     let width = area_width.max(2) - 2;
     let content_width = width.min(80);
@@ -2125,14 +2195,30 @@ fn message_lines(view: &MessageViewState, area_width: u16, theme: Theme) -> Vec<
 
     lines.push(Line::raw(""));
 
-    if view.body.is_empty() {
+    // An invitation is shown in place of its source, except in the raw view.
+    let invitation = view.invitation.as_ref().filter(|_| !view.unformatted);
+    let sections: Vec<_> = view
+        .body
+        .iter()
+        .filter(|section| invitation.is_none() || !section.is_calendar)
+        .collect();
+    if let Some(invitation) = invitation {
+        lines.extend(invitation_lines(
+            invitation,
+            sections.is_empty(),
+            content_width,
+        ));
+        if !sections.is_empty() {
+            lines.push(Line::raw(""));
+        }
+    } else if sections.is_empty() {
         lines.push(Line::raw(if view.unformatted {
             "No raw content available."
         } else {
             "No viewable content for this message."
         }));
     }
-    for (index, section) in view.body.iter().enumerate() {
+    for (index, section) in sections.into_iter().enumerate() {
         if index > 0 {
             lines.push(Line::raw(""));
         }

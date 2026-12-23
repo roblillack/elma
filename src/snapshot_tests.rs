@@ -14,7 +14,7 @@ use crossterm::event::{KeyCode, KeyModifiers};
 
 use super::{FixtureBackend, TerminalTheme, TestApp, account};
 use crate::app::{LoadPhase, PlainTextLists};
-use crate::model::{MailboxKind, MessageAttachment, MessageContent};
+use crate::model::{MailboxKind, MessageAttachment, MessageContent, MessageContentPart};
 use crate::ui;
 
 /// Terminal geometry every snapshot is taken at: wide enough for the message
@@ -321,6 +321,56 @@ fn save_attachment_dialog() {
 
     app.key(KeyCode::Tab); // back onto the list, where the dialog opens
     assert_svg("save_attachment_dialog", &mut app);
+}
+
+/// An invitation comes before the text of the message, with its time on the
+/// clock of the user.
+#[test]
+fn message_view_with_an_invitation() {
+    let part = |content_type: &str, content: &str, superseded| MessageContentPart {
+        content_type: content_type.to_string(),
+        content: content.as_bytes().to_vec(),
+        superseded,
+    };
+    let source = "BEGIN:VCALENDAR\nMETHOD:REQUEST\nBEGIN:VEVENT\nUID:1\n\
+        SUMMARY:Quarterly planning\nLOCATION:Room 3\\, first floor\n\
+        DTSTART:20260316T090000Z\nDTEND:20260316T103000Z\n\
+        RRULE:FREQ=MONTHLY;INTERVAL=3;BYDAY=3MO\n\
+        DESCRIPTION:Bring your numbers.\n\
+        ORGANIZER;CN=Mira:mailto:mira@example.com\n\
+        ATTENDEE;CN=Rob;PARTSTAT=NEEDS-ACTION:mailto:rob@example.com\n\
+        ATTENDEE;CN=Anna;PARTSTAT=ACCEPTED:mailto:anna@example.com\n\
+        ATTENDEE;CN=Jo;PARTSTAT=DECLINED:mailto:jo@example.com\n\
+        END:VEVENT\nEND:VCALENDAR\n";
+
+    let mut app = message_view();
+    app.app_mut().show_loaded_message(
+        1,
+        MessageContent {
+            parts: vec![
+                part("text/plain", "Can we meet on Monday?", false),
+                part("text/calendar", source, true),
+            ],
+            ..Default::default()
+        },
+    );
+    app.draw();
+    assert_on_screen(&app, "Mon, 16 Mar 2026, 09:00 – 10:30");
+    assert_on_screen(&app, "Can we meet on Monday?");
+    assert_svg("message_view_invitation", &mut app);
+
+    // On its own, the description stands in for the text.
+    app.app_mut().show_loaded_message(
+        1,
+        MessageContent {
+            parts: vec![part("text/calendar", source, false)],
+            ..Default::default()
+        },
+    );
+    app.draw();
+    assert_on_screen(&app, "Bring your numbers.");
+    app.char('.');
+    assert_on_screen(&app, "BEGIN:VCALENDAR");
 }
 
 /// What opening a program asks is asked in the dialog, where the eyes are.

@@ -1,5 +1,6 @@
 mod app;
 mod backend;
+mod calendar;
 mod clock;
 mod help;
 mod model;

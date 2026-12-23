@@ -324,6 +324,7 @@ Message status is indicated by a four symbol character prefix in the message lis
   `PageUp`/`PageDown` move by a screenful, there and in an open message.
 - While a message is open, `j` / `k` jump to the next/previous message and `.` toggles raw HTML.
 - `h` in an open message shows all of its headers.
+- An invitation (`text/calendar`) is shown as an event with its time, in your time zone, its place and its participants.
   `d`, `y`, `!` and `$` work as in the list: scheduling an action opens the next message.
 - `g` go to mailbox:
   - `i` Inbox

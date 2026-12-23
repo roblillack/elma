@@ -8,6 +8,7 @@
 use crate::backend::{
     ActionStatus, BackendEvent, MailBackend, OutgoingAttachment, OutgoingMessage,
 };
+use crate::calendar::{self, Invitation};
 use crate::clock;
 use crate::help::{HelpScreen, HelpTopic};
 use crate::model::{
@@ -854,6 +855,8 @@ pub(crate) struct MessageViewState {
     /// position that shows it.  Kept over any number of resizes, for as long
     /// as nothing scrolls: worked out anew each time, it would creep away.
     position: Option<(usize, u16)>,
+    /// The event the message is an invitation to.
+    pub(crate) invitation: Option<Invitation>,
     pub(crate) unformatted: bool,
     /// Whether all headers are shown, rather than the usual few.
     pub(crate) all_headers: bool,
@@ -1815,6 +1818,7 @@ pub(crate) struct BodySection {
     pub(crate) source: String,
     /// What the part says, if it is HTML.  Plain text is shown as it is.
     pub(crate) document: Option<Document>,
+    pub(crate) is_calendar: bool,
 }
 
 /// The body of a message as it is read: every part of it, in order.
@@ -1826,7 +1830,11 @@ fn body_sections(content: &MessageContent) -> Vec<BodySection> {
             let document = mime_type_matches(part, "text/html")
                 .then(|| html::parse(Cursor::new(source.as_str())).ok())
                 .flatten();
-            BodySection { source, document }
+            BodySection {
+                source,
+                document,
+                is_calendar: mime_type_matches(part, "text/calendar"),
+            }
         })
         .collect()
 }
@@ -6951,6 +6959,9 @@ impl App {
         self.sync_attachment_indicator(message_id, has_attachments);
 
         let body = body_sections(&content);
+        let invitation = content
+            .calendar()
+            .and_then(|source| calendar::parse(&String::from_utf8_lossy(source)));
 
         // Schedule mark-as-read after 3 seconds if the message is unread.
         let read_at = if message.status == MessageStatus::New {
@@ -6988,6 +6999,7 @@ impl App {
             width: None,
             height: 0,
             position: None,
+            invitation,
             unformatted: false,
             all_headers: false,
             info_line: None,
@@ -10629,6 +10641,7 @@ mod tests {
             width: None,
             height: 0,
             position: None,
+            invitation: None,
             unformatted: false,
             all_headers: false,
             info_line: None,
