@@ -5,6 +5,7 @@
 //! messages are synchronised over the JMAP HTTP API and background updates are
 //! processed on an internal Tokio runtime so the UI thread remains responsive.
 
+use super::web::WebAddress;
 use crate::{
     backend::{
         ActionStatus, BackendEvent, FAILURES_BEFORE_REPORT, LeafPart, MailBackend, MailboxSnapshot,
@@ -537,6 +538,15 @@ pub struct JmapConfig {
     /// The address the account is configured with, which decides the
     /// identity mail goes out as.  See [`choose_identity`].
     pub username: String,
+    /// Where messages and folders are in the account's web interface.
+    pub web: WebInterface,
+}
+
+/// The addresses of a web interface, as far as they are known.
+#[derive(Clone, Debug, Default)]
+pub struct WebInterface {
+    pub message: Option<WebAddress>,
+    pub folder: Option<WebAddress>,
 }
 
 /// The event stream of a server that has one (RFC 8620, section 7.3).
@@ -797,6 +807,45 @@ impl MailBackend for JmapBackend {
         let result = inner
             .runtime
             .block_on(Arc::clone(&inner).save_draft(message));
+        inner.noting_refusal(result)
+    }
+
+    fn has_web_interface(&self) -> bool {
+        self.config.web.message.is_some() || self.config.web.folder.is_some()
+    }
+
+    fn web_url(&self, mailbox: MailboxKind, message: Option<MessageId>) -> Result<Option<String>> {
+        let web = &self.config.web;
+        let Some(address) = message.map_or(&web.folder, |_| &web.message) else {
+            return Ok(None);
+        };
+        let inner = self.inner()?;
+        let result = inner.runtime.block_on(async {
+            let folder_id = inner.mailbox_id(mailbox).await.ok();
+            let folder = match &folder_id {
+                Some(id) => inner.mailboxes.lock().await.path_of(id),
+                None => None,
+            };
+            let mut values = vec![
+                ("folder", folder.as_deref()),
+                ("folder_id", folder_id.as_deref()),
+            ];
+            let Some(message) = message else {
+                return Ok(address.fill(&values));
+            };
+            let email = inner.ids_of(message).await?;
+            values.extend([
+                ("email_id", email.id()),
+                ("thread_id", email.thread_id()),
+                (
+                    "message_id",
+                    email
+                        .message_id()
+                        .and_then(|ids| Some(ids.first()?.as_str())),
+                ),
+            ]);
+            Ok(address.fill(&values))
+        });
         inner.noting_refusal(result)
     }
 
@@ -1788,6 +1837,35 @@ impl JmapInner {
         Ok((state, mailbox_ids))
     }
 
+    /// `message` with all it is known by: its id, its thread's, and the one in
+    /// its header.
+    async fn ids_of(&self, message: MessageId) -> Result<JmapEmail> {
+        let jmap_id = {
+            let state = self.state.lock().await;
+            state
+                .messages
+                .get(&message)
+                .map(|stored| stored.jmap_id.clone())
+                .ok_or_else(|| anyhow!("message {message} not found in cache"))?
+        };
+        let trace = debug_logging::request(
+            "Email/get",
+            format_args!("id={jmap_id} properties=id,threadId,messageId"),
+        );
+        let properties = [
+            EmailProperty::Id,
+            EmailProperty::ThreadId,
+            EmailProperty::MessageId,
+        ];
+        trace
+            .response(
+                self.client().email_get(&jmap_id, Some(properties)).await,
+                |email| format!("found={}", email.is_some()),
+            )
+            .with_context(|| format!("looking up {jmap_id}"))?
+            .ok_or_else(|| anyhow!("message {jmap_id} not found on server"))
+    }
+
     async fn mailbox_id(&self, kind: MailboxKind) -> Result<String> {
         self.mailboxes
             .lock()
@@ -2351,6 +2429,11 @@ impl MailboxCache {
             }
             known => self.by_kind.get(&known),
         }
+    }
+
+    /// The name of the mailbox `id`, with those it is in in front.
+    fn path_of(&self, id: &str) -> Option<String> {
+        self.by_id.get(id).map(|info| info.path.clone())
     }
 
     /// Every mailbox the account has, each as the kind that opens it.
@@ -3284,6 +3367,7 @@ mod tests {
             auth: basic_auth(),
             trusted_hosts: Vec::new(),
             username: "rob@example.com".to_string(),
+            web: WebInterface::default(),
         })
         .expect("the backend to be constructed");
         let error = backend
@@ -3607,6 +3691,7 @@ mod tests {
             auth: bearer_auth(),
             trusted_hosts: Vec::new(),
             username: "rob@example.com".to_string(),
+            web: WebInterface::default(),
         })
         .expect("the backend to be constructed")
     }
@@ -3661,6 +3746,54 @@ mod tests {
             "{}",
             seen[3].line
         );
+    }
+
+    #[test]
+    fn a_web_address_is_made_from_what_the_server_knows() {
+        // Session, mailboxes and identity to connect, and the message.
+        let (port, server) = fake_jmap_server_with(4, 0, |_, body| {
+            if body.contains("\"Mailbox/get\"") {
+                return Some(drafts_and_sent());
+            }
+            body.contains("\"threadId\"").then(|| {
+                method_responses(&[(
+                    "Email/get",
+                    serde_json::json!({
+                        "accountId": "u1", "state": "2", "notFound": [],
+                        "list": [{
+                            "id": "M1", "threadId": "T1", "messageId": ["1@example.com"]
+                        }]
+                    }),
+                )])
+            })
+        });
+        let mut backend = backend_at(port);
+        let sent = MailboxKind::Sent;
+        assert!(!backend.has_web_interface());
+        assert_eq!(backend.web_url(sent, None).unwrap(), None);
+
+        let address = |text| Some(WebAddress::parse(text).expect("an address"));
+        backend.config.web = WebInterface {
+            message: address("https://example.com/{folder_id}/{thread_id}.{email_id}/{message_id}"),
+            folder: address("https://example.com/{folder}/"),
+        };
+        assert_eq!(
+            backend.web_url(sent, None).unwrap().as_deref(),
+            Some("https://example.com/Sent/")
+        );
+        // The server has none that is starred.
+        assert_eq!(backend.web_url(MailboxKind::Starred, None).unwrap(), None);
+
+        let inner = backend.inner().expect("the connection to succeed");
+        inner.runtime.block_on(async {
+            let mut state = inner.state.lock().await;
+            state.messages.insert(1, stored(1, fetched(1)));
+        });
+        assert_eq!(
+            backend.web_url(sent, Some(1)).unwrap().as_deref(),
+            Some("https://example.com/sent/T1.M1/1%40example.com")
+        );
+        server.join().expect("the server thread to finish");
     }
 
     /// A response carrying `answers`, each a method name and its arguments.
@@ -3941,6 +4074,7 @@ mod tests {
             auth: bearer_auth(),
             trusted_hosts: Vec::new(),
             username: "rob@example.com".to_string(),
+            web: WebInterface::default(),
         })
         .expect("the backend to be constructed");
         assert_eq!(backend.own_addresses(), ["rob@example.com"]);
@@ -3966,6 +4100,7 @@ mod tests {
             auth: bearer_auth(),
             trusted_hosts: Vec::new(),
             username: "rob@example.com".to_string(),
+            web: WebInterface::default(),
         })
         .expect("the backend to be constructed");
 
@@ -4048,6 +4183,7 @@ mod tests {
             ))),
             trusted_hosts: Vec::new(),
             username: "rob@example.com".to_string(),
+            web: WebInterface::default(),
         })
         .expect("the backend to be constructed")
     }

@@ -200,6 +200,19 @@ target host has to be listed in `redirect_hosts` for the redirect to be
 followed; the host in `url` — plus Fastmail's own hosts, for a Fastmail URL — is
 trusted already.
 
+`o` and `O` open the message and the folder at hand in the web interface. Where
+that is comes with Elma for Fastmail; for any other server, say so in the
+account:
+
+```toml
+web_message_url = "https://webmail.example.com/mail/{folder_id}/{thread_id}"
+web_folder_url = "https://webmail.example.com/mail/{folder_id}"
+```
+
+`{folder}` stands for the name of the folder and `{folder_id}` for its JMAP id.
+An address of a message can also have `{email_id}` and `{thread_id}`, which are
+JMAP ids, and `{message_id}`, which is the `Message-ID` header.
+
 #### Signing in through the browser
 
 An account that signs in through the browser and has never done so is signed in
@@ -388,6 +401,7 @@ Message status is indicated by a four symbol character prefix in the message lis
 - `y` schedules the message for archival.
 - `!` schedules the message to move to spam.
 - `m` schedules the message to move to any folder: type part of its name to narrow the list, and press `Enter`.
+- `o` opens the selected or open message in the web interface of its account, and `O` the current folder. This works for Gmail, for Fastmail, and for [other JMAP servers](#jmap-accounts) whose addresses are configured.
 - `u` unschedules a pending action (delete/archive/spam/move), or toggles unread/read state on normal messages.
 - `s` toggles the star flag. In the message list `S` does the same; in the
   message viewer `S` opens the _Save attachment_ dialog instead (see

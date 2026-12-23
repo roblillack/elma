@@ -20,10 +20,11 @@ use crate::app::{AccountDescriptor, App, PlainTextLists};
 use crate::backend::{
     MailBackend,
     imap::{ImapBackend, ImapConfig, Security, Server},
-    jmap::{JmapAuth, JmapBackend, JmapConfig},
+    jmap::{JmapAuth, JmapBackend, JmapConfig, WebInterface},
     mock::MockBackend,
     oauth::{self, OAuthCredential},
     unavailable::UnavailableBackend,
+    web::WebAddress,
 };
 use crate::terminal::ThemePreference;
 use anyhow::{Context, Result, anyhow};
@@ -897,12 +898,34 @@ fn jmap_setup_from_config(config: &mut AccountConfig, index: usize) -> Result<Jm
         }
     }
 
+    let address = |key: &str, configured: Option<String>, fastmail: &str| {
+        configured
+            .or_else(|| host_is_fastmail.then(|| fastmail.to_string()))
+            .map(|address| WebAddress::parse(&address))
+            .transpose()
+            .with_context(|| format!("accounts[{index}].{key}"))
+    };
+    let web = WebInterface {
+        message: address(
+            "web_message_url",
+            config.web_message_url.take(),
+            // A search leaves out Spam and Trash, unless told otherwise.
+            "https://app.fastmail.com/mail/search:msgid:{message_id}%20in%3A*",
+        )?,
+        folder: address(
+            "web_folder_url",
+            config.web_folder_url.take(),
+            "https://app.fastmail.com/mail/{folder}/",
+        )?,
+    };
+
     Ok(JmapSetup {
         config: JmapConfig {
             base_url,
             auth,
             trusted_hosts,
             username: username.clone(),
+            web,
         },
         username,
     })
@@ -1222,6 +1245,9 @@ struct AccountConfig {
     /// A command that prints the token, instead of the token itself.
     token_command: Option<String>,
     url: Option<String>,
+    /// Where messages and folders are in the web interface of a `jmap` account.
+    web_message_url: Option<String>,
+    web_folder_url: Option<String>,
     /// Which credential to use: `"oauth"`, `"password"` or `"token"`.  Left out,
     /// the entry's own contents decide -- see [`auth_kind`].
     auth: Option<String>,
@@ -1263,6 +1289,8 @@ impl std::fmt::Debug for AccountConfig {
             .field("token", &self.token.as_ref().map(|_| "***"))
             .field("token_command", &self.token_command.as_ref().map(|_| "***"))
             .field("url", &self.url)
+            .field("web_message_url", &self.web_message_url)
+            .field("web_folder_url", &self.web_folder_url)
             .field("auth", &self.auth)
             .field("scopes", &self.scopes)
             .field("redirect_hosts", &self.redirect_hosts)
@@ -2118,6 +2146,36 @@ mod tests {
                 setup.config.trusted_hosts
             );
         }
+    }
+
+    #[test]
+    fn the_web_interface_is_known_for_fastmail_and_can_be_configured() {
+        let web = |lines: &str| {
+            let account = "[[accounts]]\nbackend = \"jmap\"\nusername = \"rob@example.com\"\n\
+                           token = \"an-api-token\"\n";
+            jmap_setup(&format!("{account}{lines}")).map(|setup| setup.config.web)
+        };
+        let fastmail = web("").expect("a setup");
+        assert!(fastmail.message.is_some() && fastmail.folder.is_some());
+
+        let elsewhere = "url = \"https://mail.example.com\"\n";
+        let unknown = web(elsewhere).expect("a setup");
+        assert!(unknown.message.is_none() && unknown.folder.is_none());
+
+        let folder = format!("{elsewhere}web_folder_url = \"https://example.com/{{folder}}\"\n");
+        let configured = web(&folder).expect("a setup");
+        assert_eq!(
+            configured.folder,
+            WebAddress::parse("https://example.com/{folder}").ok()
+        );
+        assert!(configured.message.is_none());
+
+        let wrong = format!("{elsewhere}web_message_url = \"https://example.com/{{id}}\"\n");
+        let error = web(&wrong).map(|_| ()).expect_err("there is no {id}");
+        assert!(
+            format!("{error:#}").contains("web_message_url"),
+            "{error:#}"
+        );
     }
 
     /// `backend` names the backend; `type`, which earlier configurations use,

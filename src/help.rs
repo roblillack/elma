@@ -63,6 +63,7 @@ const MESSAGE_LIST: &[HelpSection] = &[
             ("s", "Star or unstar"),
             ("+, =", "Mark as important"),
             ("-", "Mark as not important"),
+            ("o, O", "Open the message, or the folder, on the web"),
             ("u", "Mark as read or unread"),
         ],
     },
@@ -120,6 +121,7 @@ const MESSAGE_VIEW: &[HelpSection] = &[
             ("s", "Star or unstar"),
             ("+, =", "Mark as important"),
             ("-", "Mark as not important"),
+            ("o, O", "Open the message, or the folder, on the web"),
         ],
     },
     HelpSection {

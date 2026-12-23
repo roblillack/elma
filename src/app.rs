@@ -601,6 +601,8 @@ pub struct App {
     /// Send or draft-save running on a worker thread.
     outgoing: Option<OutgoingOperation>,
     unsubscribing: Option<UnsubscribeOperation>,
+    /// The address of what is to be opened in the browser, being looked up.
+    web_lookup: Option<Receiver<Result<Option<String>, String>>>,
     /// Set when something took the screen away from the renderer, so the next
     /// frame has to be painted in full rather than diffed against a screen that
     /// no longer holds what the renderer last drew.
@@ -2870,6 +2872,7 @@ impl App {
             save_attachment: None,
             outgoing: None,
             unsubscribing: None,
+            web_lookup: None,
             needs_full_redraw: false,
             confirmation: None,
             passphrase: None,
@@ -3053,6 +3056,14 @@ impl App {
                 }
                 KeyCode::Char('.') => {
                     self.open_action_menu();
+                    return Ok(());
+                }
+                KeyCode::Char('o') => {
+                    self.open_in_web(true);
+                    return Ok(());
+                }
+                KeyCode::Char('O') => {
+                    self.open_in_web(false);
                     return Ok(());
                 }
                 _ => {}
@@ -3507,6 +3518,9 @@ impl App {
             _ => add(KeyCode::Char('!'), "Move to Spam"),
         }
         add(KeyCode::Char('m'), "Move to a folder...");
+        if self.backend.has_web_interface() {
+            add(KeyCode::Char('o'), "Open in the web interface");
+        }
         if !self.scheduled_actions.is_empty() {
             add(KeyCode::Char('$'), "Commit everything scheduled");
         }
@@ -4011,6 +4025,7 @@ impl App {
         self.poll_save_attachment_operation();
         self.poll_outgoing_operation();
         self.poll_unsubscribe_operation();
+        self.poll_web_lookup();
 
         // Every account, not just the visible one -- for the same reason
         // `poll_mailbox_loader` does it: a background account has to stay
@@ -6880,6 +6895,59 @@ impl App {
         });
     }
 
+    /// Open the message at hand in the web interface of the account, or the
+    /// folder if there is none or it is what was asked for.
+    fn open_in_web(&mut self, message: bool) {
+        if self.web_lookup.is_some() {
+            return;
+        }
+        if !self.backend.has_web_interface() {
+            self.report("There is no web interface known for this account".to_string());
+            return;
+        }
+        let is_there = self.message_view.is_some() || self.mailbox.selected.is_some();
+        let message = if message && is_there {
+            let Some(id) = self.target_message().map(|message| message.id) else {
+                self.report("Message is still loading.".to_string());
+                return;
+            };
+            Some(id)
+        } else {
+            None
+        };
+        let mailbox = self.current_mailbox;
+        let backend = Arc::clone(&self.backend);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let url = backend.web_url(mailbox, message);
+            let _ = sender.send(url.map_err(|err| format!("{err:#}")));
+        });
+        self.web_lookup = Some(receiver);
+        self.report("Opening the web interface...".to_string());
+    }
+
+    fn poll_web_lookup(&mut self) {
+        let Some(receiver) = self.web_lookup.as_ref() else {
+            return;
+        };
+        let result = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => {
+                Err("the worker thread exited unexpectedly".to_string())
+            }
+        };
+        self.web_lookup = None;
+        self.report(match result {
+            Ok(Some(url)) => match (self.opener)(OsStr::new(&url)) {
+                Ok(()) => "Opened in the web interface".to_string(),
+                Err(err) => format!("Cannot open {url}: {err}"),
+            },
+            Ok(None) => "This has no address in the web interface".to_string(),
+            Err(err) => format!("Cannot open the web interface: {err}"),
+        });
+    }
+
     /// Show `status` at the bottom of the open message, or of the list.
     fn report(&mut self, status: String) {
         match self.message_view.as_mut() {
@@ -8548,6 +8616,7 @@ impl App {
                 || !account.commit_batches.is_empty()
         }) || self.outgoing.is_some()
             || self.unsubscribing.is_some()
+            || self.web_lookup.is_some()
             || self
                 .folder_picker
                 .as_ref()
@@ -8815,6 +8884,7 @@ mod tests {
             save_attachment: None,
             outgoing: None,
             unsubscribing: None,
+            web_lookup: None,
             needs_full_redraw: false,
             confirmation: None,
             passphrase: None,
@@ -11014,10 +11084,27 @@ mod tests {
 
     // -- Carrying attachments into compose ------------------------------------
 
-    /// Backend that serves blob downloads, like JMAP does.
+    /// Backend that serves blob downloads, like JMAP does, and has a web
+    /// interface.
     struct BlobBackend;
 
     impl MailBackend for BlobBackend {
+        fn has_web_interface(&self) -> bool {
+            true
+        }
+
+        fn web_url(
+            &self,
+            mailbox: MailboxKind,
+            message: Option<MessageId>,
+        ) -> anyhow::Result<Option<String>> {
+            Ok(match message {
+                Some(id) => Some(format!("https://example.com/{id}")),
+                None if mailbox == MailboxKind::Inbox => Some("https://example.com/".to_string()),
+                None => None,
+            })
+        }
+
         fn load_mailbox(
             &self,
             _mailbox: MailboxKind,
@@ -11797,6 +11884,52 @@ mod tests {
         press(&mut app, KeyCode::Esc);
         assert!(app.action_menu().is_none());
         assert_eq!(app.scheduled_actions.len(), 1);
+    }
+
+    #[test]
+    fn messages_and_folders_are_opened_in_the_web_interface() {
+        let messages = vec![make_message(7, MessageStatus::Read)];
+        let mut app = test_app_with_backend(messages, Arc::new(BlobBackend));
+        let opened = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let log = std::rc::Rc::clone(&opened);
+        app.set_opener(Box::new(move |target| {
+            log.borrow_mut().push(target.to_string_lossy().into_owned());
+            Ok(())
+        }));
+        let open = |app: &mut App, key| {
+            press(app, KeyCode::Char(key));
+            pump_until(app, "the address", |app| app.web_lookup.is_none());
+            opened.borrow_mut().pop()
+        };
+        let message = Some("https://example.com/7".to_string());
+        let folder = Some("https://example.com/".to_string());
+        assert_eq!(open(&mut app, 'o'), message);
+        assert_eq!(open(&mut app, 'O'), folder);
+        app.show_loaded_message(7, MessageContent::default());
+        assert_eq!(open(&mut app, 'o'), message);
+        press(&mut app, KeyCode::Char('.'));
+        assert_eq!(open(&mut app, 'o'), message);
+
+        app.message_view = None;
+        app.current_mailbox = MailboxKind::Starred;
+        assert_eq!(open(&mut app, 'O'), None);
+        let status = app.mailbox.status_line.clone();
+        assert_eq!(
+            status.as_deref(),
+            Some("This has no address in the web interface")
+        );
+    }
+
+    #[test]
+    fn nothing_is_opened_without_a_web_interface() {
+        let mut app = test_app(vec![make_message(1, MessageStatus::Read)]);
+        app.set_opener(Box::new(|target| panic!("opened {target:?}")));
+        press(&mut app, KeyCode::Char('o'));
+        assert!(app.web_lookup.is_none());
+        assert_eq!(
+            app.mailbox.status_line.as_deref(),
+            Some("There is no web interface known for this account")
+        );
     }
 
     #[test]
