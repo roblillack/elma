@@ -383,6 +383,19 @@ impl Theme {
         }
     }
 
+    /// The entry of the action bar whose key was just pressed.
+    ///
+    /// Without colour it is a hole in the bar, as [`Self::indicator_style`] has
+    /// it for a write in flight.
+    pub fn flash_style(self) -> Style {
+        let style = Style::new().add_modifier(Modifier::BOLD);
+        if self.is_mono() {
+            style.remove_modifier(Modifier::REVERSED)
+        } else {
+            style.fg(LABEL_SPECIAL_FG).bg(LABEL_SPECIAL_BG)
+        }
+    }
+
     /// The progress indicator at the right of the action bar.
     ///
     /// Without colour the bar is reverse video, so a write in flight is drawn
@@ -654,6 +667,7 @@ mod tests {
                 theme.chip_style(DisplayLabelKind::Special, false),
             ),
             ("label", theme.chip_style(DisplayLabelKind::Normal, false)),
+            ("flash", theme.flash_style()),
         ];
         for status in [
             MessageStatus::New,

@@ -1,3 +1,4 @@
+mod action_bar;
 mod action_menu;
 mod app;
 mod backend;
@@ -16,6 +17,7 @@ mod ui;
 mod unsubscribe;
 mod viewer;
 
+use crate::action_bar::Flash;
 use crate::app::{AccountDescriptor, App, PlainTextLists};
 use crate::backend::{
     MailBackend,
@@ -277,7 +279,12 @@ fn run(app: &mut App, theme_preference: ThemePreference, mouse: bool) -> Result<
             return Ok(());
         }
 
-        if event::poll(TICK_RATE).context("failed to poll for events")? {
+        // A highlighted entry of the action bar does not wait for the next tick.
+        let timeout = app
+            .action_bar_flash()
+            .and_then(Flash::remaining)
+            .map_or(TICK_RATE, |remaining| remaining.min(TICK_RATE));
+        if event::poll(timeout).context("failed to poll for events")? {
             match event::read().context("failed to read event")? {
                 Event::Key(key) => app.handle_key(key).context("failed to handle key event")?,
                 // Drawing the next frame is all it takes.

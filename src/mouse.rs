@@ -1,5 +1,6 @@
 //! The mouse: what is where on the screen, and how to be told of clicks.
 
+use crate::action_bar;
 use crate::app::{ComposeButton, ComposeField, SecurityToggle};
 #[cfg(windows)]
 use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
@@ -86,15 +87,13 @@ impl Clicks {
 
     /// Add the keys in the text of an action bar: `q:Close s:Star`.
     pub(crate) fn add_action_bar(&self, area: Rect, text: &str) {
-        let mut left = area.x;
-        for word in text.split(' ') {
-            let width = word.width() as u16;
-            let colon = word.char_indices().skip(1).find(|(_, ch)| *ch == ':');
-            if let Some((colon, _)) = colon {
-                let word_area = Rect::new(left, area.y, width, 1).intersection(area);
-                self.add_key(word_area, &word[..colon]);
-            }
-            left = left.saturating_add(width + 1);
+        for entry in action_bar::entries(text) {
+            let left = area
+                .x
+                .saturating_add(text[..entry.range.start].width() as u16);
+            let width = text[entry.range].width() as u16;
+            let entry_area = Rect::new(left, area.y, width, 1).intersection(area);
+            self.add_key(entry_area, entry.keys);
         }
     }
 

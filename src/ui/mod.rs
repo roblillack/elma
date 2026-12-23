@@ -4,6 +4,7 @@
 //! widgets.  All layout decisions are centralised here so the controller logic in
 //! [`crate::app`] remains agnostic of the terminal representation.
 
+use crate::action_bar::Flash;
 use crate::action_menu::{ActionItem, ActionMenu};
 use crate::app::{
     ActiveView, App, AttachmentUse, ComposeButton, ComposeField, ComposeFocus, ComposeState,
@@ -315,10 +316,12 @@ fn progress_text(label: &str, elapsed: Duration) -> String {
 }
 
 /// Draw the action bar, optionally reserving space for the commit indicator.
+/// While an entry is highlighted, `flash` has the bar to show instead of `text`.
 fn render_action_bar(
     frame: &mut Frame<'_>,
     area: Rect,
     text: String,
+    flash: Option<&Flash>,
     indicator: Option<(String, ProgressMode)>,
     theme: Theme,
     clicks: Option<&Clicks>,
@@ -327,8 +330,19 @@ fn render_action_bar(
         return;
     }
     if let Some(clicks) = clicks {
-        clicks.add_action_bar(area, &text);
+        clicks.add_action_bar(area, flash.map_or(text.as_str(), Flash::bar));
     }
+    let line = match flash {
+        Some(flash) => {
+            let [before, entry, after] = flash.parts();
+            Line::from(vec![
+                Span::raw(before),
+                Span::styled(entry, theme.flash_style()),
+                Span::raw(after),
+            ])
+        }
+        None => Line::raw(text),
+    };
 
     if let Some((indicator, mode)) = indicator {
         let indicator_style = theme.indicator_style(mode);
@@ -349,7 +363,7 @@ fn render_action_bar(
             .constraints([Constraint::Min(0), Constraint::Length(indicator_width)])
             .split(area);
 
-        let action_bar = Paragraph::new(text)
+        let action_bar = Paragraph::new(line)
             .style(theme.bar_style())
             .block(Block::default());
         frame.render_widget(action_bar, segments[0]);
@@ -362,7 +376,7 @@ fn render_action_bar(
             clicks.add(segments[1], Click::Nothing);
         }
     } else {
-        let action_bar = Paragraph::new(text)
+        let action_bar = Paragraph::new(line)
             .style(theme.bar_style())
             .block(Block::default());
         frame.render_widget(action_bar, area);
@@ -397,6 +411,7 @@ fn render_inbox(frame: &mut Frame<'_>, app: &mut App, theme: Theme) {
         frame,
         layout[0],
         app.inbox_action_bar(),
+        app.action_bar_flash(),
         app.commit_indicator(),
         theme,
         // Its keys are text while there is a query to type.
@@ -1475,11 +1490,11 @@ fn render_message(frame: &mut Frame<'_>, app: &mut App, theme: Theme) {
         ])
         .split(frame.area());
 
-    let action_bar_text = message_action_bar(app, view);
     render_action_bar(
         frame,
         layout[0],
-        action_bar_text,
+        app.message_action_bar(view),
+        app.action_bar_flash(),
         app.commit_indicator(),
         theme,
         Some(app.clicks()),
@@ -2677,39 +2692,6 @@ fn message_lines(
     }
 
     lines
-}
-
-fn message_action_bar(app: &App, view: &MessageViewState) -> String {
-    let mut text = String::from("q:Close ?:Help .:Menu");
-    if app.has_scheduled_actions() {
-        text.push_str(" $:Commit");
-    }
-    text.push_str(" s:Star");
-    if !view.content.attachments.is_empty() {
-        text.push_str(" S:SaveAttachment");
-    }
-    if view.unsubscribe.is_some() {
-        text.push_str(" U:Unsubscribe");
-    }
-    text.push_str(" +/=:Important -:NotImportant r:Reply f:Forward ");
-    text.push_str(&app.viewer_schedule_actions(&view.message));
-    text.push_str(" h:Headers Up/Down/Space:Scroll");
-
-    let total = app.inbox_messages().len();
-    let mut entries = Vec::new();
-    if view.message_index + 1 < total {
-        entries.push("j:Next");
-    }
-    if view.message_index > 0 {
-        entries.push("k:Prev");
-    }
-
-    if !entries.is_empty() {
-        text.push_str(" — ");
-        text.push_str(&entries.join(" "));
-    }
-
-    text
 }
 
 /// The verdict on a signed or encrypted message, under its headers.
