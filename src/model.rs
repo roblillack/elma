@@ -221,6 +221,12 @@ pub struct MessageContent {
     /// Where a list member asked follow-ups to go (`Mail-Followup-To`).  A
     /// reply-all goes to exactly these.
     pub mail_followup_to: Vec<String>,
+    /// What the message is known by across all mailboxes, and what it answers:
+    /// `Message-ID`, `In-Reply-To` and `References`, without angle brackets.
+    /// A reply is threaded by these.
+    pub message_id: Option<String>,
+    pub in_reply_to: Vec<String>,
+    pub references: Vec<String>,
     /// The list's posting address, from `List-Post: <mailto:...>`.
     pub list_post: Option<String>,
     /// What OpenPGP had to say about the message, if it was signed or

@@ -794,6 +794,9 @@ pub(crate) struct ComposeState {
     draft_id: Option<MessageId>,
     /// Set while composing a reply, so it can be readdressed.
     reply: Option<ReplyContext>,
+    /// Where in a conversation the message goes, for a reply and the draft of
+    /// one.
+    thread: Thread,
     focus: ComposeFocus,
     status: Option<String>,
     body_scroll: usize,
@@ -848,6 +851,30 @@ impl PlainTextLists {
                 address == pattern
             }
         })
+    }
+}
+
+/// The messages a reply goes under, by their `Message-ID`.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Thread {
+    in_reply_to: Vec<String>,
+    references: Vec<String>,
+}
+
+impl Thread {
+    /// Where a reply to `original` goes (RFC 5322, section 3.6.4).
+    fn answering(original: &MessageContent) -> Self {
+        let mut references = original.references.clone();
+        // A message may name its parent in In-Reply-To alone.  More than one
+        // there says nothing about their order.
+        if references.is_empty() && original.in_reply_to.len() == 1 {
+            references = original.in_reply_to.clone();
+        }
+        references.extend(original.message_id.clone());
+        Self {
+            in_reply_to: original.message_id.iter().cloned().collect(),
+            references,
+        }
     }
 }
 
@@ -922,6 +949,7 @@ impl Default for ComposeState {
             plain_text: None,
             plain_text_lists: PlainTextLists::default(),
             draft_id: None,
+            thread: Thread::default(),
             reply: None,
             focus: ComposeFocus::Field(ComposeField::To),
             status: None,
@@ -981,6 +1009,7 @@ impl ComposeState {
         self.set_field_text(ComposeField::To, reply.addressing.to.join(", "));
         self.set_field_text(ComposeField::Cc, reply.addressing.cc.join(", "));
         self.status = reply.status();
+        self.thread = Thread::answering(&reply.headers);
         self.reply = Some(reply);
     }
 
@@ -1252,6 +1281,8 @@ impl ComposeState {
             text_body,
             html_body,
             attachments: self.attachments.clone(),
+            in_reply_to: self.thread.in_reply_to.clone(),
+            references: self.thread.references.clone(),
             sign: self.pgp.is_some_and(|choice| choice.sign),
             encrypt: self.pgp.is_some_and(|choice| choice.encrypt),
         })
@@ -5890,6 +5921,10 @@ impl App {
             message.subject.clone(),
             body,
         );
+        compose.thread = Thread {
+            in_reply_to: content.in_reply_to.clone(),
+            references: content.references.clone(),
+        };
         compose.plain_text_lists = self.plain_text_lists.clone();
         compose.keep_draft_format(
             content
@@ -8739,6 +8774,56 @@ mod tests {
             app.message_loader.is_none()
         });
         assert!(app.compose.is_some(), "everything in Drafts is a draft");
+    }
+
+    #[test]
+    fn a_reply_continues_the_thread_and_its_draft_does_too() {
+        let ids = |list: &[&str]| list.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+        let original = MessageContent {
+            message_id: Some("b@example.com".to_string()),
+            in_reply_to: ids(&["a@example.com"]),
+            references: ids(&["root@example.com", "a@example.com"]),
+            ..Default::default()
+        };
+        let message = make_message(1, MessageStatus::Read);
+        let mut app = test_app(vec![message.clone()]);
+        app.show_reply_compose(&message, &original, Document::new(), ReplyKind::Author);
+        let reply = app.compose.as_ref().unwrap().to_outgoing().unwrap();
+        assert_eq!(reply.in_reply_to, ["b@example.com"]);
+        assert_eq!(
+            reply.references,
+            ["root@example.com", "a@example.com", "b@example.com"]
+        );
+
+        // Saved as a draft and opened again.
+        let content = MessageContent {
+            message_id: Some("draft@example.com".to_string()),
+            in_reply_to: reply.in_reply_to.clone(),
+            references: reply.references.clone(),
+            ..Default::default()
+        };
+        app.show_draft_compose(
+            &message,
+            Document::new(),
+            LoadedMessage {
+                content,
+                attachments: Vec::new(),
+                unavailable: 0,
+            },
+        );
+        let reopened = app.compose.as_ref().unwrap().to_outgoing().unwrap();
+        assert_eq!(reopened.in_reply_to, reply.in_reply_to);
+        assert_eq!(reopened.references, reply.references);
+
+        // The original names only what it answers.
+        let original = MessageContent {
+            references: Vec::new(),
+            ..original
+        };
+        assert_eq!(
+            Thread::answering(&original).references,
+            ["a@example.com", "b@example.com"]
+        );
     }
 
     #[test]

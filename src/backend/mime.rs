@@ -7,7 +7,10 @@
 //! verdict goes into [`MessageContent::security`].  Writing produces PGP/MIME.
 
 use crate::{
-    backend::{LeafPart, OutgoingAttachment, PartRole, compose_address, list_post_address},
+    backend::{
+        LeafPart, OutgoingAttachment, OutgoingMessage, PartRole, compose_address,
+        list_post_address, mailer_header,
+    },
     model::{
         EncryptionState, MessageAttachment, MessageContent, MessageContentPart, SecurityInfo,
         SignatureVerdict,
@@ -16,7 +19,7 @@ use crate::{
 };
 use anyhow::{Context, Result, anyhow};
 use lettre::message::{
-    Attachment as LettreAttachment, Message, MessageBuilder, MultiPart, MultiPartBuilder,
+    Attachment as LettreAttachment, Mailbox, Message, MessageBuilder, MultiPart, MultiPartBuilder,
     SinglePart,
     header::{ContentDisposition, ContentTransferEncoding, ContentType},
 };
@@ -62,6 +65,9 @@ pub(crate) fn build_message_content_with(
         from: header_addresses(mail, "From"),
         reply_to: header_addresses(mail, "Reply-To"),
         mail_followup_to: header_addresses(mail, "Mail-Followup-To"),
+        message_id: header_message_ids(mail, "Message-ID").into_iter().next(),
+        in_reply_to: header_message_ids(mail, "In-Reply-To"),
+        references: header_message_ids(mail, "References"),
         list_post: mail
             .headers
             .get_first_value("List-Post")
@@ -545,6 +551,113 @@ impl ComposeBody {
             Self::Multi(parts) => parent.multipart(parts),
         }
     }
+}
+
+/// Build an outgoing message from `from`, or the draft of one.
+///
+/// lettre leaves the `Bcc` header out by default, which is right for a message
+/// on its way out and wrong for a draft: with `keep_bcc`, the stored draft
+/// records who it is going to be blind-copied to.
+pub(crate) fn build_compose_message(
+    from: Mailbox,
+    outgoing: OutgoingMessage,
+    keep_bcc: bool,
+) -> Result<Message> {
+    let protection = outgoing.protection(from.email.as_ref(), keep_bcc);
+    let OutgoingMessage {
+        to,
+        cc,
+        bcc,
+        subject,
+        text_body,
+        html_body,
+        attachments,
+        in_reply_to,
+        references,
+        ..
+    } = outgoing;
+
+    if to.is_empty() && cc.is_empty() && bcc.is_empty() {
+        return Err(anyhow!("message must have at least one recipient"));
+    }
+
+    let mut builder = Message::builder()
+        .message_id(Some(format!("<{}>", new_message_id(from.email.domain()))))
+        .from(from)
+        .raw_header(mailer_header());
+    if let Some(ids) = message_id_header(&in_reply_to) {
+        builder = builder.in_reply_to(ids);
+    }
+    if let Some(ids) = message_id_header(&references) {
+        builder = builder.references(ids);
+    }
+
+    for addr in to {
+        let mailbox: Mailbox = addr
+            .parse()
+            .with_context(|| format!("invalid To address: {addr}"))?;
+        builder = builder.to(mailbox);
+    }
+
+    for addr in cc {
+        let mailbox: Mailbox = addr
+            .parse()
+            .with_context(|| format!("invalid Cc address: {addr}"))?;
+        builder = builder.cc(mailbox);
+    }
+
+    for addr in bcc {
+        let mailbox: Mailbox = addr
+            .parse()
+            .with_context(|| format!("invalid Bcc address: {addr}"))?;
+        builder = builder.bcc(mailbox);
+    }
+
+    if keep_bcc {
+        builder = builder.keep_bcc();
+    }
+
+    builder = builder.subject(subject);
+
+    build_compose_body(text_body, html_body, attachments, &protection)?
+        .finish(builder)
+        .context("building the MIME message")
+}
+
+/// A `Message-ID` nobody has used before, without angle brackets.
+///
+/// Under the sender's domain, which says nothing the From header does not --
+/// unlike the name of the machine, which is what goes there by habit.
+fn new_message_id(domain: &str) -> String {
+    format!("{:032x}@{domain}", rand::random::<u128>())
+}
+
+/// `ids` as `In-Reply-To` and `References` list them.  They come from other
+/// people's mail, so one that would not survive as a header is left out.
+fn message_id_header(ids: &[String]) -> Option<String> {
+    let ids: Vec<String> = ids
+        .iter()
+        .filter(|id| {
+            !id.is_empty()
+                && id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_graphic() && !matches!(byte, b'<' | b'>'))
+        })
+        .map(|id| format!("<{id}>"))
+        .collect();
+    (!ids.is_empty()).then(|| ids.join(" "))
+}
+
+/// The message IDs in a header of the message, without angle brackets.
+fn header_message_ids(mail: &ParsedMail<'_>, field: &str) -> Vec<String> {
+    let value = mail.headers.get_first_value(field).unwrap_or_default();
+    value
+        .split('<')
+        .skip(1)
+        .filter_map(|rest| rest.split_once('>'))
+        .map(|(id, _)| id.split_whitespace().collect::<String>())
+        .filter(|id| !id.is_empty())
+        .collect()
 }
 
 /// Assemble the MIME body of an outgoing message.

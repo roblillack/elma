@@ -8,9 +8,11 @@
 use crate::{
     backend::{
         ActionStatus, BackendEvent, FAILURES_BEFORE_REPORT, LeafPart, MailBackend, MailboxSnapshot,
-        OutgoingMessage, PartRole, build_compose_body, compose_address, list_post_address,
-        mailer_header,
-        mime::{build_message_content as build_raw_message_content, looks_protected},
+        OutgoingMessage, PartRole, compose_address, list_post_address,
+        mime::{
+            build_compose_message, build_message_content as build_raw_message_content,
+            looks_protected,
+        },
         oauth::OAuthCredential,
         retry_backoff,
     },
@@ -1033,6 +1035,9 @@ impl JmapInner {
             EmailProperty::Bcc,
             EmailProperty::From,
             EmailProperty::ReplyTo,
+            EmailProperty::MessageId,
+            EmailProperty::InReplyTo,
+            EmailProperty::References,
             EmailProperty::Header(email::Header::as_text("X-Mailer", false)),
             EmailProperty::Header(mail_followup_to_header()),
             EmailProperty::Header(list_post_header()),
@@ -2013,72 +2018,19 @@ impl JmapInner {
     }
 
     /// Build the message to submit or, with `keep_bcc`, the draft to store.
-    ///
-    /// lettre leaves the `Bcc` header out by default; a draft has to keep it,
-    /// being the only record of who it was going to be blind-copied to.
     fn build_compose_email(
         &self,
         outgoing: OutgoingMessage,
         keep_bcc: bool,
     ) -> Result<LettreEmail> {
-        let protection = outgoing.protection(&self.identity.email, keep_bcc);
-        let OutgoingMessage {
-            to,
-            cc,
-            bcc,
-            subject,
-            text_body,
-            html_body,
-            attachments,
-            ..
-        } = outgoing;
-
-        if to.is_empty() && cc.is_empty() && bcc.is_empty() {
-            return Err(anyhow!("message must have at least one recipient"));
-        }
-
-        let from_addr = LettreMailbox::new(
+        let from = LettreMailbox::new(
             self.identity.name.clone(),
             self.identity
                 .email
                 .parse()
                 .with_context(|| format!("invalid identity email: {}", self.identity.email))?,
         );
-
-        let mut builder = LettreEmail::builder()
-            .from(from_addr)
-            .raw_header(mailer_header());
-
-        for addr in to {
-            let mailbox: LettreMailbox = addr
-                .parse()
-                .with_context(|| format!("invalid To address: {addr}"))?;
-            builder = builder.to(mailbox);
-        }
-
-        for addr in cc {
-            let mailbox: LettreMailbox = addr
-                .parse()
-                .with_context(|| format!("invalid Cc address: {addr}"))?;
-            builder = builder.cc(mailbox);
-        }
-
-        for addr in bcc {
-            let mailbox: LettreMailbox = addr
-                .parse()
-                .with_context(|| format!("invalid Bcc address: {addr}"))?;
-            builder = builder.bcc(mailbox);
-        }
-
-        if keep_bcc {
-            builder = builder.keep_bcc();
-        }
-
-        builder = builder.subject(subject);
-
-        let body = build_compose_body(text_body, html_body, attachments, &protection)?;
-
-        body.finish(builder).context("building MIME message")
+        build_compose_message(from, outgoing, keep_bcc)
     }
 }
 
@@ -2847,6 +2799,9 @@ fn build_message_content(email: &JmapEmail) -> Result<MessageContent> {
             Some(email::HeaderValue::AsAddresses(addresses)) => compose_addresses(Some(addresses)),
             _ => Vec::new(),
         },
+        message_id: email.message_id().and_then(|ids| ids.first()).cloned(),
+        in_reply_to: email.in_reply_to().unwrap_or_default().to_vec(),
+        references: email.references().unwrap_or_default().to_vec(),
         list_post: match email.header(&list_post_header()) {
             Some(email::HeaderValue::AsText(text)) => list_post_address(text),
             _ => None,
@@ -4015,6 +3970,9 @@ mod tests {
                 {"name": "Bob", "email": "bob@example.com"},
             ],
             "header:List-Post": " <mailto:dev@lists.example.org>",
+            "messageId": ["b@example.com"],
+            "inReplyTo": ["a@example.com"],
+            "references": ["root@example.com", "a@example.com"],
         }))
         .expect("parsing the canned email");
 
@@ -4026,6 +3984,9 @@ mod tests {
             ["dev@lists.example.org", "Bob <bob@example.com>"]
         );
         assert_eq!(content.list_post.as_deref(), Some("dev@lists.example.org"));
+        assert_eq!(content.message_id.as_deref(), Some("b@example.com"));
+        assert_eq!(content.in_reply_to, ["a@example.com"]);
+        assert_eq!(content.references, ["root@example.com", "a@example.com"]);
     }
 
     #[test]

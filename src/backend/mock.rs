@@ -531,6 +531,8 @@ impl MockBackend {
             text_body,
             html_body,
             attachments,
+            in_reply_to,
+            references,
             ..
         } = outgoing;
 
@@ -574,6 +576,9 @@ impl MockBackend {
             to,
             cc,
             bcc,
+            message_id: Some(format!("{id}@example.com")),
+            in_reply_to,
+            references,
             ..Default::default()
         };
         content_state.parts.push(MessageContentPart {
