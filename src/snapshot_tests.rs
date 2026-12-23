@@ -9,11 +9,13 @@
 //! directly in a browser.
 
 use std::io::Write as _;
+use std::time::Duration;
 
 use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEventKind};
 
-use super::{FixtureBackend, TerminalTheme, TestApp, account};
+use super::{FixtureBackend, NOW, OPERATION_AGE, TerminalTheme, TestApp, account};
 use crate::app::{LoadPhase, PlainTextLists};
+use crate::clock;
 use crate::model::{MailboxKind, MessageAttachment, MessageContent, MessageContentPart};
 use crate::ui;
 
@@ -121,6 +123,35 @@ fn message_list_with_scheduled_actions() {
     app.char('!'); // and mark the one after it as spam
     assert_on_screen(&app, "3 scheduled actions");
     assert_svg("message_list_with_scheduled_actions", &mut app);
+}
+
+/// The key of an action lights up its entry in the action bar, in the bar as it
+/// was when the key was pressed: this message is starred, and the
+/// key turns `s:Unstar` into `s:Star`.
+#[test]
+fn the_action_bar_flashes_the_entry_that_was_used() {
+    let mut app = inbox();
+    let shown = |app: &TestApp| app.buffer_lines()[0].clone();
+    let before = shown(&app);
+
+    clock::freeze(NOW, Duration::from_millis(50));
+    app.char('s');
+    assert_eq!(shown(&app), before);
+    assert_svg("action_bar_flash", &mut app);
+    assert_mono_svg("mono_action_bar_flash", &mut app);
+
+    // Moving the selection has no entry to light up, and ends the highlight.
+    app.key(KeyCode::Up);
+    app.key(KeyCode::Down);
+    assert!(app.app_mut().action_bar_flash().is_none());
+    assert!(shown(&app).contains("s:Star"));
+
+    // The entry stays where it was seen, whatever view the key leads to.
+    app.key(KeyCode::Enter);
+    assert!(shown(&app).contains("Enter:Open"));
+    clock::freeze(NOW, OPERATION_AGE);
+    app.draw();
+    assert!(shown(&app).contains("q:Close"));
 }
 
 /// A mailbox whose headers are still arriving: the rows that have not landed

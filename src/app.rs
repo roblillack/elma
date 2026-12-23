@@ -5,6 +5,7 @@
 //! The type is intentionally synchronous from the TUI's perspective yet internally
 //! manages asynchronous commit results via channels so the UI thread never blocks.
 
+use crate::action_bar::Flash;
 use crate::action_menu::{ActionItem, ActionMenu};
 use crate::backend::{
     ActionStatus, BackendEvent, MailBackend, NotStored, OutgoingAttachment, OutgoingMessage,
@@ -594,6 +595,8 @@ pub struct App {
     /// Whether clicks and the wheel are taken from the terminal.
     mouse: bool,
     clicks: Clicks,
+    /// The entry of the action bar that was used last.
+    flash: Option<Flash>,
     /// The menu of what to do with a message, while it is open.
     action_menu: Option<ActionMenu>,
     help: Option<HelpScreen>,
@@ -2881,6 +2884,7 @@ impl App {
             action_menu: None,
             mouse: false,
             clicks: Clicks::default(),
+            flash: None,
             save_attachment: None,
             outgoing: None,
             unsubscribing: None,
@@ -3049,6 +3053,8 @@ impl App {
             return Ok(());
         }
 
+        self.flash_action_bar(&key);
+
         if self.pending_shortcut.is_none()
             && self.compose.is_none()
             && (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT)
@@ -3087,6 +3093,26 @@ impl App {
             ActiveView::Message => self.handle_message_key(key),
             ActiveView::Compose => self.handle_compose_key(key),
         }
+    }
+
+    /// Highlight the entry of the action bar that `key` is about to act on.
+    fn flash_action_bar(&mut self, key: &KeyEvent) {
+        self.flash = match self.message_view.as_ref() {
+            // Never the star that `s` is for: without attachments to save,
+            // the bar has no entry for this.
+            Some(view) if key.code == KeyCode::Char('S') && view.content.attachments.is_empty() => {
+                None
+            }
+            Some(view) => Flash::new(key, self.message_action_bar(view)),
+            None => Flash::new(key, self.inbox_action_bar()),
+        };
+    }
+
+    /// The entry of the action bar to highlight, if one was used just now.
+    pub(crate) fn action_bar_flash(&self) -> Option<&Flash> {
+        self.flash
+            .as_ref()
+            .filter(|flash| flash.remaining().is_some())
     }
 
     /// Say whether clicks and the wheel are taken from the terminal.
@@ -4651,12 +4677,12 @@ impl App {
         }
     }
 
-    pub(crate) fn has_scheduled_actions(&self) -> bool {
+    fn has_scheduled_actions(&self) -> bool {
         !self.scheduled_actions.is_empty()
     }
 
     /// What `y`, `d` and `!` do to the open message.
-    pub(crate) fn viewer_schedule_actions(&self, message: &Message) -> String {
+    fn viewer_schedule_actions(&self, message: &Message) -> String {
         let archive = if self.current_mailbox == MailboxKind::Archive {
             "Unarchive"
         } else {
@@ -4760,6 +4786,39 @@ impl App {
 
         if self.search.is_none() {
             text.push_str(" /:Search");
+        }
+
+        text
+    }
+
+    pub(crate) fn message_action_bar(&self, view: &MessageViewState) -> String {
+        let mut text = String::from("q:Close ?:Help .:Menu");
+        if self.has_scheduled_actions() {
+            text.push_str(" $:Commit");
+        }
+        text.push_str(" s:Star");
+        if !view.content.attachments.is_empty() {
+            text.push_str(" S:SaveAttachment");
+        }
+        if view.unsubscribe.is_some() {
+            text.push_str(" U:Unsubscribe");
+        }
+        text.push_str(" +/=:Important -:NotImportant r:Reply f:Forward ");
+        text.push_str(&self.viewer_schedule_actions(&view.message));
+        text.push_str(" h:Headers Up/Down/Space:Scroll");
+
+        let total = self.inbox_messages().len();
+        let mut entries = Vec::new();
+        if view.message_index + 1 < total {
+            entries.push("j:Next");
+        }
+        if view.message_index > 0 {
+            entries.push("k:Prev");
+        }
+
+        if !entries.is_empty() {
+            text.push_str(" — ");
+            text.push_str(&entries.join(" "));
         }
 
         text
@@ -8893,6 +8952,7 @@ mod tests {
             action_menu: None,
             mouse: false,
             clicks: Clicks::default(),
+            flash: None,
             save_attachment: None,
             outgoing: None,
             unsubscribing: None,
