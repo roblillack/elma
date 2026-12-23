@@ -2145,11 +2145,20 @@ fn message_metadata_lines(view: &MessageViewState, width: u16) -> Vec<Line<'stat
         )
     };
 
-    let mut meta = vec![
-        date_line,
-        format!("From:    {}", message.sender),
-        format!("Subject: {}", message.subject),
-    ];
+    let mut meta = vec![date_line, format!("From:    {}", message.sender)];
+
+    // The list has the recipients as well, if only by name.
+    let content = &view.content;
+    let unaddressed = content.to.is_empty() && content.cc.is_empty();
+    let to = if unaddressed {
+        &message.recipients
+    } else {
+        &content.to
+    };
+    meta.extend(recipients_line("To:      ", to, width));
+    meta.extend(recipients_line("Cc:      ", &content.cc, width));
+
+    meta.push(format!("Subject: {}", message.subject));
 
     if !view.content.mailer.is_empty() {
         meta.push(format!("Mailer:  {}", view.content.mailer));
@@ -2173,6 +2182,38 @@ fn message_metadata_lines(view: &MessageViewState, width: u16) -> Vec<Line<'stat
         .collect()
 }
 
+/// `recipients` behind `label`, as many as fit into `width` columns and the
+/// number of those that do not.  `None` if there are none at all.
+///
+/// The first one is always there, to be cut off if it has to be.
+fn recipients_line(label: &str, recipients: &[String], width: u16) -> Option<String> {
+    let (first, others) = recipients.split_first()?;
+    let mut line = format!("{label}{first}");
+    let mut left = others.len();
+    for recipient in others {
+        let longer = format!("{line}, {recipient}");
+        let rest = match left - 1 {
+            0 => String::new(),
+            more => format!(" and {more} more"),
+        };
+        if longer.width() + rest.width() > width as usize {
+            break;
+        }
+        line = longer;
+        left -= 1;
+    }
+    if left > 0 {
+        let rest = format!(" and {left} more");
+        // Not cut off along with a first recipient too long for the line.
+        let room = (width as usize).saturating_sub(rest.width());
+        if line.width() > room {
+            line = fit_text_with_padding(&line, room, false);
+        }
+        line.push_str(&rest);
+    }
+    Some(line)
+}
+
 fn pad_to_width(text: &str, width: u16) -> String {
     let mut result = text.to_string();
     let mut len = text.chars().count();
@@ -2193,8 +2234,36 @@ fn pad_to_width(text: &str, width: u16) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        LoadPhase, LoadingState, MailboxKind, Surface, Theme, text_field_view, wrap_words,
+        LoadPhase, LoadingState, MailboxKind, Surface, Theme, recipients_line, text_field_view,
+        wrap_words,
     };
+
+    #[test]
+    fn a_long_list_of_recipients_is_counted_rather_than_cut_off() {
+        let people: Vec<String> = (1..=9).map(|n| format!("p{n}@example.com")).collect();
+        let line = |count: usize, width| recipients_line("To: ", &people[..count], width);
+
+        assert_eq!(line(0, 40), None);
+        assert_eq!(line(1, 40).as_deref(), Some("To: p1@example.com"));
+        assert_eq!(
+            line(2, 40).as_deref(),
+            Some("To: p1@example.com, p2@example.com")
+        );
+        assert_eq!(
+            line(3, 40).as_deref(),
+            Some("To: p1@example.com and 2 more"),
+            "the count has to fit as well"
+        );
+        assert_eq!(
+            line(9, 45).as_deref(),
+            Some("To: p1@example.com, p2@example.com and 7 more")
+        );
+        assert_eq!(
+            line(9, 44).as_deref(),
+            Some("To: p1@example.com and 8 more")
+        );
+        assert_eq!(line(3, 20).as_deref(), Some("To: p1@e… and 2 more"));
+    }
 
     #[test]
     fn a_long_status_wraps_at_spaces_and_keeps_its_end() {
