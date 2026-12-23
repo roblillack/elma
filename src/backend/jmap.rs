@@ -22,8 +22,9 @@ use crate::{
     },
 };
 use anyhow::{Context, Result, anyhow};
+use futures::{FutureExt, StreamExt, stream::BoxStream};
 use jmap_client::{
-    Method, Set as JmapSet, URI,
+    DataType, Method, Set as JmapSet, URI,
     client::{Client, Credentials},
     core::{
         error::MethodErrorType,
@@ -43,7 +44,7 @@ use std::{
         atomic::{AtomicBool, Ordering as AtomicOrdering},
         mpsc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use time::OffsetDateTime;
 use tokio::{runtime::Runtime, sync::Mutex as AsyncMutex, task::JoinHandle};
@@ -56,7 +57,21 @@ const BACKFILL_BATCH_SIZE: usize = 128;
 /// tells which is which in the same answer.  The limit is for them; a body
 /// that turns out to be longer is loaded again in full.
 const MAX_BODY_VALUE_BYTES: usize = 512 * 1024;
+/// How often the server is asked for changes when it does not announce them.
 const EVENT_IDLE_POLL: Duration = Duration::from_secs(45);
+/// How long an event stream is listened to before a new one takes its place.
+///
+/// A connection that died without a word -- under a sleeping laptop, say --
+/// looks just like one with nothing to tell.  So the mailbox is refreshed over
+/// a fresh connection every now and then.
+const EVENT_STREAM_LIFETIME: Duration = Duration::from_secs(300);
+/// A stream that ends sooner than this was no use.
+const EVENT_STREAM_SETTLED: Duration = Duration::from_secs(30);
+/// How long to wait for more changes after the first: they come in groups.
+const EVENT_GROUPING: Duration = Duration::from_millis(500);
+/// The longest it takes until a server that would not open an event stream is
+/// asked for one again.
+const EVENT_STREAM_MAX_RETRY: Duration = Duration::from_secs(3600);
 /// How long one JMAP request may take.
 ///
 /// `jmap-client` builds a fresh HTTP client per call and applies a single
@@ -522,6 +537,57 @@ pub struct JmapConfig {
     /// The address the account is configured with, which decides the
     /// identity mail goes out as.  See [`choose_identity`].
     pub username: String,
+}
+
+/// The event stream of a server that has one (RFC 8620, section 7.3).
+#[derive(Default)]
+struct EventStream {
+    /// The announcements, and since when they are listened to.
+    events: Option<(BoxStream<'static, StreamEvent>, Instant)>,
+    /// How many times in a row there was no use in opening one.
+    failures: u32,
+    /// When to try again after that.
+    retry_at: Option<Instant>,
+}
+
+/// What comes out of an event stream.
+#[derive(Debug, PartialEq)]
+enum StreamEvent {
+    Changed,
+    /// Anything else the server has to say to keep the connection alive.
+    Nothing,
+    /// The connection is gone.
+    Lost,
+}
+
+impl EventStream {
+    /// Do without one for a while, longer each time.
+    fn put_off(&mut self) {
+        self.events = None;
+        self.failures += 1;
+        let delay = EVENT_IDLE_POLL
+            .saturating_mul(1 << self.failures.min(16))
+            .min(EVENT_STREAM_MAX_RETRY);
+        self.retry_at = Some(Instant::now() + delay);
+    }
+
+    /// Wait until something has changed, or the connection is gone.  Answers
+    /// which of the two it is.
+    async fn changed(events: &mut BoxStream<'static, StreamEvent>) -> bool {
+        loop {
+            match events.next().await {
+                Some(StreamEvent::Changed) => break,
+                Some(StreamEvent::Nothing) => {}
+                Some(StreamEvent::Lost) | None => return false,
+            }
+        }
+        tokio::time::sleep(EVENT_GROUPING).await;
+        // One refresh covers all that has come in by now.
+        while let Some(Some(StreamEvent::Changed | StreamEvent::Nothing)) =
+            events.next().now_or_never()
+        {}
+        true
+    }
 }
 
 /// Production backend that communicates with FastMail (or any other JMAP
@@ -1416,9 +1482,79 @@ impl JmapInner {
         Ok(())
     }
 
-    /// Poll the current mailbox for changes until the loop is cancelled.
+    /// Have the server announce changes to messages.
+    async fn open_event_stream(&self) -> Result<BoxStream<'static, StreamEvent>> {
+        let client = self.client();
+        if client.session().event_source_url().is_empty() {
+            return Err(anyhow!("the server has no event stream"));
+        }
+        let trace = debug_logging::request("EventSource", "types=Email");
+        let opened = tokio::time::timeout(
+            REQUEST_TIMEOUT,
+            client.event_source(Some([DataType::Email]), false, Some(60), None),
+        )
+        .await
+        .context("opening the event stream took too long")?;
+        let events = trace.response(opened, |_| "listening".to_owned())?;
+        Ok(events
+            .map(|event| match event {
+                Ok(_) => StreamEvent::Changed,
+                // A comment, which the library takes for a broken event.
+                Err(jmap_client::Error::Parse(_)) => StreamEvent::Nothing,
+                Err(_) => StreamEvent::Lost,
+            })
+            .boxed())
+    }
+
+    /// Wait until the current mailbox is due for a refresh: when the server
+    /// says so, or after a while if it does not say anything.  Returns `false`
+    /// once the loop is cancelled.
+    async fn wait_for_change(&self, stream: &mut EventStream, cancel: &AtomicBool) -> bool {
+        loop {
+            let Some((events, since)) = stream.events.as_mut() else {
+                if stream.retry_at.is_some_and(|at| at > Instant::now()) {
+                    return sleep_unless_cancelled(cancel, EVENT_IDLE_POLL).await;
+                }
+                match self.open_event_stream().await {
+                    Ok(events) => {
+                        stream.events = Some((events, Instant::now()));
+                        // Whatever changed until now went by unannounced.
+                        return !cancel.load(AtomicOrdering::SeqCst);
+                    }
+                    Err(err) => {
+                        debug_logging::log_session(format_args!("polling instead: {err:?}"));
+                        stream.put_off();
+                        continue;
+                    }
+                }
+            };
+
+            let since = *since;
+            let changed = tokio::select! {
+                changed = EventStream::changed(events) => Some(changed),
+                _ = sleep_unless_cancelled(cancel, EVENT_STREAM_LIFETIME) => None,
+            };
+            if cancel.load(AtomicOrdering::SeqCst) {
+                return false;
+            }
+            match changed {
+                Some(true) => {
+                    stream.failures = 0;
+                    return true;
+                }
+                Some(false) if since.elapsed() < EVENT_STREAM_SETTLED => stream.put_off(),
+                Some(false) | None => stream.events = None,
+            }
+        }
+    }
+
+    /// Refresh the current mailbox whenever it changes, until the loop is
+    /// cancelled.
     ///
-    /// A poll that fails is not news on its own.  The machine wakes from sleep,
+    /// The server announces changes on its event stream.  One that does not
+    /// have any, or that is behind a proxy which holds it back, is polled.
+    ///
+    /// A refresh that fails is not news on its own.  The machine wakes from sleep,
     /// the network changes, a request times out -- and the attempt behind it
     /// succeeds.  So a failure costs a backoff (see [`retry_backoff`]) and
     /// nothing else, and only once [`FAILURES_BEFORE_REPORT`] of them have gone
@@ -1434,14 +1570,17 @@ impl JmapInner {
     async fn event_loop(self: Arc<Self>, cancel: Arc<AtomicBool>) {
         let mut failures: u32 = 0;
         let mut reported = false;
+        let mut stream = EventStream::default();
 
         loop {
-            let delay = if failures == 0 {
-                EVENT_IDLE_POLL
+            let goes_on = if failures == 0 {
+                self.wait_for_change(&mut stream, &cancel).await
             } else {
-                retry_backoff(failures)
+                // Nothing to be heard over a connection that is down.
+                stream = EventStream::default();
+                sleep_unless_cancelled(&cancel, retry_backoff(failures)).await
             };
-            if !sleep_unless_cancelled(&cancel, delay).await {
+            if !goes_on {
                 return;
             }
 
@@ -3330,7 +3469,6 @@ mod tests {
         mut answer: impl FnMut(&str, &str) -> Option<String> + Send + 'static,
     ) -> (u16, std::thread::JoinHandle<Vec<SeenRequest>>) {
         use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
-        use std::time::Instant;
 
         let listener =
             std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback port to listen on");
@@ -3471,6 +3609,47 @@ mod tests {
             username: "rob@example.com".to_string(),
         })
         .expect("the backend to be constructed")
+    }
+
+    /// A stream that announces something is worth a refresh each time; without
+    /// one, the server is polled, and asked for a stream again later.
+    #[test]
+    fn a_change_the_server_announces_is_not_waited_for() {
+        // To connect, and for the stream.
+        let (port, server) = fake_jmap_server_with(4, 0, |line, _| {
+            line.starts_with("GET /events").then(|| {
+                let change = "event: state\ndata: {\"@type\":\"StateChange\",\
+                              \"changed\":{\"u1\":{\"Email\":\"s2\"}}}\n\n";
+                format!(": hello\n\nevent: ping\ndata: {{\"interval\":60}}\n\n{change}{change}")
+            })
+        });
+        let backend = backend_at(port);
+        let inner = backend.inner().expect("the connection to succeed");
+        let cancel = AtomicBool::new(false);
+        let mut stream = EventStream::default();
+        let waited = Instant::now();
+        inner.runtime.block_on(async {
+            assert!(inner.wait_for_change(&mut stream, &cancel).await);
+            assert!(stream.events.is_some(), "the stream is open");
+            assert!(inner.wait_for_change(&mut stream, &cancel).await);
+            assert!(waited.elapsed() < EVENT_IDLE_POLL / 2);
+
+            // The server has hung up right away, so this one waits.
+            let third = inner.wait_for_change(&mut stream, &cancel);
+            let third = tokio::time::timeout(Duration::from_millis(100), third).await;
+            assert!(third.is_err());
+            assert!(stream.events.is_none());
+            assert!(stream.retry_at.is_some_and(|at| at > Instant::now()));
+
+            cancel.store(true, AtomicOrdering::SeqCst);
+            assert!(!inner.wait_for_change(&mut stream, &cancel).await);
+        });
+        let seen = server.join().expect("the server thread to finish");
+        assert!(
+            seen[3].line.contains("types=Email&closeafter=no&ping=60"),
+            "{}",
+            seen[3].line
+        );
     }
 
     /// A response carrying `answers`, each a method name and its arguments.
