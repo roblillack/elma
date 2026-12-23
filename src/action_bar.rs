@@ -106,7 +106,6 @@ fn key_names(key: &KeyEvent) -> Vec<String> {
         KeyCode::Char('#') | KeyCode::Delete | KeyCode::Backspace => "d",
         KeyCode::Enter | KeyCode::Right => "Enter",
         KeyCode::Esc | KeyCode::Left => "q",
-        KeyCode::F(1) => "?",
         // Most keys do the same in upper case.
         KeyCode::Char(ch) if ch.is_ascii_uppercase() => {
             return vec![ch.to_string(), ch.to_ascii_lowercase().to_string()];
@@ -121,7 +120,7 @@ fn key_names(key: &KeyEvent) -> Vec<String> {
 mod tests {
     use super::*;
 
-    const BAR: &str = "^Q:Quit ?:Help s:Star S:Save +/=:Important d:Delete \
+    const BAR: &str = "^Q:Quit s:Star S:Save +/=:Important d:Delete \
                        Up/Down/Space:Scroll — j:Next /:Search";
 
     fn flashed(code: KeyCode, modifiers: KeyModifiers) -> Option<String> {
@@ -139,7 +138,6 @@ mod tests {
             (KeyCode::Char('='), "+/=:Important"),
             (KeyCode::Char('/'), "/:Search"),
             (KeyCode::Delete, "d:Delete"),
-            (KeyCode::F(1), "?:Help"),
         ] {
             assert_eq!(flashed(code, KeyModifiers::NONE).as_deref(), Some(entry));
         }

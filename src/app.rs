@@ -4703,7 +4703,7 @@ impl App {
     }
 
     pub(crate) fn inbox_action_bar(&self) -> String {
-        let mut text = String::from("^Q:Quit ?:Help .:Menu g:GoToMailbox G:Accounts c:Compose");
+        let mut text = String::from("^Q:Quit g:GoToMailbox G:Accounts c:Compose");
 
         if let Some(real_idx) = self.real_selected_index()
             && let Some(msg) = self.mailbox.messages.get(real_idx)
@@ -4792,7 +4792,7 @@ impl App {
     }
 
     pub(crate) fn message_action_bar(&self, view: &MessageViewState) -> String {
-        let mut text = String::from("q:Close ?:Help .:Menu");
+        let mut text = String::from("q:Close");
         if self.has_scheduled_actions() {
             text.push_str(" $:Commit");
         }
@@ -4805,7 +4805,7 @@ impl App {
         }
         text.push_str(" +/=:Important -:NotImportant r:Reply f:Forward ");
         text.push_str(&self.viewer_schedule_actions(&view.message));
-        text.push_str(" h:Headers Up/Down/Space:Scroll");
+        text.push_str(" Up/Down/Space:Scroll");
 
         let total = self.inbox_messages().len();
         let mut entries = Vec::new();
