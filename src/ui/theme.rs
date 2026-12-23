@@ -205,6 +205,20 @@ const SLATE: Palette = Palette {
     select_fg: Color::Black,
 };
 
+/// Behind the headers of a message: the grey next to the terminal's own
+/// background.  From its sixteen colours, so that it follows the user's
+/// palette.
+const HEADER_ON_DARK: Palette = Palette {
+    bg: Color::DarkGray,
+    fg: Color::White,
+    ..SLATE
+};
+const HEADER_ON_LIGHT: Palette = Palette {
+    bg: Color::Gray,
+    fg: Color::Black,
+    ..PAPER
+};
+
 impl Theme {
     /// The surface a popup in `focus` is drawn on.
     pub const fn surface(self, focus: Focus) -> Surface {
@@ -234,6 +248,37 @@ impl Theme {
             // The covered one would be faint.
             Self::Mono => self.focused(),
             Self::Dark | Self::Light => self.covered(),
+        }
+    }
+
+    /// The surface the headers of a message are drawn on.
+    pub const fn header(self) -> Surface {
+        match self {
+            Self::Dark => Surface::Colour(HEADER_ON_DARK),
+            Self::Light => Surface::Colour(HEADER_ON_LIGHT),
+            Self::Mono => self.focused(),
+        }
+    }
+
+    /// A row of the headers of a message.  Without colour, a rule under the
+    /// `last` one is what sets them apart.
+    pub fn header_style(self, last: bool) -> Style {
+        let style = self.header().style();
+        if self.is_mono() && last {
+            style.add_modifier(Modifier::UNDERLINED)
+        } else {
+            style
+        }
+    }
+
+    /// Something wrong with a message, among its headers.  Red does not read on
+    /// dark grey, so it is what is behind the text instead.
+    pub fn header_alert_style(self) -> Style {
+        let style = Style::new().add_modifier(Modifier::BOLD);
+        if self.is_mono() {
+            style
+        } else {
+            style.fg(Color::White).bg(Color::Red)
         }
     }
 
@@ -365,6 +410,16 @@ impl Theme {
 }
 
 impl Surface {
+    /// The theme of a terminal with this background, for colours that are
+    /// picked by that alone.
+    pub fn background(self) -> Theme {
+        match self {
+            Self::Colour(palette) if palette.fg == PAPER.fg => Theme::Light,
+            Self::Colour(_) => Theme::Dark,
+            Self::Mono(_) => Theme::Mono,
+        }
+    }
+
     /// Text on the surface: what every widget inside the popup starts from.
     pub fn style(self) -> Style {
         match self {
@@ -482,15 +537,12 @@ impl Surface {
         }
     }
 
-    /// The message body while it has focus.  A field's rule would run the depth
-    /// of the pane, so this one is said in weight instead.
+    /// The message body while it has focus.  Not bold, so that what is bold in
+    /// the message stands out -- except without colour, where a field's rule
+    /// would run the depth of the pane and weight is all that is left.
     pub fn body_style(self) -> Style {
         match self {
-            Self::Colour(palette) => self
-                .style()
-                .fg(palette.key)
-                .bg(palette.field_bg)
-                .add_modifier(Modifier::BOLD),
+            Self::Colour(palette) => self.style().fg(palette.key).bg(palette.field_bg),
             Self::Mono(_) => self.style().add_modifier(Modifier::BOLD),
         }
     }
@@ -578,6 +630,9 @@ mod tests {
     fn every_chrome_style(theme: Theme) -> Vec<(&'static str, Style)> {
         let mut styles = vec![
             ("bar", theme.bar_style()),
+            ("header", theme.header_style(false)),
+            ("last header", theme.header_style(true)),
+            ("header alert", theme.header_alert_style()),
             ("hint", theme.hint_style()),
             ("selection", theme.selection_style(true)),
             ("inactive selection", theme.selection_style(false)),

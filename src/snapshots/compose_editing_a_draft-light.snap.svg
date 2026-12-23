@@ -47,7 +47,7 @@
 <rect x="100" y="160" width="10" height="20" fill="#2e3436"/>
 <text x="100" y="175" fill="#d3d3d3" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="110" y="160" width="780" height="20" fill="#555753"/>
-<text x="110" y="175" fill="#c4a000" textLength="780" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">Thursday works for me. Shall we say half past twelve?                         </text>
+<text x="110" y="175" fill="#c4a000" textLength="780" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Thursday works for me. Shall we say half past twelve?                         </text>
 <rect x="890" y="160" width="10" height="20" fill="#2e3436"/>
 <text x="890" y="175" fill="#d3d3d3" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="100" y="180" width="10" height="20" fill="#2e3436"/>

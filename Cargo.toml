@@ -35,9 +35,12 @@ recorder = []
 anyhow = "1"
 crossterm = "0.29"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm", "unstable-rendered-line-info"] }
-# `default-features = false` drops tdoc's `remote` feature: we only render
-# documents, and the feature pulls in a second HTTP and TLS stack.
-tdoc = { version = "0.12", default-features = false }
+# `default-features = false` drops tdoc's `remote` feature, which pulls in a
+# second HTTP and TLS stack, and `cli`, which is its pager: we only convert and
+# render documents.
+tdoc = { version = "0.13", default-features = false, features = ["markdown"] }
+# Turns the ANSI codes tdoc renders with into Ratatui styles.
+ansi-to-tui = { version = "9", default-features = false }
 time = { version = "0.3", features = ["formatting"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
 async-imap = { version = "0.12", default-features = false, features = ["runtime-tokio"] }

@@ -71,7 +71,7 @@
 <rect x="100" y="200" width="10" height="20" fill="#d3d3d3"/>
 <text x="100" y="215" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="110" y="200" width="780" height="20" fill="#babdb6"/>
-<text x="110" y="215" fill="#8f5902" textLength="780" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">On Sat, 14 Mar 2026 08:15:00 +0000, billing@vendor.example wrote:             </text>
+<text x="110" y="215" fill="#8f5902" textLength="780" lengthAdjust="spacingAndGlyphs" xml:space="preserve">On Sat, 14 Mar 2026 08:15:00 +0000, billing@vendor.example wrote:             </text>
 <rect x="890" y="200" width="10" height="20" fill="#d3d3d3"/>
 <text x="890" y="215" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="0" y="220" width="100" height="20" fill="#cc0000"/>
@@ -95,62 +95,84 @@
 <text x="890" y="275" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="100" y="280" width="10" height="20" fill="#d3d3d3"/>
 <text x="100" y="295" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<rect x="110" y="280" width="780" height="20" fill="#babdb6"/>
-<text x="110" y="295" fill="#8f5902" textLength="780" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">|                                                                             </text>
+<rect x="110" y="280" width="20" height="20" fill="#babdb6"/>
+<text x="110" y="295" fill="#555753" textLength="20" lengthAdjust="spacingAndGlyphs" xml:space="preserve">▌ </text>
+<rect x="130" y="280" width="760" height="20" fill="#babdb6"/>
 <rect x="890" y="280" width="10" height="20" fill="#d3d3d3"/>
 <text x="890" y="295" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="100" y="300" width="10" height="20" fill="#d3d3d3"/>
 <text x="100" y="315" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<rect x="110" y="300" width="780" height="20" fill="#babdb6"/>
-<text x="110" y="315" fill="#8f5902" textLength="780" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">|                                                                             </text>
+<rect x="110" y="300" width="20" height="20" fill="#babdb6"/>
+<text x="110" y="315" fill="#555753" textLength="20" lengthAdjust="spacingAndGlyphs" xml:space="preserve">▌ </text>
+<rect x="130" y="300" width="760" height="20" fill="#babdb6"/>
 <rect x="890" y="300" width="10" height="20" fill="#d3d3d3"/>
 <text x="890" y="315" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="100" y="320" width="10" height="20" fill="#d3d3d3"/>
 <text x="100" y="335" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<rect x="110" y="320" width="780" height="20" fill="#babdb6"/>
-<text x="110" y="335" fill="#8f5902" textLength="780" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">|                                                                             </text>
+<rect x="110" y="320" width="20" height="20" fill="#babdb6"/>
+<text x="110" y="335" fill="#555753" textLength="20" lengthAdjust="spacingAndGlyphs" xml:space="preserve">▌ </text>
+<rect x="130" y="320" width="760" height="20" fill="#babdb6"/>
 <rect x="890" y="320" width="10" height="20" fill="#d3d3d3"/>
 <text x="890" y="335" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="100" y="340" width="10" height="20" fill="#d3d3d3"/>
 <text x="100" y="355" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<rect x="110" y="340" width="780" height="20" fill="#babdb6"/>
-<text x="110" y="355" fill="#8f5902" textLength="780" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">|                              Invoice 2026-0342                              </text>
+<rect x="110" y="340" width="20" height="20" fill="#babdb6"/>
+<text x="110" y="355" fill="#555753" textLength="20" lengthAdjust="spacingAndGlyphs" xml:space="preserve">▌ </text>
+<rect x="130" y="340" width="290" height="20" fill="#babdb6"/>
+<rect x="420" y="340" width="170" height="20" fill="#babdb6"/>
+<text x="420" y="355" fill="#8f5902" textLength="170" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">Invoice 2026-0342</text>
+<rect x="590" y="340" width="300" height="20" fill="#babdb6"/>
 <rect x="890" y="340" width="10" height="20" fill="#d3d3d3"/>
 <text x="890" y="355" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="100" y="360" width="10" height="20" fill="#d3d3d3"/>
 <text x="100" y="375" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<rect x="110" y="360" width="780" height="20" fill="#babdb6"/>
-<text x="110" y="375" fill="#8f5902" textLength="780" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">|                                                                             </text>
+<rect x="110" y="360" width="20" height="20" fill="#babdb6"/>
+<text x="110" y="375" fill="#555753" textLength="20" lengthAdjust="spacingAndGlyphs" xml:space="preserve">▌ </text>
+<rect x="130" y="360" width="760" height="20" fill="#babdb6"/>
 <rect x="890" y="360" width="10" height="20" fill="#d3d3d3"/>
 <text x="890" y="375" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="100" y="380" width="10" height="20" fill="#d3d3d3"/>
 <text x="100" y="395" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<rect x="110" y="380" width="780" height="20" fill="#babdb6"/>
-<text x="110" y="395" fill="#8f5902" textLength="780" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">|                                                                             </text>
+<rect x="110" y="380" width="20" height="20" fill="#babdb6"/>
+<text x="110" y="395" fill="#555753" textLength="20" lengthAdjust="spacingAndGlyphs" xml:space="preserve">▌ </text>
+<rect x="130" y="380" width="760" height="20" fill="#babdb6"/>
 <rect x="890" y="380" width="10" height="20" fill="#d3d3d3"/>
 <text x="890" y="395" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="100" y="400" width="10" height="20" fill="#d3d3d3"/>
 <text x="100" y="415" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<rect x="110" y="400" width="780" height="20" fill="#babdb6"/>
-<text x="110" y="415" fill="#8f5902" textLength="780" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">|                                                                             </text>
+<rect x="110" y="400" width="20" height="20" fill="#babdb6"/>
+<text x="110" y="415" fill="#555753" textLength="20" lengthAdjust="spacingAndGlyphs" xml:space="preserve">▌ </text>
+<rect x="130" y="400" width="760" height="20" fill="#babdb6"/>
 <rect x="890" y="400" width="10" height="20" fill="#d3d3d3"/>
 <text x="890" y="415" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="100" y="420" width="10" height="20" fill="#d3d3d3"/>
 <text x="100" y="435" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<rect x="110" y="420" width="780" height="20" fill="#babdb6"/>
-<text x="110" y="435" fill="#8f5902" textLength="780" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">| Dear customer,                                                              </text>
+<rect x="110" y="420" width="20" height="20" fill="#babdb6"/>
+<text x="110" y="435" fill="#555753" textLength="20" lengthAdjust="spacingAndGlyphs" xml:space="preserve">▌ </text>
+<rect x="130" y="420" width="760" height="20" fill="#babdb6"/>
+<text x="130" y="435" fill="#8f5902" textLength="760" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Dear customer,                                                              </text>
 <rect x="890" y="420" width="10" height="20" fill="#d3d3d3"/>
 <text x="890" y="435" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="100" y="440" width="10" height="20" fill="#d3d3d3"/>
 <text x="100" y="455" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<rect x="110" y="440" width="780" height="20" fill="#babdb6"/>
-<text x="110" y="455" fill="#8f5902" textLength="780" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">|                                                                             </text>
+<rect x="110" y="440" width="20" height="20" fill="#babdb6"/>
+<text x="110" y="455" fill="#555753" textLength="20" lengthAdjust="spacingAndGlyphs" xml:space="preserve">▌ </text>
+<rect x="130" y="440" width="760" height="20" fill="#babdb6"/>
 <rect x="890" y="440" width="10" height="20" fill="#d3d3d3"/>
 <text x="890" y="455" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="100" y="460" width="10" height="20" fill="#d3d3d3"/>
 <text x="100" y="475" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<rect x="110" y="460" width="780" height="20" fill="#babdb6"/>
-<text x="110" y="475" fill="#8f5902" textLength="780" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">| your invoice for February 2026 is attached as a PDF. The total is 1,248.00  </text>
+<rect x="110" y="460" width="20" height="20" fill="#babdb6"/>
+<text x="110" y="475" fill="#555753" textLength="20" lengthAdjust="spacingAndGlyphs" xml:space="preserve">▌ </text>
+<rect x="130" y="460" width="170" height="20" fill="#babdb6"/>
+<text x="130" y="475" fill="#8f5902" textLength="170" lengthAdjust="spacingAndGlyphs" xml:space="preserve">your invoice for </text>
+<rect x="300" y="460" width="130" height="20" fill="#babdb6"/>
+<text x="300" y="475" fill="#8f5902" textLength="130" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">February 2026</text>
+<rect x="430" y="460" width="360" height="20" fill="#babdb6"/>
+<text x="430" y="475" fill="#8f5902" textLength="360" lengthAdjust="spacingAndGlyphs" xml:space="preserve"> is attached as a PDF. The total is </text>
+<rect x="790" y="460" width="80" height="20" fill="#babdb6"/>
+<text x="790" y="475" fill="#8f5902" textLength="80" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">1,248.00</text>
+<rect x="870" y="460" width="20" height="20" fill="#babdb6"/>
 <rect x="890" y="460" width="10" height="20" fill="#d3d3d3"/>
 <text x="890" y="475" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="100" y="480" width="10" height="20" fill="#d3d3d3"/>

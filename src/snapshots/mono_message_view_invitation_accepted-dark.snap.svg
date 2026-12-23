@@ -6,7 +6,8 @@
 <text x="0" y="55" fill="#d3d7cf" textLength="800" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-style="italic">From:    billing@vendor.example                                                 </text>
 <text x="0" y="75" fill="#d3d7cf" textLength="800" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-style="italic">To:      rob@example.com, accounts@example.com                                  </text>
 <text x="0" y="95" fill="#d3d7cf" textLength="800" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-style="italic">Subject: Invoice 2026-0342 for February                                         </text>
-<text x="0" y="115" fill="#d3d7cf" textLength="800" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-style="italic">Labels:  Work, Invoices                                                         </text>
+<text x="0" y="115" fill="#d3d7cf" textLength="800" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-style="italic" text-decoration="underline">Labels:  Work, Invoices                                                         </text>
+<text x="800" y="115" fill="#d3d7cf" textLength="200" lengthAdjust="spacingAndGlyphs" xml:space="preserve" text-decoration="underline">                    </text>
 <text x="0" y="155" fill="#d3d7cf" textLength="20" lengthAdjust="spacingAndGlyphs" xml:space="preserve">┏━</text>
 <text x="20" y="155" fill="#d3d7cf" textLength="240" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold"> Reply to an invitation </text>
 <text x="260" y="155" fill="#d3d7cf" textLength="740" lengthAdjust="spacingAndGlyphs" xml:space="preserve">━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓                    </text>

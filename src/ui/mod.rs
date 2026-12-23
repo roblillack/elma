@@ -7,9 +7,9 @@
 use crate::action_menu::{ActionItem, ActionMenu};
 use crate::app::{
     ActiveView, App, AttachmentUse, ComposeButton, ComposeField, ComposeFocus, ComposeState,
-    FolderListState, FolderPicker, FolderPurpose, LoadPhase, LoadingState, MessageViewState,
-    ProgressMode, SaveAttachmentDialog, SaveAttachmentFocus, SecurityToggle, ShortcutMenu,
-    byte_index_for,
+    FolderListState, FolderPicker, FolderPurpose, LoadPhase, LoadingState, MessageLayout,
+    MessageViewState, ProgressMode, SaveAttachmentDialog, SaveAttachmentFocus, SecurityToggle,
+    ShortcutMenu, byte_index_for,
 };
 use crate::calendar::{Answer, Invitation};
 use crate::clock;
@@ -1340,12 +1340,9 @@ fn render_compose_body(frame: &mut Frame<'_>, area: Rect, app: &mut App, surface
                 .collect::<Vec<_>>();
             (focused, lines)
         } else {
-            match viewer::render_document(state.body(), area.width) {
+            match viewer::render_document(state.body(), area.width, surface.background()) {
                 Ok(lines) if lines.is_empty() => (focused, vec![Line::raw(String::new())]),
-                Ok(lines) => (
-                    focused,
-                    lines.into_iter().map(Line::raw).collect::<Vec<_>>(),
-                ),
+                Ok(lines) => (focused, lines),
                 Err(err) => (
                     focused,
                     vec![Line::styled(
@@ -2312,31 +2309,61 @@ fn render_save_attachment_dialog(
 }
 
 /// Render the message body pane, including metadata and FTML/HTML content.
+///
+/// The usual headers stay in place while the text below them scrolls.  All of
+/// them can be longer than the screen, so those scroll along, and so do the
+/// usual ones where they would take up more than half of it.
 fn render_message_body(
     frame: &mut Frame<'_>,
     view: &mut MessageViewState,
     area: Rect,
     theme: Theme,
 ) {
-    // Another width wraps the text differently, which puts another part of it
-    // at the same scroll position.
-    if let Some((position, before)) = view.position_before_resize(area.width) {
+    let width = area.width;
+    let headers =
+        Paragraph::new(message_header_lines(view, width, theme)).wrap(Wrap { trim: false });
+    let header_rows = headers.line_count(width);
+    let layout = MessageLayout {
+        width,
+        fixed_headers: !view.all_headers && header_rows <= usize::from(area.height / 2),
+    };
+
+    // Another layout puts another part of the text at the same scroll position.
+    if let Some((position, before)) = view.position_before_resize(layout) {
         let position = position.unwrap_or_else(|| {
-            reading::position_at(&message_lines(view, before, theme), before, view.scroll)
+            let lines = message_lines(view, before, theme);
+            reading::position_at(&lines, before.width, view.scroll)
         });
-        let lines = message_lines(view, area.width, theme);
-        view.restore_position(position, reading::row_of(&lines, area.width, position));
+        let lines = message_lines(view, layout, theme);
+        view.restore_position(position, reading::row_of(&lines, width, position));
     }
 
-    let paragraph = Paragraph::new(message_lines(view, area.width, theme))
-        .wrap(Wrap { trim: false })
-        .block(Block::default().borders(Borders::NONE));
+    let fixed_rows = if layout.fixed_headers {
+        header_rows as u16
+    } else {
+        0
+    };
+    let [header_area, text_area] =
+        Layout::vertical([Constraint::Length(fixed_rows), Constraint::Min(0)]).areas(area);
+    let text = Paragraph::new(message_lines(view, layout, theme)).wrap(Wrap { trim: false });
 
     // How far there is to scroll only shows once the text is wrapped.
-    let rows = paragraph.line_count(area.width);
-    view.set_extent(rows, area.width, area.height);
+    view.set_extent(text.line_count(width), layout, text_area.height);
 
-    frame.render_widget(paragraph.scroll((view.scroll, 0)), area);
+    // What is behind the headers comes first, as it goes from edge to edge,
+    // past the end of every line.
+    let scrolled = if layout.fixed_headers { 0 } else { view.scroll };
+    let rows = area
+        .rows()
+        .take(header_rows.saturating_sub(usize::from(scrolled)));
+    let last = header_rows.saturating_sub(usize::from(scrolled) + 1);
+    for (index, row) in rows.enumerate() {
+        let style = theme.header_style(index == last);
+        frame.buffer_mut().set_style(row, style);
+    }
+
+    frame.render_widget(headers, header_area);
+    frame.render_widget(text.scroll((view.scroll, 0)), text_area);
 }
 
 /// The rows of the mark for an answer, all of the same width.
@@ -2540,38 +2567,38 @@ fn invitation_text(
     lines
 }
 
-/// Everything there is to see of the open message, before it is wrapped to
+/// The width that the parts of a message are laid out for in an area of
 /// `area_width`.
-fn message_lines(view: &MessageViewState, area_width: u16, theme: Theme) -> Vec<Line<'static>> {
-    let width = area_width.max(2) - 2;
-    let content_width = width.min(80);
-    let mut lines = Vec::new();
+fn message_content_width(area_width: u16) -> u16 {
+    area_width.saturating_sub(2).min(80)
+}
 
-    let meta_lines = message_metadata_lines(view, content_width);
-    lines.extend(meta_lines);
-
+/// The headers of the open message and the verdict on its signature, before
+/// they are wrapped to `area_width`.
+fn message_header_lines(
+    view: &MessageViewState,
+    area_width: u16,
+    theme: Theme,
+) -> Vec<Line<'static>> {
+    let mut lines = message_metadata_lines(view, message_content_width(area_width));
     if let Some(security) = &view.content.security {
         lines.push(security_line(security, theme));
     }
+    lines
+}
 
-    if !view.content.attachments.is_empty() {
-        lines.push(Line::raw(""));
-        lines.push(Line::raw("Attachments:"));
-        for attachment in &view.content.attachments {
-            let display_name = attachment
-                .filename
-                .as_deref()
-                .filter(|name| !name.is_empty())
-                .unwrap_or("(unnamed attachment)");
-            let size_display = format_size(attachment.size);
-            let size_display = size_display.trim().to_string();
-            let inline = if attachment.inline { ", inline" } else { "" };
-            lines.push(Line::raw(format!(
-                "- {} ({}, {}{})",
-                display_name, attachment.mime_type, size_display, inline
-            )));
-        }
-    }
+/// Everything of the open message that scrolls, before it is wrapped.
+fn message_lines(
+    view: &MessageViewState,
+    layout: MessageLayout,
+    theme: Theme,
+) -> Vec<Line<'static>> {
+    let content_width = message_content_width(layout.width);
+    let mut lines = if layout.fixed_headers {
+        Vec::new()
+    } else {
+        message_header_lines(view, layout.width, theme)
+    };
 
     lines.push(Line::raw(""));
 
@@ -2605,8 +2632,8 @@ fn message_lines(view: &MessageViewState, area_width: u16, theme: Theme) -> Vec<
         }
         match &section.document {
             Some(document) if !view.unformatted => {
-                match viewer::render_document(document, content_width) {
-                    Ok(rendered) => lines.extend(rendered.into_iter().map(Line::raw)),
+                match viewer::render_document(document, content_width, theme) {
+                    Ok(rendered) => lines.extend(rendered),
                     Err(err) => lines.push(Line::raw(format!("Failed to render FTML: {err}"))),
                 }
             }
@@ -2628,6 +2655,25 @@ fn message_lines(view: &MessageViewState, area_width: u16, theme: Theme) -> Vec<
             part.content_type,
             part.content.len()
         )));
+    }
+
+    if !view.content.attachments.is_empty() {
+        lines.push(Line::raw(""));
+        lines.push(Line::raw("Attachments:"));
+        for attachment in &view.content.attachments {
+            let display_name = attachment
+                .filename
+                .as_deref()
+                .filter(|name| !name.is_empty())
+                .unwrap_or("(unnamed attachment)");
+            let size_display = format_size(attachment.size);
+            let size_display = size_display.trim().to_string();
+            let inline = if attachment.inline { ", inline" } else { "" };
+            lines.push(Line::raw(format!(
+                "- {} ({}, {}{})",
+                display_name, attachment.mime_type, size_display, inline
+            )));
+        }
     }
 
     lines
@@ -2673,11 +2719,11 @@ fn message_action_bar(app: &App, view: &MessageViewState) -> String {
 /// seems -- an unknown key, or a key that is not the sender's -- and a cross
 /// when something is wrong.
 fn security_line(security: &SecurityInfo, theme: Theme) -> Line<'static> {
-    let surface = theme.focused();
+    let surface = theme.header();
     let (mark, style) = match security.level() {
         SecurityLevel::Good => ("✔", Style::default().add_modifier(Modifier::BOLD)),
         SecurityLevel::Uncertain => ("?", surface.warning_style().add_modifier(Modifier::BOLD)),
-        SecurityLevel::Bad => ("✘", surface.hot_style()),
+        SecurityLevel::Bad => ("✘", theme.header_alert_style()),
     };
     Line::from(vec![
         Span::styled(
