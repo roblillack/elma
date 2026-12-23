@@ -125,6 +125,9 @@ pub struct Message {
     pub important: bool,
     pub answered: bool,
     pub forwarded: bool,
+    /// Whether the server has it down as a draft: `\Draft` over IMAP, `$draft`
+    /// over JMAP.
+    pub draft: bool,
     pub status: MessageStatus,
     pub labels: Vec<String>,
     pub uid: u32,

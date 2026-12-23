@@ -2366,10 +2366,10 @@ impl GmailInner {
             let mut changed = false;
 
             if let Some(flag_list) = flags {
-                let (status, starred, answered, forwarded, important) =
+                let (status, starred, answered, forwarded, _, draft) =
                     summarize_flags_from_names(flag_list.iter().map(|s| s.as_str()));
                 if state
-                    .apply_flag_values(uid, status, starred, answered, forwarded, important)
+                    .apply_flag_values(uid, status, starred, answered, forwarded, draft)
                     .is_some()
                 {
                     changed = true;
@@ -2589,7 +2589,7 @@ impl GmailInner {
             .await;
 
             for fetch in retire_if_lost(&mut guard, stored)? {
-                let (status, starred, answered, forwarded, important) =
+                let (status, starred, answered, forwarded, _, draft) =
                     summarize_flags_from_flag_iter(fetch.flags());
                 let mut state = self.state.lock().await;
                 if let Some(message) = state.apply_flag_values(
@@ -2598,7 +2598,7 @@ impl GmailInner {
                     starred,
                     answered,
                     forwarded,
-                    important,
+                    draft,
                 ) {
                     updated = Some(message);
                 }
@@ -2739,7 +2739,7 @@ impl SharedState {
         starred: bool,
         answered: bool,
         forwarded: bool,
-        _important: bool,
+        draft: bool,
     ) -> Option<Message> {
         let id = *self.uid_to_id.get(&uid)?;
         let stored = self.messages.get_mut(&id)?;
@@ -2751,12 +2751,14 @@ impl SharedState {
         let changed = status != updated.status
             || starred != updated.starred
             || answered != updated.answered
-            || forwarded != updated.forwarded;
+            || forwarded != updated.forwarded
+            || draft != updated.draft;
 
         updated.status = status;
         updated.starred = starred;
         updated.answered = answered;
         updated.forwarded = forwarded;
+        updated.draft = draft;
 
         if changed {
             stored.message = updated.clone();
@@ -3005,9 +3007,9 @@ fn build_message_from_attrs(
     let recipients = extract_recipients(envelope);
     let subject = decode_header(envelope.subject.as_ref(), "Subject");
 
-    let (status, starred, answered, forwarded, important) = match flags_raw {
+    let (status, starred, answered, forwarded, important, draft) = match flags_raw {
         Some(flags) => summarize_flags_from_names(flags.iter().map(|s| s.as_ref())),
-        None => (MessageStatus::New, false, false, false, false),
+        None => (MessageStatus::New, false, false, false, false, false),
     };
 
     let has_attachments = body_structure
@@ -3025,6 +3027,7 @@ fn build_message_from_attrs(
         important,
         answered,
         forwarded,
+        draft,
         status,
         labels: Vec::new(),
         uid,
@@ -3364,7 +3367,7 @@ fn format_mailbox(name: &str, email: &str) -> String {
     }
 }
 
-fn summarize_flags_from_names<'a, I>(flags: I) -> (MessageStatus, bool, bool, bool, bool)
+fn summarize_flags_from_names<'a, I>(flags: I) -> (MessageStatus, bool, bool, bool, bool, bool)
 where
     I: IntoIterator<Item = &'a str>,
 {
@@ -3373,6 +3376,7 @@ where
     let mut answered = false;
     let mut forwarded = false;
     let mut important = false;
+    let mut draft = false;
 
     for flag in flags {
         match flag {
@@ -3380,6 +3384,7 @@ where
             "\\Flagged" => starred = true,
             "\\Answered" => answered = true,
             "\\Important" => important = true,
+            "\\Draft" => draft = true,
             value
                 if value.eq_ignore_ascii_case("\\Forwarded")
                     || value.eq_ignore_ascii_case("$Forwarded") =>
@@ -3396,10 +3401,10 @@ where
         MessageStatus::New
     };
 
-    (status, starred, answered, forwarded, important)
+    (status, starred, answered, forwarded, important, draft)
 }
 
-fn summarize_flags_from_flag_iter<'a, I>(flags: I) -> (MessageStatus, bool, bool, bool, bool)
+fn summarize_flags_from_flag_iter<'a, I>(flags: I) -> (MessageStatus, bool, bool, bool, bool, bool)
 where
     I: IntoIterator<Item = Flag<'a>>,
 {
@@ -3408,12 +3413,14 @@ where
     let mut answered = false;
     let mut forwarded = false;
     let mut important = false;
+    let mut draft = false;
 
     for flag in flags {
         match flag {
             Flag::Seen => seen = true,
             Flag::Flagged => starred = true,
             Flag::Answered => answered = true,
+            Flag::Draft => draft = true,
             Flag::Custom(name) if name.eq_ignore_ascii_case("\\Important") => important = true,
             Flag::Custom(name)
                 if name.eq_ignore_ascii_case("\\Forwarded")
@@ -3431,7 +3438,7 @@ where
         MessageStatus::New
     };
 
-    (status, starred, answered, forwarded, important)
+    (status, starred, answered, forwarded, important, draft)
 }
 
 #[cfg(test)]
@@ -3465,6 +3472,7 @@ mod tests {
             important: false,
             answered: false,
             forwarded: false,
+            draft: false,
             status: MessageStatus::New,
             labels: Vec::new(),
             uid: id as u32,
@@ -3491,6 +3499,7 @@ mod tests {
             important: false,
             answered: false,
             forwarded: false,
+            draft: false,
             status: MessageStatus::New,
             labels: Vec::new(),
             uid,
@@ -4082,6 +4091,20 @@ mod tests {
         let stored = &state.messages.get(&1).unwrap().message;
         assert_eq!(stored.status, MessageStatus::Read);
         assert!(stored.starred);
+    }
+
+    #[test]
+    fn the_draft_flag_is_followed_both_ways() {
+        let mut state = populate_state(1);
+        let read = |flags: &[&'static str]| summarize_flags_from_names(flags.iter().copied()).5;
+        assert!(read(&["\\Seen", "\\Draft"]));
+        assert!(!read(&["\\Seen"]));
+        assert!(summarize_flags_from_flag_iter([Flag::Draft]).5);
+
+        let updated = state.apply_flag_values(1, MessageStatus::New, false, false, false, true);
+        assert!(updated.expect("a change").draft);
+        let updated = state.apply_flag_values(1, MessageStatus::New, false, false, false, false);
+        assert!(!updated.expect("a change").draft);
     }
 
     #[test]

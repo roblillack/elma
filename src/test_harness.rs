@@ -783,6 +783,7 @@ impl Fixture {
             important: self.important,
             answered: self.answered,
             forwarded: self.forwarded,
+            draft: false,
             status: self.status,
             labels: self.labels.iter().map(|l| l.to_string()).collect(),
             uid: 1000 + self.id as u32,
