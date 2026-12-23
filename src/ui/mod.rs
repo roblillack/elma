@@ -1256,8 +1256,6 @@ fn render_message(frame: &mut Frame<'_>, app: &mut App, theme: Theme) {
         theme,
     );
 
-    render_message_body(frame, view, layout[1], theme);
-
     let info_text = match (app.confirmation_prompt(), app.pending_message_load()) {
         (Some(question), _) => question.to_string(),
         (None, Some((label, elapsed))) => progress_text(label, elapsed),
@@ -1267,6 +1265,10 @@ fn render_message(frame: &mut Frame<'_>, app: &mut App, theme: Theme) {
         .style(theme.bar_style())
         .block(Block::default());
     frame.render_widget(info_bar, layout[2]);
+
+    if let Some(view) = app.message_view_mut() {
+        render_message_body(frame, view, layout[1], theme);
+    }
 }
 
 /// Build the inbox table, handling scrolling and selection.
@@ -1967,8 +1969,27 @@ fn render_save_attachment_dialog(
 }
 
 /// Render the message body pane, including metadata and FTML/HTML content.
-fn render_message_body(frame: &mut Frame<'_>, view: &MessageViewState, area: Rect, theme: Theme) {
-    let width = area.width.max(2) - 2;
+fn render_message_body(
+    frame: &mut Frame<'_>,
+    view: &mut MessageViewState,
+    area: Rect,
+    theme: Theme,
+) {
+    let paragraph = Paragraph::new(message_lines(view, area.width, theme))
+        .wrap(Wrap { trim: false })
+        .block(Block::default().borders(Borders::NONE));
+
+    // How far there is to scroll only shows once the text is wrapped.
+    let rows = paragraph.line_count(area.width);
+    view.set_max_scroll(rows.saturating_sub(area.height as usize));
+
+    frame.render_widget(paragraph.scroll((view.scroll, 0)), area);
+}
+
+/// Everything there is to see of the open message, before it is wrapped to
+/// `area_width`.
+fn message_lines(view: &MessageViewState, area_width: u16, theme: Theme) -> Vec<Line<'static>> {
+    let width = area_width.max(2) - 2;
     let content_width = width.min(80);
     let mut lines = Vec::new();
 
@@ -2038,12 +2059,7 @@ fn render_message_body(frame: &mut Frame<'_>, view: &MessageViewState, area: Rec
         )));
     }
 
-    let paragraph = Paragraph::new(lines)
-        .wrap(Wrap { trim: false })
-        .scroll((view.scroll, 0))
-        .block(Block::default().borders(Borders::NONE));
-
-    frame.render_widget(paragraph, area);
+    lines
 }
 
 fn message_action_bar(app: &App, view: &MessageViewState) -> String {

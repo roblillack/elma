@@ -34,7 +34,7 @@ recorder = []
 [dependencies]
 anyhow = "1"
 crossterm = "0.29"
-ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
+ratatui = { version = "0.30", default-features = false, features = ["crossterm", "unstable-rendered-line-info"] }
 # `default-features = false` drops tdoc's `remote` feature: we only render
 # documents, and the feature pulls in a second HTTP and TLS stack.
 tdoc = { version = "0.12", default-features = false }
