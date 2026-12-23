@@ -4357,8 +4357,8 @@ impl App {
         }
 
         match key.code {
-            KeyCode::Up => self.move_selection(-1),
-            KeyCode::Down => self.move_selection(1),
+            KeyCode::Up | KeyCode::Char('k' | 'K') => self.move_selection(-1),
+            KeyCode::Down | KeyCode::Char('j' | 'J') => self.move_selection(1),
             KeyCode::PageUp => self.move_selection(-PAGE_JUMP),
             KeyCode::PageDown => self.move_selection(PAGE_JUMP),
             KeyCode::Home => self.select_first(),
@@ -9094,6 +9094,19 @@ mod tests {
         assert_eq!(app.mailbox.messages.len(), 1);
         assert_eq!(app.message_view.as_ref().map(|v| v.message_id), Some(2));
         assert_eq!(app.message_view.as_ref().map(|v| v.message_index), Some(0));
+    }
+
+    #[test]
+    fn j_and_k_move_the_selection_in_the_list() {
+        let mut app = test_app(vec![
+            make_message(1, MessageStatus::Read),
+            make_message(2, MessageStatus::Read),
+            make_message(3, MessageStatus::Read),
+        ]);
+        for (key, selected) in [('j', 1), ('j', 2), ('j', 2), ('k', 1), ('k', 0), ('k', 0)] {
+            press(&mut app, KeyCode::Char(key));
+            assert_eq!(app.mailbox.selected, Some(selected), "after {key}");
+        }
     }
 
     #[test]
