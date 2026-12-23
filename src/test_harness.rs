@@ -1023,6 +1023,23 @@ fn fixture_contents() -> HashMap<MessageId, MessageContent> {
         1,
         MessageContent {
             mailer: "VendorBilling/2.1".to_string(),
+            headers: [
+                (
+                    "Received",
+                    "from mail.vendor.example.com (mail.vendor.example.com [192.0.2.17]) by \
+                     mx.example.com with ESMTPS id 4T9xkQ2Zz9 for <rob@example.com>; \
+                     Sat, 14 Mar 2026 08:15:02 +0000",
+                ),
+                ("From", "Vendor Billing <billing@vendor.example.com>"),
+                ("To", "rob@example.com"),
+                ("Subject", "Invoice 2026-0342 for February"),
+                ("Date", "Sat, 14 Mar 2026 08:15:00 +0000"),
+                ("Message-ID", "<invoice-2026-0342@vendor.example.com>"),
+                ("X-Mailer", "VendorBilling/2.1"),
+                ("Content-Type", "multipart/mixed; boundary=\"b1\""),
+            ]
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .to_vec(),
             parts: vec![
                 MessageContentPart {
                     content_type: "text/plain".to_string(),

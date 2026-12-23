@@ -884,6 +884,14 @@ fn new_random_message(
     };
 
     update_mailer(&mut content, message.status);
+    content.headers = [
+        ("From", message.sender.clone()),
+        ("To", content.to.join(", ")),
+        ("Subject", message.subject.clone()),
+        ("X-Mailer", content.mailer.clone()),
+    ]
+    .map(|(name, value)| (name.to_string(), value))
+    .to_vec();
     (message, content)
 }
 
