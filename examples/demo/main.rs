@@ -30,6 +30,8 @@ mod backend;
 mod calendar;
 #[path = "../../src/clock.rs"]
 mod clock;
+#[path = "../../src/contacts.rs"]
+mod contacts;
 #[path = "../../src/help.rs"]
 mod help;
 #[path = "../../src/mailto.rs"]

@@ -182,9 +182,9 @@
 <rect x="170" y="240" width="10" height="20" fill="#d3d3d3"/>
 <text x="170" y="255" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="180" y="240" width="10" height="20" fill="#d3d3d3"/>
-<rect x="190" y="240" width="140" height="20" fill="#d3d3d3"/>
-<text x="190" y="255" fill="#005c5e" textLength="140" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">On the PGP row</text>
-<rect x="330" y="240" width="480" height="20" fill="#d3d3d3"/>
+<rect x="190" y="240" width="230" height="20" fill="#d3d3d3"/>
+<text x="190" y="255" fill="#005c5e" textLength="230" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">On suggested recipients</text>
+<rect x="420" y="240" width="390" height="20" fill="#d3d3d3"/>
 <rect x="810" y="240" width="10" height="20" fill="#d3d3d3"/>
 <text x="810" y="255" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="820" y="240" width="70" height="20" fill="#484848"/>
@@ -197,9 +197,9 @@
 <text x="170" y="275" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="180" y="260" width="10" height="20" fill="#d3d3d3"/>
 <rect x="190" y="260" width="190" height="20" fill="#d3d3d3"/>
-<text x="190" y="275" fill="#a40000" textLength="190" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">  Space, Enter     </text>
+<text x="190" y="275" fill="#a40000" textLength="190" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">  Up/Down          </text>
 <rect x="380" y="260" width="430" height="20" fill="#d3d3d3"/>
-<text x="380" y="275" fill="#2e3436" textLength="430" lengthAdjust="spacingAndGlyphs" xml:space="preserve">  Switch the selected option               </text>
+<text x="380" y="275" fill="#2e3436" textLength="430" lengthAdjust="spacingAndGlyphs" xml:space="preserve">  Select a suggestion                      </text>
 <rect x="810" y="260" width="10" height="20" fill="#d3d3d3"/>
 <text x="810" y="275" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="820" y="260" width="70" height="20" fill="#484848"/>
@@ -212,9 +212,9 @@
 <text x="170" y="295" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="180" y="280" width="10" height="20" fill="#d3d3d3"/>
 <rect x="190" y="280" width="190" height="20" fill="#d3d3d3"/>
-<text x="190" y="295" fill="#a40000" textLength="190" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">  s                </text>
+<text x="190" y="295" fill="#a40000" textLength="190" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">  Enter, Tab       </text>
 <rect x="380" y="280" width="430" height="20" fill="#d3d3d3"/>
-<text x="380" y="295" fill="#2e3436" textLength="430" lengthAdjust="spacingAndGlyphs" xml:space="preserve">  Sign the message                         </text>
+<text x="380" y="295" fill="#2e3436" textLength="430" lengthAdjust="spacingAndGlyphs" xml:space="preserve">  Take the selected one                    </text>
 <rect x="810" y="280" width="10" height="20" fill="#d3d3d3"/>
 <text x="810" y="295" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="820" y="280" width="70" height="20" fill="#484848"/>
@@ -227,9 +227,9 @@
 <text x="170" y="315" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="180" y="300" width="10" height="20" fill="#d3d3d3"/>
 <rect x="190" y="300" width="190" height="20" fill="#d3d3d3"/>
-<text x="190" y="315" fill="#a40000" textLength="190" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">  e                </text>
+<text x="190" y="315" fill="#a40000" textLength="190" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">  Esc              </text>
 <rect x="380" y="300" width="430" height="20" fill="#d3d3d3"/>
-<text x="380" y="315" fill="#2e3436" textLength="430" lengthAdjust="spacingAndGlyphs" xml:space="preserve">  Encrypt the message                      </text>
+<text x="380" y="315" fill="#2e3436" textLength="430" lengthAdjust="spacingAndGlyphs" xml:space="preserve">  Hide them                                </text>
 <rect x="810" y="300" width="10" height="20" fill="#d3d3d3"/>
 <text x="810" y="315" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="820" y="300" width="70" height="20" fill="#484848"/>
@@ -252,9 +252,9 @@
 <rect x="170" y="340" width="10" height="20" fill="#d3d3d3"/>
 <text x="170" y="355" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="180" y="340" width="10" height="20" fill="#d3d3d3"/>
-<rect x="190" y="340" width="180" height="20" fill="#d3d3d3"/>
-<text x="190" y="355" fill="#005c5e" textLength="180" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">On the attachments</text>
-<rect x="370" y="340" width="440" height="20" fill="#d3d3d3"/>
+<rect x="190" y="340" width="140" height="20" fill="#d3d3d3"/>
+<text x="190" y="355" fill="#005c5e" textLength="140" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">On the PGP row</text>
+<rect x="330" y="340" width="480" height="20" fill="#d3d3d3"/>
 <rect x="810" y="340" width="10" height="20" fill="#d3d3d3"/>
 <text x="810" y="355" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="820" y="340" width="70" height="20" fill="#484848"/>
@@ -267,9 +267,9 @@
 <text x="170" y="375" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="180" y="360" width="10" height="20" fill="#d3d3d3"/>
 <rect x="190" y="360" width="190" height="20" fill="#d3d3d3"/>
-<text x="190" y="375" fill="#a40000" textLength="190" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">  Del, Backspace   </text>
+<text x="190" y="375" fill="#a40000" textLength="190" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">  Space, Enter     </text>
 <rect x="380" y="360" width="430" height="20" fill="#d3d3d3"/>
-<text x="380" y="375" fill="#2e3436" textLength="430" lengthAdjust="spacingAndGlyphs" xml:space="preserve">  Remove the selected attachment           </text>
+<text x="380" y="375" fill="#2e3436" textLength="430" lengthAdjust="spacingAndGlyphs" xml:space="preserve">  Switch the selected option               </text>
 <rect x="810" y="360" width="10" height="20" fill="#d3d3d3"/>
 <text x="810" y="375" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="820" y="360" width="70" height="20" fill="#484848"/>
@@ -280,7 +280,11 @@
 <rect x="110" y="380" width="60" height="20" fill="#484848"/>
 <rect x="170" y="380" width="10" height="20" fill="#d3d3d3"/>
 <text x="170" y="395" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<rect x="180" y="380" width="630" height="20" fill="#d3d3d3"/>
+<rect x="180" y="380" width="10" height="20" fill="#d3d3d3"/>
+<rect x="190" y="380" width="190" height="20" fill="#d3d3d3"/>
+<text x="190" y="395" fill="#a40000" textLength="190" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">  s                </text>
+<rect x="380" y="380" width="430" height="20" fill="#d3d3d3"/>
+<text x="380" y="395" fill="#2e3436" textLength="430" lengthAdjust="spacingAndGlyphs" xml:space="preserve">  Sign the message                         </text>
 <rect x="810" y="380" width="10" height="20" fill="#d3d3d3"/>
 <text x="810" y="395" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="820" y="380" width="70" height="20" fill="#484848"/>
@@ -293,8 +297,9 @@
 <text x="170" y="415" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="180" y="400" width="10" height="20" fill="#d3d3d3"/>
 <rect x="190" y="400" width="190" height="20" fill="#d3d3d3"/>
-<text x="190" y="415" fill="#005c5e" textLength="190" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">On the message text</text>
+<text x="190" y="415" fill="#a40000" textLength="190" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">  e                </text>
 <rect x="380" y="400" width="430" height="20" fill="#d3d3d3"/>
+<text x="380" y="415" fill="#2e3436" textLength="430" lengthAdjust="spacingAndGlyphs" xml:space="preserve">  Encrypt the message                      </text>
 <rect x="810" y="400" width="10" height="20" fill="#d3d3d3"/>
 <text x="810" y="415" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="820" y="400" width="70" height="20" fill="#484848"/>
@@ -305,11 +310,7 @@
 <rect x="110" y="420" width="60" height="20" fill="#484848"/>
 <rect x="170" y="420" width="10" height="20" fill="#d3d3d3"/>
 <text x="170" y="435" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<rect x="180" y="420" width="10" height="20" fill="#d3d3d3"/>
-<rect x="190" y="420" width="190" height="20" fill="#d3d3d3"/>
-<text x="190" y="435" fill="#a40000" textLength="190" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">  Enter, e         </text>
-<rect x="380" y="420" width="430" height="20" fill="#d3d3d3"/>
-<text x="380" y="435" fill="#2e3436" textLength="430" lengthAdjust="spacingAndGlyphs" xml:space="preserve">  Open the text in your editor             </text>
+<rect x="180" y="420" width="630" height="20" fill="#d3d3d3"/>
 <rect x="810" y="420" width="10" height="20" fill="#d3d3d3"/>
 <text x="810" y="435" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="820" y="420" width="70" height="20" fill="#484848"/>
@@ -321,10 +322,9 @@
 <rect x="170" y="440" width="10" height="20" fill="#d3d3d3"/>
 <text x="170" y="455" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="180" y="440" width="10" height="20" fill="#d3d3d3"/>
-<rect x="190" y="440" width="190" height="20" fill="#d3d3d3"/>
-<text x="190" y="455" fill="#a40000" textLength="190" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">  Page Up/Page Down</text>
-<rect x="380" y="440" width="430" height="20" fill="#d3d3d3"/>
-<text x="380" y="455" fill="#2e3436" textLength="430" lengthAdjust="spacingAndGlyphs" xml:space="preserve">  Scroll                                   </text>
+<rect x="190" y="440" width="180" height="20" fill="#d3d3d3"/>
+<text x="190" y="455" fill="#005c5e" textLength="180" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">On the attachments</text>
+<rect x="370" y="440" width="440" height="20" fill="#d3d3d3"/>
 <rect x="810" y="440" width="10" height="20" fill="#d3d3d3"/>
 <text x="810" y="455" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="820" y="440" width="70" height="20" fill="#484848"/>
@@ -335,7 +335,11 @@
 <rect x="110" y="460" width="60" height="20" fill="#484848"/>
 <rect x="170" y="460" width="10" height="20" fill="#d3d3d3"/>
 <text x="170" y="475" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<rect x="180" y="460" width="630" height="20" fill="#d3d3d3"/>
+<rect x="180" y="460" width="10" height="20" fill="#d3d3d3"/>
+<rect x="190" y="460" width="190" height="20" fill="#d3d3d3"/>
+<text x="190" y="475" fill="#a40000" textLength="190" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">  Del, Backspace   </text>
+<rect x="380" y="460" width="430" height="20" fill="#d3d3d3"/>
+<text x="380" y="475" fill="#2e3436" textLength="430" lengthAdjust="spacingAndGlyphs" xml:space="preserve">  Remove the selected attachment           </text>
 <rect x="810" y="460" width="10" height="20" fill="#d3d3d3"/>
 <text x="810" y="475" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="820" y="460" width="70" height="20" fill="#484848"/>
@@ -346,10 +350,7 @@
 <rect x="110" y="480" width="60" height="20" fill="#484848"/>
 <rect x="170" y="480" width="10" height="20" fill="#d3d3d3"/>
 <text x="170" y="495" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<rect x="180" y="480" width="10" height="20" fill="#d3d3d3"/>
-<rect x="190" y="480" width="140" height="20" fill="#d3d3d3"/>
-<text x="190" y="495" fill="#005c5e" textLength="140" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">On the buttons</text>
-<rect x="330" y="480" width="480" height="20" fill="#d3d3d3"/>
+<rect x="180" y="480" width="630" height="20" fill="#d3d3d3"/>
 <rect x="810" y="480" width="10" height="20" fill="#d3d3d3"/>
 <text x="810" y="495" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="820" y="480" width="70" height="20" fill="#484848"/>
@@ -362,9 +363,8 @@
 <text x="170" y="515" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="180" y="500" width="10" height="20" fill="#d3d3d3"/>
 <rect x="190" y="500" width="190" height="20" fill="#d3d3d3"/>
-<text x="190" y="515" fill="#a40000" textLength="190" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">  Left/Right       </text>
+<text x="190" y="515" fill="#005c5e" textLength="190" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">On the message text</text>
 <rect x="380" y="500" width="430" height="20" fill="#d3d3d3"/>
-<text x="380" y="515" fill="#2e3436" textLength="430" lengthAdjust="spacingAndGlyphs" xml:space="preserve">  Select a button                          </text>
 <rect x="810" y="500" width="10" height="20" fill="#d3d3d3"/>
 <text x="810" y="515" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="820" y="500" width="70" height="20" fill="#484848"/>
@@ -377,9 +377,9 @@
 <text x="170" y="535" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="180" y="520" width="10" height="20" fill="#d3d3d3"/>
 <rect x="190" y="520" width="190" height="20" fill="#d3d3d3"/>
-<text x="190" y="535" fill="#a40000" textLength="190" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">  Enter            </text>
+<text x="190" y="535" fill="#a40000" textLength="190" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">  Enter, e         </text>
 <rect x="380" y="520" width="430" height="20" fill="#d3d3d3"/>
-<text x="380" y="535" fill="#2e3436" textLength="430" lengthAdjust="spacingAndGlyphs" xml:space="preserve">  Press it                                 </text>
+<text x="380" y="535" fill="#2e3436" textLength="430" lengthAdjust="spacingAndGlyphs" xml:space="preserve">  Open the text in your editor             </text>
 <rect x="810" y="520" width="10" height="20" fill="#d3d3d3"/>
 <text x="810" y="535" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="820" y="520" width="70" height="20" fill="#484848"/>
@@ -391,29 +391,24 @@
 <text x="170" y="555" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="180" y="540" width="10" height="20" fill="#d3d3d3"/>
 <rect x="190" y="540" width="190" height="20" fill="#d3d3d3"/>
-<text x="190" y="555" fill="#a40000" textLength="190" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">  a                </text>
+<text x="190" y="555" fill="#a40000" textLength="190" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">  Page Up/Page Down</text>
 <rect x="380" y="540" width="430" height="20" fill="#d3d3d3"/>
-<text x="380" y="555" fill="#2e3436" textLength="430" lengthAdjust="spacingAndGlyphs" xml:space="preserve">  Attach a file                            </text>
+<text x="380" y="555" fill="#2e3436" textLength="430" lengthAdjust="spacingAndGlyphs" xml:space="preserve">  Scroll                                   </text>
 <rect x="810" y="540" width="10" height="20" fill="#d3d3d3"/>
 <text x="810" y="555" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="820" y="540" width="80" height="20" fill="#484848"/>
 <text x="820" y="555" fill="#888a85" textLength="80" lengthAdjust="spacingAndGlyphs" xml:space="preserve">───────┘</text>
 <rect x="170" y="560" width="10" height="20" fill="#d3d3d3"/>
 <text x="170" y="575" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<rect x="180" y="560" width="10" height="20" fill="#d3d3d3"/>
-<rect x="190" y="560" width="190" height="20" fill="#d3d3d3"/>
-<text x="190" y="575" fill="#a40000" textLength="190" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">  e                </text>
-<rect x="380" y="560" width="430" height="20" fill="#d3d3d3"/>
-<text x="380" y="575" fill="#2e3436" textLength="430" lengthAdjust="spacingAndGlyphs" xml:space="preserve">  Open the text in your editor             </text>
+<rect x="180" y="560" width="630" height="20" fill="#d3d3d3"/>
 <rect x="810" y="560" width="10" height="20" fill="#d3d3d3"/>
 <text x="810" y="575" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="170" y="580" width="10" height="20" fill="#d3d3d3"/>
 <text x="170" y="595" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="180" y="580" width="10" height="20" fill="#d3d3d3"/>
-<rect x="190" y="580" width="190" height="20" fill="#d3d3d3"/>
-<text x="190" y="595" fill="#a40000" textLength="190" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">  d                </text>
-<rect x="380" y="580" width="430" height="20" fill="#d3d3d3"/>
-<text x="380" y="595" fill="#2e3436" textLength="430" lengthAdjust="spacingAndGlyphs" xml:space="preserve">  Save as a draft                          </text>
+<rect x="190" y="580" width="140" height="20" fill="#d3d3d3"/>
+<text x="190" y="595" fill="#005c5e" textLength="140" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">On the buttons</text>
+<rect x="330" y="580" width="480" height="20" fill="#d3d3d3"/>
 <rect x="810" y="580" width="10" height="20" fill="#d3d3d3"/>
 <text x="810" y="595" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="170" y="600" width="10" height="20" fill="#d3d3d3"/>

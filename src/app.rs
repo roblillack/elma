@@ -10,6 +10,7 @@ use crate::backend::{
 };
 use crate::calendar::{self, Invitation};
 use crate::clock;
+use crate::contacts::{self, AddressBook, Contact};
 use crate::help::{HelpScreen, HelpTopic};
 use crate::mailto::percent_decode;
 use crate::model::{
@@ -604,6 +605,8 @@ pub struct App {
     passphrase_queue: Option<PassphraseQueue>,
     /// Where mail goes as plain text alone unless the user says otherwise.
     plain_text_lists: PlainTextLists,
+    /// The people the user has written to.
+    address_book: AddressBook,
     /// The number of rows the message list was last drawn in.
     list_height: usize,
     /// Hands a file or an address to whatever the system opens it with.
@@ -995,6 +998,42 @@ pub(crate) struct ComposeState {
     body_view_height: usize,
     /// Sign and encrypt, when OpenPGP is available at all.
     pgp: Option<PgpChoice>,
+    /// Everyone there is to suggest, collected when it is first needed.
+    contacts: Option<Vec<Contact>>,
+    suggestions: Suggestions,
+}
+
+/// Recipients that may complete what is being typed.
+#[derive(Default)]
+struct Suggestions {
+    recipients: Vec<String>,
+    /// The highlighted one.  None is at first, so that a recipient nobody
+    /// suggested can be typed in without a fight.
+    selected: Option<usize>,
+}
+
+/// Where in `value` the recipient at `cursor` begins and ends, in characters.
+fn recipient_at(value: &str, cursor: usize) -> std::ops::Range<usize> {
+    let mut start = 0;
+    let mut quoted = false;
+    let mut escaped = false;
+    let mut end = 0;
+    for (index, ch) in value.chars().enumerate() {
+        end = index + 1;
+        match ch {
+            _ if escaped => escaped = false,
+            '\\' if quoted => escaped = true,
+            '"' => quoted = !quoted,
+            ',' | ';' if !quoted => {
+                if index >= cursor {
+                    return start..index;
+                }
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    start..end
 }
 
 /// The recipients mail goes to as plain text alone unless the user says
@@ -1149,6 +1188,8 @@ impl Default for ComposeState {
             body_scroll: 0,
             body_view_height: 0,
             pgp: PgpChoice::for_new_message(),
+            contacts: None,
+            suggestions: Suggestions::default(),
         }
     }
 }
@@ -1418,6 +1459,65 @@ impl ComposeState {
             ComposeField::Bcc => (&self.bcc.value[..], self.bcc.cursor),
             ComposeField::Subject => (&self.subject.value[..], self.subject.cursor),
         }
+    }
+
+    /// The recipient field being typed into, with its value and cursor.
+    fn recipient_input(&self) -> Option<(ComposeField, String, usize)> {
+        match self.focus {
+            ComposeFocus::Field(ComposeField::Subject) => None,
+            ComposeFocus::Field(field) => {
+                let (value, cursor) = self.field_data(field);
+                Some((field, value.to_string(), cursor))
+            }
+            _ => None,
+        }
+    }
+
+    /// Suggest recipients for what is in front of the cursor.
+    fn update_suggestions(&mut self) {
+        self.suggestions = Suggestions::default();
+        let Some((_, value, cursor)) = self.recipient_input() else {
+            return;
+        };
+        let range = recipient_at(&value, cursor);
+        let typed: String = value.chars().take(cursor).skip(range.start).collect();
+        let present: Vec<String> = [&self.to, &self.cc, &self.bcc]
+            .into_iter()
+            .flat_map(|field| split_addresses(&field.value))
+            .collect();
+        if let Some(contacts) = &self.contacts {
+            self.suggestions.recipients = contacts::suggest(contacts, &typed, &present);
+        }
+    }
+
+    /// Put the highlighted suggestion in place of what has been typed.
+    fn accept_suggestion(&mut self) -> bool {
+        let suggestions = std::mem::take(&mut self.suggestions);
+        let Some(recipient) = suggestions
+            .selected
+            .and_then(|index| suggestions.recipients.into_iter().nth(index))
+        else {
+            return false;
+        };
+        let Some((field, value, cursor)) = self.recipient_input() else {
+            return false;
+        };
+        let range = recipient_at(&value, cursor);
+        let before: String = value.chars().take(range.start).collect();
+        let after: String = value.chars().skip(range.end).collect();
+        let space = if before.is_empty() { "" } else { " " };
+        // With the comma that whoever comes next needs, unless it is there.
+        let separator = if after.is_empty() { ", " } else { "" };
+        let head = format!("{before}{space}{recipient}{separator}");
+        let state = self.field_state_mut(field);
+        state.cursor = text_len(&head);
+        state.value = head + &after;
+        true
+    }
+
+    /// What is suggested, and which of it is highlighted.
+    pub(crate) fn suggestions(&self) -> (&[String], Option<usize>) {
+        (&self.suggestions.recipients, self.suggestions.selected)
     }
 
     pub(crate) fn is_field_focused(&self, field: ComposeField) -> bool {
@@ -2736,6 +2836,7 @@ impl App {
             passphrase: None,
             passphrase_queue: None,
             plain_text_lists: PlainTextLists::default(),
+            address_book: AddressBook::default(),
             list_height: 0,
             opener: Box::new(|target| open::that_detached(target)),
             opened_files: None,
@@ -2765,6 +2866,12 @@ impl App {
     /// a message back.
     pub fn set_plain_text_lists(&mut self, lists: PlainTextLists) {
         self.plain_text_lists = lists;
+    }
+
+    /// Suggest the people in `book` as recipients, and add to it whoever the
+    /// user writes to.
+    pub(crate) fn set_address_book(&mut self, book: AddressBook) {
+        self.address_book = book;
     }
 
     /// An empty message, which knows which recipients want plain text.
@@ -4401,7 +4508,6 @@ impl App {
         }
         let mut keys = vec![
             ("Tab", "Next"),
-            ("Shift+Tab", "Prev"),
             ("Esc", "Cancel"),
             ("Enter", "Activate"),
             ("^X", "Send"),
@@ -5402,6 +5508,84 @@ impl App {
     }
 
     fn handle_compose_key(&mut self, key: KeyEvent) -> Result<()> {
+        if self.handle_suggestion_key(&key) {
+            return Ok(());
+        }
+        let input = |app: &Self| app.compose.as_ref().and_then(ComposeState::recipient_input);
+        let before = input(self);
+        self.handle_compose_view_key(key)?;
+
+        let after = input(self);
+        if before == after {
+            return Ok(());
+        }
+        let text = |input: Option<(ComposeField, String, usize)>| input.map(|(_, text, _)| text);
+        let edited = before.as_ref().map(|input| input.0) == after.as_ref().map(|input| input.0)
+            && text(before) != text(after);
+        let contacts = self
+            .compose
+            .as_ref()
+            .is_some_and(|compose| edited && compose.contacts.is_none())
+            .then(|| self.contacts());
+        if let Some(compose) = self.compose.as_mut() {
+            if contacts.is_some() {
+                compose.contacts = contacts;
+            }
+            if edited {
+                compose.update_suggestions();
+            } else {
+                compose.suggestions = Suggestions::default();
+            }
+        }
+        Ok(())
+    }
+
+    /// Everyone there is to suggest as a recipient.
+    fn contacts(&self) -> Vec<Contact> {
+        let people = self
+            .accounts
+            .iter()
+            .flat_map(|account| &account.mailbox.messages)
+            .flat_map(|message| std::iter::once(&message.sender).chain(&message.recipients))
+            .map(String::as_str);
+        self.address_book.contacts(people)
+    }
+
+    /// Whether `key` was meant for the suggested recipients.
+    fn handle_suggestion_key(&mut self, key: &KeyEvent) -> bool {
+        if self.outgoing.is_some() {
+            return false;
+        }
+        let Some(compose) = self.compose.as_mut() else {
+            return false;
+        };
+        let suggestions = &mut compose.suggestions;
+        let count = suggestions.recipients.len();
+        if count == 0 {
+            return false;
+        }
+        match key.code {
+            KeyCode::Down => {
+                let next = suggestions.selected.map_or(0, |selected| selected + 1);
+                suggestions.selected = Some(next.min(count - 1));
+                true
+            }
+            KeyCode::Up => {
+                suggestions.selected = suggestions
+                    .selected
+                    .and_then(|selected| selected.checked_sub(1));
+                true
+            }
+            KeyCode::Enter | KeyCode::Tab => compose.accept_suggestion(),
+            KeyCode::Esc => {
+                *suggestions = Suggestions::default();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn handle_compose_view_key(&mut self, key: KeyEvent) -> Result<()> {
         if key.code == KeyCode::Char('q') && key.modifiers.contains(KeyModifiers::CONTROL) {
             self.request_quit();
             return Ok(());
@@ -5959,6 +6143,7 @@ impl App {
         }
 
         if let Some(compose) = self.compose.as_mut() {
+            compose.suggestions = Suggestions::default();
             if let Some(prompt) = compose.attachment_prompt_mut() {
                 prompt.insert_str(text);
                 return Ok(());
@@ -6364,6 +6549,7 @@ impl App {
 
         if let Some(compose) = self.compose.as_mut() {
             compose.clear_status();
+            compose.suggestions = Suggestions::default();
         }
         self.outgoing = Some(OutgoingOperation {
             kind,
@@ -6430,6 +6616,22 @@ impl App {
                     && let Err(err) = self.mark_original(action)
                 {
                     status = format!("Message sent but failed to mark the original: {err:#}");
+                }
+
+                if op.kind == OutgoingKind::Send
+                    && let Some(compose) = self.compose.as_ref()
+                {
+                    let recipients: Vec<_> = [&compose.to, &compose.cc, &compose.bcc]
+                        .into_iter()
+                        .flat_map(|field| split_addresses(&field.value))
+                        .collect();
+                    let remembered = self
+                        .address_book
+                        .remember(recipients.iter().map(String::as_str));
+                    if let Err(err) = remembered {
+                        status =
+                            format!("Message sent but failed to remember its recipients: {err:#}");
+                    }
                 }
 
                 self.compose = None;
@@ -8205,6 +8407,7 @@ mod tests {
             passphrase: None,
             passphrase_queue: None,
             plain_text_lists: PlainTextLists::default(),
+            address_book: AddressBook::default(),
             list_height: 0,
             opener: Box::new(|_| Ok(())),
             opened_files: None,
@@ -11121,6 +11324,92 @@ mod tests {
             pump_until(&mut app, "the send to finish", |app| app.compose.is_none());
         }
         assert_eq!(backend.sent.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn a_suggested_recipient_replaces_what_was_typed() {
+        let mut message = make_message(1, MessageStatus::Read);
+        message.sender = "Lovelace, Ada <ada@example.com>".to_string();
+        message.recipients = vec!["adam@example.com".to_string()];
+        let mut app = test_app(vec![message]);
+        app.open_compose();
+        let to = |app: &App| {
+            let compose = app.compose.as_ref().expect("compose is open");
+            compose.field_data(ComposeField::To).0.to_string()
+        };
+        let suggested = |app: &App| {
+            let compose = app.compose.as_ref().expect("compose is open");
+            compose.suggestions().0.to_vec()
+        };
+
+        for ch in "x@y.z,ad".chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        assert_eq!(
+            suggested(&app),
+            ["\"Lovelace, Ada\" <ada@example.com>", "adam@example.com"]
+        );
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(to(&app), "x@y.z, \"Lovelace, Ada\" <ada@example.com>, ");
+        assert!(suggested(&app).is_empty());
+
+        // Whoever is in there already is not suggested again.
+        press(&mut app, KeyCode::Char('a'));
+        assert_eq!(suggested(&app), ["adam@example.com"]);
+
+        // The list goes away first, and compose only then.
+        press(&mut app, KeyCode::Esc);
+        assert!(suggested(&app).is_empty());
+        assert!(app.confirmation_prompt().is_none());
+
+        // Without a choice made, Tab goes to the next field.
+        press(&mut app, KeyCode::Char('d'));
+        press(&mut app, KeyCode::Tab);
+        assert!(suggested(&app).is_empty());
+        assert!(to(&app).ends_with(">, ad"));
+    }
+
+    #[test]
+    fn the_recipient_at_the_cursor_is_told_from_its_neighbours() {
+        for (value, cursor, range) in [
+            ("", 0, 0..0),
+            ("abc", 1, 0..3),
+            ("abc,def", 3, 0..3),
+            ("abc,def", 4, 4..7),
+            ("\"a, b\" <c>; d", 4, 0..10),
+            ("ä,ö,ü", 3, 2..3),
+        ] {
+            assert_eq!(recipient_at(value, cursor), range, "{value} at {cursor}");
+        }
+    }
+
+    #[test]
+    fn whoever_got_a_message_is_suggested_next_time() {
+        let folder = tempfile::tempdir().expect("a folder");
+        let path = folder.path().join("recipients.toml");
+        let (backend, release) = GatedBackend::new(false);
+        let mut app = test_app_with_backend(vec![], backend);
+        app.set_address_book(AddressBook::new(&path));
+        compose_with_recipient(&mut app);
+        let recipient = app
+            .compose
+            .as_ref()
+            .expect("compose is open")
+            .field_data(ComposeField::To)
+            .0
+            .to_string();
+        app.submit_outgoing(OutgoingKind::Send).expect("submit");
+        release.send(()).expect("release the backend");
+        pump_until(&mut app, "the send to finish", |app| app.compose.is_none());
+
+        app.open_compose();
+        press(
+            &mut app,
+            KeyCode::Char(recipient.chars().next().expect("a letter")),
+        );
+        let compose = app.compose.as_ref().expect("compose is open");
+        assert_eq!(compose.suggestions().0, [recipient]);
     }
 
     /// Windows follows every key press with a release event; acting on that as
