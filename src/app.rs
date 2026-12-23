@@ -4315,6 +4315,7 @@ impl App {
             ("Shift+Tab", "Prev"),
             ("Esc", "Cancel"),
             ("Enter", "Activate"),
+            ("^X", "Send"),
             ("F1", "Help"),
         ];
         if compose.reply_kind().is_some() {
@@ -5328,6 +5329,9 @@ impl App {
             KeyCode::Char('r' | 'R') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.switch_reply_kind();
                 return Ok(());
+            }
+            KeyCode::Char('x' | 'X') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                return self.submit_outgoing(OutgoingKind::Send);
             }
             KeyCode::Char('t' | 'T') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 let plain = compose.toggle_plain_text();
@@ -10800,6 +10804,36 @@ mod tests {
         assert_eq!(backend.sent.lock().unwrap().len(), 1);
         assert_eq!(app.mailbox.status_line.as_deref(), Some("Message sent."));
         assert!(app.pending_outgoing().is_none());
+    }
+
+    #[test]
+    fn ctrl_x_sends_from_any_field() {
+        let (backend, release) = GatedBackend::new(false);
+        let mut app = test_app_with_backend(vec![], backend.clone());
+        let ctrl_x = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL);
+
+        app.open_compose();
+        app.handle_key(ctrl_x).expect("ctrl+x");
+        assert!(
+            app.pending_outgoing().is_none(),
+            "there is nobody to send to"
+        );
+
+        for focus in [
+            ComposeFocus::Field(ComposeField::To),
+            ComposeFocus::Body,
+            ComposeFocus::Button(ComposeButton::Attach),
+        ] {
+            compose_with_recipient(&mut app);
+            app.compose
+                .as_mut()
+                .expect("compose is open")
+                .set_focus(focus);
+            app.handle_key(ctrl_x).expect("ctrl+x");
+            release.send(()).expect("release the backend");
+            pump_until(&mut app, "the send to finish", |app| app.compose.is_none());
+        }
+        assert_eq!(backend.sent.lock().unwrap().len(), 3);
     }
 
     /// Windows follows every key press with a release event; acting on that as
