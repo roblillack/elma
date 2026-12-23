@@ -50,6 +50,8 @@ backend = "demo"
 Supported backends are:
 
 - `gmail`: Connects to Gmail via IMAP and SMTP.
+- `imap`: Connects to any other IMAP and SMTP server; see
+  [IMAP accounts](#imap-accounts).
 - `jmap`: Connects to any JMAP-compatible server (e.g., Fastmail).
 - `demo`: A mock backend that generates fake messages for demonstration
   purposes.
@@ -73,7 +75,8 @@ A file with a password or token in it should be yours alone to read
 have access to it.
 
 `name` is what the account is called within Elma. For mail to go out under your
-own name, and not just your address, set `display_name` on a `gmail` account:
+own name, and not just your address, set `display_name` on a `gmail` or `imap`
+account:
 
 ```toml
 display_name = "Ada Lovelace"
@@ -98,6 +101,38 @@ The command is run by `sh` (`cmd` on Windows) each time Elma starts, before the
 interface comes up, so it can ask for a passphrase. The first line it prints is
 the credential. If it fails or prints nothing, Elma says so and does not start.
 Each is used in place of `password` or `token`; setting both is an error.
+
+### IMAP accounts
+
+An `imap` account names the servers to read mail from and to send it through:
+
+```toml
+[[accounts]]
+name = "Work"
+backend = "imap"
+email = "ada@example.com"
+password = "password"
+imap_host = "imap.example.com"
+smtp_host = "smtp.example.com"
+```
+
+These are optional:
+
+- `username`: what to sign in with, if it is not the address.
+- `imap_security` and `smtp_security`: `tls`, `starttls`, or `none` for a
+  connection without encryption, which gives the password away to anyone along
+  the way. The default follows from the port: `starttls` for IMAP on 143 and SMTP
+  on 587, `tls` for everything else.
+- `imap_port` and `smtp_port`: 993 and 465 by default, or 143 and 587 without
+  `tls`.
+- `smtp_username` and `smtp_password` (or `smtp_password_command`): for an SMTP
+  server that wants something else than the IMAP server.
+
+Elma goes by what the server says its folders are for, or else by common names
+such as _Sent_, _Trash_ and _Junk_. An action that needs a folder the account
+does not have fails and says which one. Starred messages have no folder of their
+own on most servers. A server without `IDLE` is asked for new mail once a
+minute. Sent messages are saved to the Sent folder.
 
 ### JMAP accounts
 
@@ -192,8 +227,7 @@ Authorization header, not bearer`, and advertise bearer tokens as the only metho
 they accept. So a Fastmail account over JMAP either signs in through the browser
 (above) or uses an API token, and Elma says as much at startup rather than
 letting the login fail later. An app-specific password is still the credential to
-use for Fastmail over IMAP — a backend Elma does not offer yet, since `gmail` is
-fixed to Google's servers.
+use for Fastmail over IMAP, with an `imap` account.
 
 ### Server certificates
 
@@ -201,7 +235,7 @@ The backends do not currently agree on where trust comes from. It only shows on
 a server whose certificate chains to a CA that your machine knows about but the
 public root list does not — a corporate TLS-inspecting proxy, or an internal CA.
 
-- `gmail` (IMAP and SMTP) checks certificates against your operating system's
+- `gmail` and `imap` (IMAP and SMTP) check certificates against your operating system's
   trust store, so a CA you or your administrator installed is trusted here, and
   one the system distrusts is not.
 - `jmap` checks against a copy of the Mozilla root list compiled into the binary

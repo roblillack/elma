@@ -17,7 +17,7 @@ mod viewer;
 use crate::app::{AccountDescriptor, App, PlainTextLists};
 use crate::backend::{
     MailBackend,
-    gmail::GmailBackend,
+    imap::{ImapBackend, ImapConfig, Security, Server},
     jmap::{JmapAuth, JmapBackend, JmapConfig},
     mock::MockBackend,
     oauth::{self, OAuthCredential},
@@ -448,12 +448,19 @@ fn build_account_from_config(mut config: AccountConfig, index: usize) -> Result<
             )?
             .ok_or_else(|| anyhow!("accounts[{index}].password missing for Gmail backend"))?
             .reveal()?;
-            let mut backend = GmailBackend::new(&username, password)
+            let mut backend = ImapBackend::gmail(&username, password)
                 .with_context(|| format!("failed to initialize Gmail backend for {username}"))?;
             if let Some(display_name) = &config.display_name {
                 backend = backend.with_display_name(display_name);
             }
             let name = config.name.unwrap_or(username);
+            Ok(AccountDescriptor::new(name, Arc::new(backend)))
+        }
+        "imap" => {
+            let imap = imap_setup_from_config(&mut config, index)?;
+            let name = config.name.unwrap_or_else(|| imap.email.clone());
+            let backend = ImapBackend::new(imap)
+                .with_context(|| format!("failed to initialize IMAP backend for {name}"))?;
             Ok(AccountDescriptor::new(name, Arc::new(backend)))
         }
         "demo" => {
@@ -644,6 +651,104 @@ fn jmap_endpoint(config: &mut AccountConfig, index: usize) -> Result<(String, St
 ///
 /// Any of the three credentials works: a browser sign-in (the default), a
 /// `password` sent as HTTP Basic, or a `token` sent as a bearer token.
+/// The servers of an `imap` account, and how to sign in to them.
+fn imap_setup_from_config(config: &mut AccountConfig, index: usize) -> Result<ImapConfig> {
+    let email = config
+        .email
+        .take()
+        .ok_or_else(|| anyhow!("accounts[{index}].email missing for IMAP backend"))?;
+    let password = Secret::new(
+        config.password.take(),
+        config.password_command.take(),
+        format!("accounts[{index}].password"),
+    )?
+    .ok_or_else(|| anyhow!("accounts[{index}].password missing for IMAP backend"))?;
+    let smtp_password = Secret::new(
+        config.smtp_password.take(),
+        config.smtp_password_command.take(),
+        format!("accounts[{index}].smtp_password"),
+    )?;
+    let imap = mail_server(
+        config.imap_host.take(),
+        config.imap_port,
+        config.imap_security.as_deref(),
+        &format!("accounts[{index}].imap"),
+        [(993, Security::Tls), (143, Security::StartTls)],
+    )?;
+    let smtp = mail_server(
+        config.smtp_host.take(),
+        config.smtp_port,
+        config.smtp_security.as_deref(),
+        &format!("accounts[{index}].smtp"),
+        [(465, Security::Tls), (587, Security::StartTls)],
+    )?;
+
+    // Commands are run last, once nothing else can be wrong.
+    let password = password.reveal()?;
+    let smtp_password = match smtp_password {
+        Some(secret) => secret.reveal()?,
+        None => password.clone(),
+    };
+    let username = config.username.take().unwrap_or_else(|| email.clone());
+    Ok(ImapConfig {
+        display_name: config
+            .display_name
+            .take()
+            .map(|name| name.split_whitespace().collect::<Vec<_>>().join(" "))
+            .filter(|name| !name.is_empty()),
+        email,
+        imap,
+        smtp_username: config
+            .smtp_username
+            .take()
+            .unwrap_or_else(|| username.clone()),
+        username,
+        password,
+        smtp,
+        smtp_password,
+    })
+}
+
+/// What the settings that start with `setting` say about a server.  `usual`
+/// has the ports for a connection with TLS, and for one that begins without.
+///
+/// Port and security follow from each other, and with neither it is TLS.
+fn mail_server(
+    host: Option<String>,
+    port: Option<u16>,
+    security: Option<&str>,
+    setting: &str,
+    usual: [(u16, Security); 2],
+) -> Result<Server> {
+    let host = host
+        .filter(|host| !host.trim().is_empty())
+        .ok_or_else(|| anyhow!("{setting}_host missing for IMAP backend"))?;
+    let [(tls_port, _), (plain_port, _)] = usual;
+    let security = match security.map(str::to_ascii_lowercase).as_deref() {
+        Some("tls") => Security::Tls,
+        Some("starttls") => Security::StartTls,
+        Some("none") => Security::None,
+        Some(other) => {
+            return Err(anyhow!(
+                "{setting}_security: '{other}' is not one of tls, starttls and none"
+            ));
+        }
+        None => usual
+            .into_iter()
+            .find(|(usual, _)| Some(*usual) == port)
+            .map_or(Security::Tls, |(_, security)| security),
+    };
+    let port = port.unwrap_or(match security {
+        Security::Tls => tls_port,
+        Security::StartTls | Security::None => plain_port,
+    });
+    Ok(Server {
+        host: host.trim().to_string(),
+        port,
+        security,
+    })
+}
+
 fn jmap_setup_from_config(config: &mut AccountConfig, index: usize) -> Result<JmapSetup> {
     let kind = auth_kind(config, index)?;
     let (base_url, username) = jmap_endpoint(config, index)?;
@@ -997,10 +1102,9 @@ struct Config {
 impl Config {
     /// Whether a password or token is written out in the file.
     fn holds_credentials(&self) -> bool {
-        self.accounts
-            .iter()
-            .flatten()
-            .any(|account| account.password.is_some() || account.token.is_some())
+        self.accounts.iter().flatten().any(|account| {
+            account.password.is_some() || account.smtp_password.is_some() || account.token.is_some()
+        })
     }
 }
 
@@ -1023,6 +1127,18 @@ struct AccountConfig {
     /// A command that prints the password, instead of the password itself.
     password_command: Option<String>,
     username: Option<String>,
+    /// The servers of an `imap` account.  Security is `"tls"`, `"starttls"` or
+    /// `"none"`.
+    imap_host: Option<String>,
+    imap_port: Option<u16>,
+    imap_security: Option<String>,
+    smtp_host: Option<String>,
+    smtp_port: Option<u16>,
+    smtp_security: Option<String>,
+    /// For an SMTP server that wants something else than the IMAP server.
+    smtp_username: Option<String>,
+    smtp_password: Option<String>,
+    smtp_password_command: Option<String>,
     token: Option<String>,
     /// A command that prints the token, instead of the token itself.
     token_command: Option<String>,
@@ -1053,6 +1169,18 @@ impl std::fmt::Debug for AccountConfig {
                 &self.password_command.as_ref().map(|_| "***"),
             )
             .field("username", &self.username)
+            .field("imap_host", &self.imap_host)
+            .field("imap_port", &self.imap_port)
+            .field("imap_security", &self.imap_security)
+            .field("smtp_host", &self.smtp_host)
+            .field("smtp_port", &self.smtp_port)
+            .field("smtp_security", &self.smtp_security)
+            .field("smtp_username", &self.smtp_username)
+            .field("smtp_password", &self.smtp_password.as_ref().map(|_| "***"))
+            .field(
+                "smtp_password_command",
+                &self.smtp_password_command.as_ref().map(|_| "***"),
+            )
             .field("token", &self.token.as_ref().map(|_| "***"))
             .field("token_command", &self.token_command.as_ref().map(|_| "***"))
             .field("url", &self.url)
@@ -1171,6 +1299,70 @@ mod tests {
         )
         .expect_err("a JMAP account does not");
         assert!(error.to_string().contains("accounts[0].display_name"));
+    }
+
+    #[test]
+    fn an_imap_account_needs_little_more_than_its_servers() {
+        let setup = |more: &str| {
+            let source = format!(
+                "[[accounts]]\nbackend = \"imap\"\nemail = \"rob@example.com\"\n\
+                 password = \"secret\"\n{more}"
+            );
+            imap_setup_from_config(&mut account(&source), 0)
+        };
+        let servers = "imap_host = \"imap.example.com\"\nsmtp_host = \"smtp.example.com\"\n";
+
+        let imap = setup(servers).expect("enough to go by");
+        assert_eq!(imap.username, "rob@example.com");
+        assert_eq!(imap.smtp_username, "rob@example.com");
+        assert_eq!(imap.smtp_password, "secret");
+        assert_eq!((imap.imap.port, imap.imap.security), (993, Security::Tls));
+        assert_eq!((imap.smtp.port, imap.smtp.security), (465, Security::Tls));
+
+        for (settings, port, security) in [
+            ("smtp_port = 587", 587, Security::StartTls),
+            ("smtp_security = \"starttls\"", 587, Security::StartTls),
+            ("smtp_port = 2525", 2525, Security::Tls),
+            (
+                "smtp_port = 587\nsmtp_security = \"TLS\"",
+                587,
+                Security::Tls,
+            ),
+            (
+                "smtp_port = 25\nsmtp_security = \"none\"",
+                25,
+                Security::None,
+            ),
+        ] {
+            let smtp = setup(&format!("{servers}{settings}")).expect(settings).smtp;
+            assert_eq!((smtp.port, smtp.security), (port, security), "{settings}");
+        }
+
+        let imap = setup(&format!(
+            "{servers}username = \"rob\"\nsmtp_password = \"other\""
+        ))
+        .expect("a login of its own");
+        assert_eq!(
+            (imap.username.as_str(), imap.password.as_str()),
+            ("rob", "secret")
+        );
+        assert_eq!(imap.smtp_username, "rob");
+        assert_eq!(imap.smtp_password, "other");
+
+        for (settings, error) in [
+            ("", "accounts[0].imap_host missing for IMAP backend"),
+            (
+                "imap_host = \"imap.example.com\"",
+                "accounts[0].smtp_host missing for IMAP backend",
+            ),
+            (
+                "imap_host = \"imap.example.com\"\nimap_security = \"ssl\"",
+                "accounts[0].imap_security: 'ssl' is not one of tls, starttls and none",
+            ),
+        ] {
+            let found = setup(settings).err().expect("an error").to_string();
+            assert_eq!(found, error);
+        }
     }
 
     fn pgp(toml_source: &str) -> Option<openpgp::Settings> {

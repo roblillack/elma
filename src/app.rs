@@ -6,7 +6,7 @@
 //! manages asynchronous commit results via channels so the UI thread never blocks.
 
 use crate::backend::{
-    ActionStatus, BackendEvent, MailBackend, OutgoingAttachment, OutgoingMessage,
+    ActionStatus, BackendEvent, MailBackend, NotStored, OutgoingAttachment, OutgoingMessage,
 };
 use crate::calendar::{self, Invitation};
 use crate::clock;
@@ -449,7 +449,7 @@ struct OutgoingOperation {
     draft_id: Option<MessageId>,
     /// See [`ComposeState::when_sent`].
     when_sent: Option<Action>,
-    receiver: Receiver<Result<(), String>>,
+    receiver: Receiver<Result<Option<String>, String>>,
     started: Instant,
 }
 
@@ -1010,6 +1010,17 @@ struct Suggestions {
     /// The highlighted one.  None is at first, so that a recipient nobody
     /// suggested can be typed in without a fight.
     selected: Option<usize>,
+}
+
+/// Send `message`.  Returns what went wrong once it was out, if anything did.
+fn send(backend: &dyn MailBackend, message: OutgoingMessage) -> Result<Option<String>> {
+    match backend.send_message(message) {
+        Ok(()) => Ok(None),
+        Err(err) => match err.downcast::<NotStored>() {
+            Ok(note) => Ok(Some(note.to_string())),
+            Err(err) => Err(err),
+        },
+    }
 }
 
 /// Where in `value` the recipient at `cursor` begins and ends, in characters.
@@ -6439,12 +6450,16 @@ impl App {
         let (sender, receiver) = std::sync::mpsc::channel();
         thread::spawn(move || {
             let result = match way {
-                Unsubscribe::Mail { to, subject, body } => backend.send_message(OutgoingMessage {
-                    to: vec![to],
-                    subject,
-                    text_body: body,
-                    ..Default::default()
-                }),
+                Unsubscribe::Mail { to, subject, body } => send(
+                    backend.as_ref(),
+                    OutgoingMessage {
+                        to: vec![to],
+                        subject,
+                        text_body: body,
+                        ..Default::default()
+                    },
+                )
+                .map(|_| ()),
                 Unsubscribe::OneClick(url) | Unsubscribe::Web(url) => unsubscribe::request(&url),
             };
             let _ = sender.send(result.map_err(|err| format!("{err:#}")));
@@ -6539,8 +6554,8 @@ impl App {
 
         thread::spawn(move || {
             let result = match kind {
-                OutgoingKind::Send => backend.send_message(message),
-                OutgoingKind::Draft => backend.save_draft(message),
+                OutgoingKind::Send => send(backend.as_ref(), message),
+                OutgoingKind::Draft => backend.save_draft(message).map(|()| None),
             };
             // The alternate form keeps the cause: "building SMTP message" alone
             // says nothing about the key that was missing.
@@ -6585,11 +6600,14 @@ impl App {
         self.finish_outgoing(op, result);
     }
 
-    fn finish_outgoing(&mut self, op: OutgoingOperation, result: Result<(), String>) {
+    fn finish_outgoing(&mut self, op: OutgoingOperation, result: Result<Option<String>, String>) {
         match result {
-            Ok(()) => {
+            Ok(note) => {
                 let mut status = match (op.kind, op.draft_id.is_some()) {
-                    (OutgoingKind::Send, _) => "Message sent.".to_string(),
+                    (OutgoingKind::Send, _) => match note {
+                        Some(note) => format!("Message sent, but {note}"),
+                        None => "Message sent.".to_string(),
+                    },
                     (OutgoingKind::Draft, true) => "Draft updated.".to_string(),
                     (OutgoingKind::Draft, false) => "Draft saved.".to_string(),
                 };

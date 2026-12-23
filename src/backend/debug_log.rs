@@ -1,7 +1,7 @@
 //! Shared plumbing for the protocol traces debug builds write.
 //!
 //! Both network backends keep a log of their conversation with the server in
-//! the working directory -- `gmail-log-<stamp>-<pid>.log` for IMAP,
+//! the working directory -- `imap-log-<stamp>-<pid>.log` for IMAP,
 //! `jmap-log-<stamp>-<pid>.log` for JMAP -- using one common line format:
 //!
 //! ```text
@@ -39,7 +39,7 @@ const MIN_SCRUBBED_SECRET_LEN: usize = 6;
 /// Which backend a trace belongs to.
 #[derive(Clone, Copy, Debug)]
 pub enum LogKind {
-    GmailImap,
+    Imap,
     Jmap,
 }
 
@@ -47,7 +47,7 @@ impl LogKind {
     /// File name prefix for this backend's trace.
     fn slug(self) -> &'static str {
         match self {
-            Self::GmailImap => "gmail",
+            Self::Imap => "imap",
             Self::Jmap => "jmap",
         }
     }
@@ -55,17 +55,17 @@ impl LogKind {
     /// How the backend is named in the log header.
     fn title(self) -> &'static str {
         match self {
-            Self::GmailImap => "Gmail IMAP",
+            Self::Imap => "IMAP",
             Self::Jmap => "JMAP",
         }
     }
 
     /// The process-wide log for this backend.
     fn slot(self) -> &'static Mutex<Option<Arc<DebugLog>>> {
-        static GMAIL: Mutex<Option<Arc<DebugLog>>> = Mutex::new(None);
+        static IMAP: Mutex<Option<Arc<DebugLog>>> = Mutex::new(None);
         static JMAP: Mutex<Option<Arc<DebugLog>>> = Mutex::new(None);
         match self {
-            Self::GmailImap => &GMAIL,
+            Self::Imap => &IMAP,
             Self::Jmap => &JMAP,
         }
     }
