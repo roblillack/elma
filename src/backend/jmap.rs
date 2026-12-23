@@ -3611,6 +3611,17 @@ mod tests {
         .expect("the backend to be constructed")
     }
 
+    /// jmap-client goes by the defaults of reqwest, which are up to the features
+    /// it is built with.  Without the one for the system's certificates, the
+    /// setting used here does not exist.
+    #[test]
+    fn the_http_client_is_built_to_trust_the_system() {
+        reqwest::Client::builder()
+            .tls_built_in_native_certs(true)
+            .build()
+            .expect("a client");
+    }
+
     /// A stream that announces something is worth a refresh each time; without
     /// one, the server is polled, and asked for a stream again later.
     #[test]
