@@ -84,7 +84,7 @@
 <rect x="180" y="180" width="220" height="20" fill="#2e3436"/>
 <text x="180" y="195" fill="#ef2929" textLength="220" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">  S                   </text>
 <rect x="400" y="180" width="430" height="20" fill="#2e3436"/>
-<text x="400" y="195" fill="#eeeeec" textLength="430" lengthAdjust="spacingAndGlyphs" xml:space="preserve">  Save an attachment                       </text>
+<text x="400" y="195" fill="#eeeeec" textLength="430" lengthAdjust="spacingAndGlyphs" xml:space="preserve">  Save or open an attachment               </text>
 <rect x="830" y="180" width="10" height="20" fill="#2e3436"/>
 <text x="830" y="195" fill="#d3d3d3" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <text x="0" y="215" fill="#2e3436" textLength="160" lengthAdjust="spacingAndGlyphs" xml:space="preserve">- terms.txt (tex</text>

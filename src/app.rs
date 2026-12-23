@@ -28,7 +28,9 @@ use shell_words::split as shell_split;
 use std::{
     cmp::{max, min},
     collections::{HashMap, VecDeque},
-    env, fs,
+    env,
+    ffi::OsStr,
+    fs,
     io::{self, Cursor, Write},
     ops::{Deref, DerefMut},
     path::PathBuf,
@@ -46,7 +48,7 @@ use tdoc::{
     formatter::{Formatter, FormattingStyle},
     html, markdown,
 };
-use tempfile::NamedTempFile;
+use tempfile::{NamedTempFile, TempDir};
 use time::{OffsetDateTime, format_description::well_known::Rfc2822};
 use zeroize::Zeroizing;
 
@@ -599,7 +601,15 @@ pub struct App {
     plain_text_lists: PlainTextLists,
     /// The number of rows the message list was last drawn in.
     list_height: usize,
+    /// Hands a file or an address to whatever the system opens it with.
+    opener: Opener,
+    /// Where attachments go that are opened rather than saved.  Removed, with
+    /// everything in it, when Elma exits.
+    opened_files: Option<TempDir>,
 }
+
+/// Opens a file or a URL outside of Elma.
+pub(crate) type Opener = Box<dyn Fn(&OsStr) -> io::Result<()>>;
 
 /// The passphrase being typed for a worker that is waiting on it.
 pub(crate) struct PassphrasePrompt {
@@ -620,10 +630,12 @@ impl PassphrasePrompt {
 }
 
 /// What a `y` to the pending question goes ahead with.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Confirmation {
     DiscardCompose,
     Quit,
+    /// Open the file at this path, although it is a program.
+    OpenAttachment(PathBuf),
 }
 
 struct PendingConfirmation {
@@ -645,8 +657,23 @@ pub(crate) struct SaveAttachmentDialog {
     operation: Option<SaveAttachmentOperation>,
 }
 
+/// What an attachment is written to disk for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AttachmentUse {
+    Save,
+    Open,
+}
+
+/// An attachment once it is on disk.
+struct WrittenAttachment {
+    path: PathBuf,
+    /// Whether opening it would run it.
+    is_program: bool,
+}
+
 struct SaveAttachmentOperation {
-    receiver: Receiver<Result<PathBuf, String>>,
+    purpose: AttachmentUse,
+    receiver: Receiver<Result<WrittenAttachment, String>>,
     started: Instant,
     filename: String,
     /// Set when the user dismisses the dialog so the worker stops before it
@@ -686,10 +713,10 @@ impl SaveAttachmentDialog {
         self.status.as_deref()
     }
 
-    pub(crate) fn active_operation(&self) -> Option<(&str, std::time::Duration)> {
+    pub(crate) fn active_operation(&self) -> Option<(AttachmentUse, &str, std::time::Duration)> {
         self.operation
             .as_ref()
-            .map(|op| (op.filename.as_str(), clock::elapsed(op.started)))
+            .map(|op| (op.purpose, op.filename.as_str(), clock::elapsed(op.started)))
     }
 
     pub(crate) fn is_busy(&self) -> bool {
@@ -2651,6 +2678,8 @@ impl App {
             passphrase_queue: None,
             plain_text_lists: PlainTextLists::default(),
             list_height: 0,
+            opener: Box::new(|target| open::that_detached(target)),
+            opened_files: None,
         };
 
         for index in 0..app.accounts.len() {
@@ -2756,6 +2785,7 @@ impl App {
                 match pending.kind {
                     Confirmation::DiscardCompose => self.cancel_compose(),
                     Confirmation::Quit => self.should_quit = true,
+                    Confirmation::OpenAttachment(path) => self.open_written_attachment(&path),
                 }
             }
             return Ok(());
@@ -4736,7 +4766,12 @@ impl App {
                 return Ok(());
             }
             KeyCode::Enter => {
-                return self.commit_save_attachment();
+                return self.write_attachment(AttachmentUse::Save);
+            }
+            KeyCode::Char('o' | 'O')
+                if dialog.focus == SaveAttachmentFocus::List && !is_modified_char(&key) =>
+            {
+                return self.write_attachment(AttachmentUse::Open);
             }
             _ => {}
         }
@@ -4811,7 +4846,9 @@ impl App {
         Ok(())
     }
 
-    fn commit_save_attachment(&mut self) -> Result<()> {
+    /// Write the selected attachment to the folder in the dialog or, to open
+    /// it, to a private one of Elma's own.
+    fn write_attachment(&mut self, purpose: AttachmentUse) -> Result<()> {
         if self
             .save_attachment
             .as_ref()
@@ -4838,7 +4875,18 @@ impl App {
             return Ok(());
         };
 
-        let folder = expand_user_path(&folder_text);
+        let folder = match purpose {
+            AttachmentUse::Save => expand_user_path(&folder_text),
+            AttachmentUse::Open => match self.opened_files_folder() {
+                Ok(folder) => folder,
+                Err(err) => {
+                    if let Some(dialog) = self.save_attachment.as_mut() {
+                        dialog.set_status(format!("Cannot create a temporary folder: {err}"));
+                    }
+                    return Ok(());
+                }
+            },
+        };
         let base_name = attachment
             .filename
             .as_deref()
@@ -4847,13 +4895,13 @@ impl App {
             .unwrap_or_else(|| fallback_attachment_name(idx, &attachment.mime_type));
 
         let backend = Arc::clone(&self.backend);
-        let (tx, rx) = std::sync::mpsc::channel::<Result<PathBuf, String>>();
+        let (tx, rx) = std::sync::mpsc::channel::<Result<WrittenAttachment, String>>();
         let cancel = Arc::new(AtomicBool::new(false));
 
         let filename_for_op = base_name.clone();
         let worker_cancel = Arc::clone(&cancel);
         thread::spawn(move || {
-            let result = (|| -> Result<PathBuf, String> {
+            let result = (|| -> Result<WrittenAttachment, String> {
                 let bytes = match attachment.data {
                     Some(bytes) => bytes,
                     None => match attachment.blob_id.as_deref() {
@@ -4869,16 +4917,22 @@ impl App {
                 // Last chance to bail out: the download may have taken a while
                 // and the user may have dismissed the dialog meanwhile.
                 if worker_cancel.load(Ordering::Relaxed) {
-                    return Err("Save cancelled.".to_string());
+                    return Err("Cancelled.".to_string());
                 }
 
                 fs::create_dir_all(&folder)
                     .map_err(|err| format!("Cannot create folder '{}': {err}", folder.display()))?;
 
                 let target = unique_path_in(&folder, &base_name);
-                fs::write(&target, &bytes)
-                    .map_err(|err| format!("Failed to write '{}': {err}", target.display()))?;
-                Ok(target)
+                match purpose {
+                    AttachmentUse::Save => fs::write(&target, &bytes),
+                    AttachmentUse::Open => write_private_file(&target, &bytes),
+                }
+                .map_err(|err| format!("Failed to write '{}': {err}", target.display()))?;
+                Ok(WrittenAttachment {
+                    is_program: is_program(&target, &attachment.mime_type, &bytes),
+                    path: target,
+                })
             })();
             let _ = tx.send(result);
         });
@@ -4886,6 +4940,7 @@ impl App {
         if let Some(dialog) = self.save_attachment.as_mut() {
             dialog.clear_status();
             dialog.operation = Some(SaveAttachmentOperation {
+                purpose,
                 receiver: rx,
                 started: Instant::now(),
                 filename: filename_for_op,
@@ -4896,6 +4951,37 @@ impl App {
         Ok(())
     }
 
+    /// The folder for attachments that are opened, created on first use.
+    fn opened_files_folder(&mut self) -> io::Result<PathBuf> {
+        if let Some(folder) = &self.opened_files {
+            return Ok(folder.path().to_path_buf());
+        }
+        let folder = private_temp_dir()?;
+        let path = folder.path().to_path_buf();
+        self.opened_files = Some(folder);
+        Ok(path)
+    }
+
+    fn open_written_attachment(&mut self, path: &std::path::Path) {
+        let name = file_name_of(path);
+        let status = match (self.opener)(path.as_os_str()) {
+            Ok(()) => format!("Opened {name}"),
+            Err(err) => format!("Cannot open {name}: {err}"),
+        };
+        if let Some(dialog) = self.save_attachment.as_mut() {
+            dialog.set_status(status);
+        }
+    }
+
+    /// Have `opener` open files and addresses, instead of the system.
+    ///
+    /// For the test harness, which the demo example compiles into itself.
+    #[cfg(any(test, feature = "recorder"))]
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn set_opener(&mut self, opener: Opener) {
+        self.opener = opener;
+    }
+
     fn poll_save_attachment_operation(&mut self) {
         let Some(dialog) = self.save_attachment.as_mut() else {
             return;
@@ -4904,10 +4990,23 @@ impl App {
             return;
         };
 
+        let purpose = op.purpose;
         match op.receiver.try_recv() {
-            Ok(Ok(path)) => {
+            Ok(Ok(written)) => {
                 dialog.operation = None;
-                dialog.set_status(format!("Saved to {}", path.display()));
+                match purpose {
+                    AttachmentUse::Save => {
+                        dialog.set_status(format!("Saved to {}", written.path.display()));
+                    }
+                    AttachmentUse::Open if written.is_program => {
+                        let name = shortened(&file_name_of(&written.path), 35);
+                        self.confirmation = Some(PendingConfirmation {
+                            kind: Confirmation::OpenAttachment(written.path),
+                            question: format!("'{name}' is a program. Open it anyway? (y/n)"),
+                        });
+                    }
+                    AttachmentUse::Open => self.open_written_attachment(&written.path),
+                }
             }
             Ok(Err(err)) => {
                 dialog.operation = None;
@@ -6829,7 +6928,7 @@ impl App {
     ///
     /// The mailbox may have moved on while the load ran, so the list entry is
     /// looked up again by id rather than trusting the index we started with.
-    fn show_loaded_message(&mut self, message_id: MessageId, content: MessageContent) {
+    pub(crate) fn show_loaded_message(&mut self, message_id: MessageId, content: MessageContent) {
         let found = self
             .mailbox
             .messages
@@ -7272,6 +7371,166 @@ fn extension_for_mime_type(mime_type: &str) -> String {
     }
 
     "bin".to_string()
+}
+
+fn file_name_of(path: &std::path::Path) -> String {
+    path.file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// `text` cut off after `max` characters.
+fn shortened(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut short: String = text.chars().take(max.saturating_sub(1)).collect();
+    short.push('…');
+    short
+}
+
+/// A new temporary folder nobody else on this machine can look into.
+fn private_temp_dir() -> io::Result<TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("elma-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir()
+}
+
+/// Write a file only the user can read.  Nobody can write to it, so that an
+/// application says right away that changes to it are not going to last.
+fn write_private_file(path: &std::path::Path, bytes: &[u8]) -> io::Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o400);
+    }
+    options.open(path)?.write_all(bytes)
+}
+
+/// Whether opening this file would run it, or have something else run it, on
+/// some system or other.
+fn is_program(path: &std::path::Path, mime_type: &str, bytes: &[u8]) -> bool {
+    const EXTENSIONS: &[&str] = &[
+        "action",
+        "app",
+        "appimage",
+        "apk",
+        "appref-ms",
+        "bash",
+        "bat",
+        "chm",
+        "cmd",
+        "com",
+        "command",
+        "cpl",
+        "csh",
+        "deb",
+        "desktop",
+        "dmg",
+        "exe",
+        "fish",
+        "gadget",
+        "hta",
+        "inf",
+        "ins",
+        "iso",
+        "jar",
+        "jnlp",
+        "js",
+        "jse",
+        "ksh",
+        "lnk",
+        "msc",
+        "msh",
+        "msi",
+        "msix",
+        "msp",
+        "mst",
+        "pif",
+        "pkg",
+        "pl",
+        "ps1",
+        "psm1",
+        "py",
+        "pyw",
+        "rb",
+        "reg",
+        "rpm",
+        "run",
+        "scf",
+        "scr",
+        "sct",
+        "sh",
+        "shb",
+        "shs",
+        "terminal",
+        "tool",
+        "url",
+        "vb",
+        "vbe",
+        "vbs",
+        "vhd",
+        "vhdx",
+        "webloc",
+        "workflow",
+        "ws",
+        "wsc",
+        "wsf",
+        "wsh",
+        "xll",
+        "zsh",
+    ];
+    const MIME_TYPES: &[&str] = &[
+        "application/java-archive",
+        "application/javascript",
+        "application/vnd.microsoft.portable-executable",
+        "application/x-desktop",
+        "application/x-dosexec",
+        "application/x-executable",
+        "application/x-ms-shortcut",
+        "application/x-msdos-program",
+        "application/x-msdownload",
+        "application/x-sh",
+        "application/x-shellscript",
+        "text/javascript",
+        "text/x-shellscript",
+    ];
+    const MAGIC: &[&[u8]] = &[
+        b"\x7fELF",
+        b"MZ",
+        b"#!",
+        b"[Desktop Entry]",
+        b"\xca\xfe\xba\xbe",
+        b"\xfe\xed\xfa\xce",
+        b"\xfe\xed\xfa\xcf",
+        b"\xce\xfa\xed\xfe",
+        b"\xcf\xfa\xed\xfe",
+    ];
+
+    // Windows disregards dots and spaces at the end of a name.
+    let name = file_name_of(path);
+    let extension = name
+        .trim_end_matches(['.', ' '])
+        .rsplit_once('.')
+        .map(|(_, extension)| extension.to_ascii_lowercase())
+        .unwrap_or_default();
+    let mime_type = mime_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    EXTENSIONS.contains(&extension.as_str())
+        || MIME_TYPES.contains(&mime_type.as_str())
+        || MAGIC.iter().any(|magic| bytes.starts_with(magic))
 }
 
 fn unique_path_in(folder: &std::path::Path, name: &str) -> PathBuf {
@@ -7744,6 +8003,8 @@ mod tests {
             passphrase_queue: None,
             plain_text_lists: PlainTextLists::default(),
             list_height: 0,
+            opener: Box::new(|_| Ok(())),
+            opened_files: None,
         }
     }
 
@@ -10107,6 +10368,113 @@ mod tests {
             "an embedded image is still a file the reader can keep"
         );
         assert_eq!(app.save_attachment_attachments().len(), 1);
+    }
+
+    /// An app with the attachments dialog open, and what it has been opening.
+    fn app_opening(
+        attachments: Vec<MessageAttachment>,
+    ) -> (App, std::rc::Rc<std::cell::RefCell<Vec<PathBuf>>>) {
+        let mut app = test_app(vec![make_message(1, MessageStatus::Read)]);
+        let opened = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let log = std::rc::Rc::clone(&opened);
+        app.set_opener(Box::new(move |target| {
+            log.borrow_mut().push(PathBuf::from(target));
+            Ok(())
+        }));
+        app.show_loaded_message(
+            1,
+            MessageContent {
+                attachments,
+                ..Default::default()
+            },
+        );
+        press(&mut app, KeyCode::Char('S'));
+        (app, opened)
+    }
+
+    fn wait_for_attachment(app: &mut App) {
+        pump_until(app, "the attachment to be written", |app| {
+            app.save_attachment
+                .as_ref()
+                .is_some_and(|dialog| !dialog.is_busy())
+        });
+    }
+
+    #[test]
+    fn an_attachment_is_opened_from_a_private_copy() {
+        let (mut app, opened) = app_opening(vec![attachment(
+            Some("report.pdf"),
+            "application/pdf",
+            Some(b"%PDF"),
+            None,
+        )]);
+        for _ in 0..2 {
+            press(&mut app, KeyCode::Char('o'));
+            wait_for_attachment(&mut app);
+        }
+
+        let opened = opened.borrow().clone();
+        assert_eq!(opened.len(), 2);
+        assert_eq!(fs::read(&opened[0]).expect("the copy"), b"%PDF");
+        assert_eq!(file_name_of(&opened[0]), "report.pdf");
+        assert_eq!(file_name_of(&opened[1]), "report (1).pdf");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |path: &std::path::Path| {
+                fs::metadata(path).expect("metadata").permissions().mode() & 0o777
+            };
+            assert_eq!(mode(&opened[0]), 0o400);
+            assert_eq!(mode(opened[0].parent().expect("a folder")), 0o700);
+        }
+
+        drop(app);
+        assert!(!opened[0].parent().expect("a folder").exists());
+    }
+
+    #[test]
+    fn a_program_is_only_opened_after_a_yes() {
+        for (name, mime_type, bytes) in [
+            ("setup.exe", "application/octet-stream", &b"data"[..]),
+            ("holiday.jpg", "image/jpeg", &b"\x7fELF\x02"[..]),
+            ("notes", "text/x-shellscript; charset=utf-8", &b"echo"[..]),
+            ("invoice.pdf.LNK. ", "application/pdf", &b"L"[..]),
+        ] {
+            let (mut app, opened) =
+                app_opening(vec![attachment(Some(name), mime_type, Some(bytes), None)]);
+            press(&mut app, KeyCode::Char('o'));
+            wait_for_attachment(&mut app);
+            assert!(
+                app.confirmation_prompt()
+                    .is_some_and(|question| question.contains("is a program")),
+                "{name}"
+            );
+            press(&mut app, KeyCode::Enter);
+            assert!(opened.borrow().is_empty(), "{name}");
+
+            press(&mut app, KeyCode::Char('o'));
+            wait_for_attachment(&mut app);
+            press(&mut app, KeyCode::Char('y'));
+            assert_eq!(opened.borrow().len(), 1, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_failure_to_open_an_attachment_is_reported() {
+        let (mut app, _) = app_opening(vec![attachment(
+            Some("report.pdf"),
+            "application/pdf",
+            Some(b"%PDF"),
+            None,
+        )]);
+        app.set_opener(Box::new(|_| Err(io::Error::other("no application"))));
+        press(&mut app, KeyCode::Char('o'));
+        wait_for_attachment(&mut app);
+        let dialog = app.save_attachment_dialog().expect("the dialog is open");
+        assert_eq!(
+            dialog.status(),
+            Some("Cannot open report.pdf: no application")
+        );
     }
 
     /// The whole point of the flag: listed for saving, ignored by the marker.

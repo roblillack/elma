@@ -5,9 +5,9 @@
 //! [`crate::app`] remains agnostic of the terminal representation.
 
 use crate::app::{
-    ActiveView, App, ComposeButton, ComposeField, ComposeFocus, ComposeState, FolderListState,
-    FolderPicker, LoadPhase, LoadingState, MessageViewState, ProgressMode, SaveAttachmentDialog,
-    SaveAttachmentFocus, SecurityToggle, ShortcutMenu, byte_index_for,
+    ActiveView, App, AttachmentUse, ComposeButton, ComposeField, ComposeFocus, ComposeState,
+    FolderListState, FolderPicker, LoadPhase, LoadingState, MessageViewState, ProgressMode,
+    SaveAttachmentDialog, SaveAttachmentFocus, SecurityToggle, ShortcutMenu, byte_index_for,
 };
 use crate::clock;
 use crate::help::HelpTopic;
@@ -107,7 +107,9 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App, theme: Theme) {
 
     if let Some(dialog) = app.save_attachment_dialog() {
         let attachments = app.save_attachment_attachments();
-        let cursor = render_save_attachment_dialog(frame, dialog, attachments, theme.focused());
+        let question = app.confirmation_prompt();
+        let cursor =
+            render_save_attachment_dialog(frame, dialog, attachments, question, theme.focused());
         if let Some((x, y)) = cursor {
             frame.set_cursor_position((x, y));
         }
@@ -1331,7 +1333,11 @@ fn render_message(frame: &mut Frame<'_>, app: &mut App, theme: Theme) {
         theme,
     );
 
-    let info_text = match (app.confirmation_prompt(), app.pending_message_load()) {
+    // Asked in the attachment dialog itself, if that is open.
+    let question = app
+        .confirmation_prompt()
+        .filter(|_| app.save_attachment_dialog().is_none());
+    let info_text = match (question, app.pending_message_load()) {
         (Some(question), _) => question.to_string(),
         (None, Some((label, elapsed))) => progress_text(label, elapsed),
         (None, None) => view.info_line.clone().unwrap_or_default(),
@@ -1857,6 +1863,7 @@ fn render_save_attachment_dialog(
     frame: &mut Frame<'_>,
     dialog: &SaveAttachmentDialog,
     attachments: &[MessageAttachment],
+    question: Option<&str>,
     surface: Surface,
 ) -> Option<(u16, u16)> {
     let frame_area = frame.area();
@@ -1887,7 +1894,8 @@ fn render_save_attachment_dialog(
             ("Tab", "Switch focus"),
             ("Up/Down", "Pick"),
             ("Enter", "Save"),
-            ("Esc", "Cancel"),
+            ("o", "Open"),
+            ("Esc", "Close"),
         ]));
     let inner = block.inner(area);
 
@@ -2013,7 +2021,16 @@ fn render_save_attachment_dialog(
         }
     }
 
-    let status_line = if let Some((filename, elapsed)) = dialog.active_operation() {
+    let status_line = if let Some(question) = question {
+        Line::from(Span::styled(
+            question.to_string(),
+            surface.warning_style().add_modifier(Modifier::BOLD),
+        ))
+    } else if let Some((purpose, filename, elapsed)) = dialog.active_operation() {
+        let doing = match purpose {
+            AttachmentUse::Save => "Saving",
+            AttachmentUse::Open => "Opening",
+        };
         Line::from(vec![
             Span::styled(
                 spinner_frame(elapsed).to_string(),
@@ -2021,7 +2038,7 @@ fn render_save_attachment_dialog(
             ),
             Span::raw(" "),
             Span::styled(
-                format!("Saving '{filename}' ({:.1}s)...", elapsed.as_secs_f32()),
+                format!("{doing} '{filename}' ({:.1}s)...", elapsed.as_secs_f32()),
                 surface.warning_style(),
             ),
         ])

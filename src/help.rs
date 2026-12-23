@@ -97,7 +97,7 @@ const MESSAGE_VIEW: &[HelpSection] = &[
             ("j/k", "Open the next or previous message"),
             ("h", "Show all headers, or just the usual ones"),
             ("., u", "Show the raw HTML, or the formatted text"),
-            ("S", "Save an attachment"),
+            ("S", "Save or open an attachment"),
             ("Esc, q, Left", "Close the message"),
         ],
     },

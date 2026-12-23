@@ -14,7 +14,7 @@ Features include:
 - Server-side search, spam handling, and draft management,
 - Support for special-use mailboxes and labels, like starring and marking as important,
 - Multiple account support,
-- Attachments: an at-a-glance indicator in the message list, saving to disk, and attaching files when composing,
+- Attachments: an at-a-glance indicator in the message list, saving to disk, opening with the system's application, and attaching files when composing,
 - Scheduled message actions (archive/delete),
 - Extensibility for additional backends.
 
@@ -361,6 +361,11 @@ existing file is never overwritten — Elma appends ` (1)`, ` (2)`, … instead.
 Backends that hand out attachment bodies on demand (JMAP) download in the
 background, so the dialog stays responsive; `Esc` closes it and cancels the
 save before anything is written.
+
+**Opening.** `o` in the same dialog opens the attachment with the application
+your system uses for it. The application gets a read-only copy in a private
+temporary folder, which is removed when Elma exits, so save the attachment
+first to keep changes. Elma asks before it opens a program or script.
 
 **Attaching.** In the compose view, `Tab` to the _Attach_ button and press
 `Enter` (or `a`) to get a path prompt; `~` and shell-style escapes are
