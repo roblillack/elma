@@ -193,11 +193,13 @@ fn main() -> Result<()> {
     demo.expect("Invoice 2026-0342 for February");
     demo.pause(pace::READ);
 
-    // The client opens on the newest message, at the bottom. Jump back up a
-    // page, to the oldest thing that still needs dealing with: from here every
-    // action moves the selection on by itself, so the triage runs downwards
-    // without a single cursor key.
-    demo.press(KeyCode::PageUp, pace::MOVE);
+    // The client opens on the newest message, at the bottom. Go back up to the
+    // oldest thing that still needs dealing with: from here every action moves
+    // the selection on by itself, so the triage runs downwards without another
+    // cursor key.
+    for _ in 0..5 {
+        demo.press(KeyCode::Up, pace::MOVE);
+    }
     demo.pause(pace::READ);
 
     demo.action('d'); // the newsletter has been read

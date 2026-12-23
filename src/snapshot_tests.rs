@@ -191,6 +191,31 @@ fn message_view_scrolled() {
     assert_svg("message_view_scrolled", &mut app);
 }
 
+/// A page is what is on screen, less two rows to keep one's bearings by.
+#[test]
+fn page_keys_move_by_a_screenful() {
+    // Ten rows of messages between the two bars.
+    let mut app = TestApp::inbox(WIDTH, 12);
+    app.key(KeyCode::Home);
+    app.key(KeyCode::PageDown);
+    assert_on_screen(&app, "message 9/11");
+    app.key(KeyCode::PageUp);
+    assert_on_screen(&app, "message 1/11");
+
+    app.key(KeyCode::End);
+    app.key(KeyCode::Enter);
+    let first = app.buffer_lines();
+    for (down, up) in [
+        (KeyCode::PageDown, KeyCode::PageUp),
+        (KeyCode::Char(' '), KeyCode::PageUp),
+    ] {
+        app.key(down);
+        assert_eq!(app.buffer_lines()[1..3], first[9..11]);
+        app.key(up);
+        assert_eq!(app.buffer_lines(), first);
+    }
+}
+
 /// The end of the message is where scrolling ends, so the first key press up
 /// from there already shows.
 #[test]
