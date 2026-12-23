@@ -72,6 +72,15 @@ A file with a password or token in it should be yours alone to read
 (`chmod 600 ~/.elmarc`). On Unix, Elma warns at startup if the group or others
 have access to it.
 
+`name` is what the account is called within Elma. For mail to go out under your
+own name, and not just your address, set `display_name` on a `gmail` account:
+
+```toml
+display_name = "Ada Lovelace"
+```
+
+A JMAP account uses the name set on the server.
+
 ### Credentials from a command
 
 A password or token does not have to be in the file. `password_command` and
