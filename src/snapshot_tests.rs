@@ -13,10 +13,14 @@ use std::time::Duration;
 
 use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEventKind};
 
-use super::{FixtureBackend, NOW, OPERATION_AGE, TerminalTheme, TestApp, account};
+use super::{
+    CellMetrics, FixtureBackend, NOW, OPERATION_AGE, TerminalTheme, TestApp, account,
+    buffer_to_svg, draw_once,
+};
 use crate::app::{LoadPhase, PlainTextLists};
 use crate::clock;
 use crate::model::{MailboxKind, MessageAttachment, MessageContent, MessageContentPart};
+use crate::mouse::{Click, Clicks};
 use crate::ui;
 
 /// Terminal geometry every snapshot is taken at: wide enough for the message
@@ -83,6 +87,54 @@ fn assert_on_screen(app: &TestApp, needle: &str) {
         "{needle:?} is not on screen:\n{}",
         app.buffer_lines().join("\n")
     );
+}
+
+// -- Welcome screen --------------------------------------------------------
+
+/// Without an account there is only the way to one, and to the demo.
+#[test]
+fn welcome_screen() {
+    let clicks = Clicks::default();
+    let draw = |width, height, palette| {
+        draw_once(width, height, |frame| {
+            ui::render_welcome(frame, "/home/ada/.elmarc", palette, &clicks);
+        })
+    };
+    for theme in TerminalTheme::ALL {
+        for (name, palette) in [
+            ("welcome", theme.ui_theme()),
+            ("mono_welcome", ui::Theme::Mono),
+        ] {
+            let buffer = draw(WIDTH, HEIGHT, palette);
+            let svg = buffer_to_svg(&buffer, None, CellMetrics::default(), theme);
+            write_svg(name, theme, svg);
+        }
+    }
+
+    // All of it fits the smallest terminal in common use, and the keys along
+    // the bottom can be clicked.
+    let buffer = draw(80, 24, ui::Theme::Dark);
+    let rows: Vec<String> = buffer
+        .content
+        .chunks(80)
+        .map(|row| row.iter().map(|cell| cell.symbol()).collect())
+        .collect();
+    let screen = rows.join("\n");
+    for needle in ["/home/ada/.elmarc", "backend = \"gmail\"", "#running"] {
+        assert!(screen.contains(needle), "{needle:?} is missing:\n{screen}");
+    }
+    let row = rows.iter().position(|row| row.contains("q:Quit")).unwrap();
+    let before = rows[row].split("q:Quit").next().unwrap();
+    let column = before.chars().count() as u16;
+    assert!(matches!(
+        clicks.at((column, row as u16).into()),
+        Some(Click::Key(key)) if key.code == KeyCode::Char('q')
+    ));
+
+    // Too small for anything, but not a reason to panic.
+    for (width, height) in [(1, 1), (10, 3), (30, 8)] {
+        draw(width, height, ui::Theme::Dark);
+    }
 }
 
 // -- Message list ----------------------------------------------------------

@@ -87,9 +87,9 @@ MimeType=x-scheme-handler/mailto;
 `email`. A key Elma does not know is an error, which names the key and where it
 is.
 
-If no configuration is found the client falls back to the mock backend so you
-can continue exploring the UI without network access. New mock messages arrive
-every few seconds to keep the inbox active.
+As long as no account is configured, Elma starts with a screen that says how to
+add one and offers the demo mailbox. That one needs no network access, and new
+mock messages arrive every few seconds to keep the inbox active.
 
 A file with a password or token in it should be yours alone to read
 (`chmod 600 ~/.elmarc`). On Unix, Elma warns at startup if the group or others

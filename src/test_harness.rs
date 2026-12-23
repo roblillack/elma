@@ -391,6 +391,18 @@ impl TestApp {
     }
 }
 
+/// What `render` draws on a `width`x`height` terminal, for a screen that is not
+/// part of the [`App`].
+pub(crate) fn draw_once(
+    width: u16,
+    height: u16,
+    render: impl FnOnce(&mut ratatui::Frame<'_>),
+) -> Buffer {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("test terminal");
+    terminal.draw(render).expect("draw frame");
+    terminal.backend().buffer().clone()
+}
+
 /// An account for [`TestApp::new`].
 pub(crate) fn account(name: &str, backend: FixtureBackend) -> AccountDescriptor {
     AccountDescriptor::new(name, Arc::new(backend))

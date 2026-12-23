@@ -16,6 +16,7 @@ mod test_harness;
 mod ui;
 mod unsubscribe;
 mod viewer;
+mod welcome;
 
 use crate::action_bar::Flash;
 use crate::app::{AccountDescriptor, App, PlainTextLists};
@@ -28,9 +29,11 @@ use crate::backend::{
     unavailable::UnavailableBackend,
     web::WebAddress,
 };
-use crate::terminal::ThemePreference;
+use crate::mouse::{Click, Clicks};
+use crate::terminal::{Screen, ThemePreference};
+use crate::welcome::Choice;
 use anyhow::{Context, Result, anyhow};
-use crossterm::event::{self, Event};
+use crossterm::event::{self, Event, MouseButton, MouseEventKind};
 use mailto::Mailto;
 use serde::Deserialize;
 use std::{
@@ -128,14 +131,35 @@ fn main() -> Result<()> {
         .and_then(|config| config.mouse)
         .unwrap_or(true);
 
+    let configured = if demo_mode {
+        None
+    } else {
+        accounts_from_config(config)?
+    };
     // The demo mailbox has nobody in it worth remembering.
-    let remember_recipients = !demo_mode && config.is_some();
-
+    let remember_recipients = configured.is_some();
+    let mut screen = None;
     let Accounts {
         accounts,
         first_usable,
         problems,
-    } = load_accounts(demo_mode, config, &config_file)?;
+    } = match configured {
+        Some(accounts) => accounts,
+        None => {
+            if !demo_mode {
+                let (mut terminal, theme) =
+                    terminal::init(theme, mouse).context("failed to set up terminal")?;
+                let config_path = config_file.to_string();
+                if welcome(&mut terminal, theme, &config_path)? == Choice::Quit {
+                    drop(terminal);
+                    println!("{}", welcome::plain_text(&config_path));
+                    return Ok(());
+                }
+                screen = Some((terminal, theme));
+            }
+            Accounts::demo()
+        }
+    };
     for problem in &problems {
         eprintln!("Warning: {problem}");
     }
@@ -158,7 +182,11 @@ fn main() -> Result<()> {
     if let Some(NewMessage { mail, attachments }) = compose {
         app.compose_message(mail, attachments)?;
     }
-    run(&mut app, theme, mouse).context("failed while running application loop")
+    let screen = match screen {
+        Some(screen) => screen,
+        None => terminal::init(theme, mouse).context("failed to set up terminal")?,
+    };
+    run(&mut app, screen).context("failed while running application loop")
 }
 
 /// What the command line asks for.
@@ -257,9 +285,31 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Invocation> {
     Ok(Invocation::Run(options))
 }
 
-fn run(app: &mut App, theme_preference: ThemePreference, mouse: bool) -> Result<()> {
-    let (mut terminal, theme) =
-        terminal::init(theme_preference, mouse).context("failed to set up terminal")?;
+/// Say how to configure an account, and wait for the user to decide what to do
+/// without one.
+fn welcome(terminal: &mut Screen, theme: ui::Theme, config_path: &str) -> Result<Choice> {
+    let clicks = Clicks::default();
+    loop {
+        terminal
+            .draw(|frame| ui::render_welcome(frame, config_path, theme, &clicks))
+            .context("failed to render frame")?;
+        let key = match event::read().context("failed to read event")? {
+            Event::Key(key) => key,
+            Event::Mouse(event) if event.kind == MouseEventKind::Down(MouseButton::Left) => {
+                match clicks.at((event.column, event.row).into()) {
+                    Some(Click::Key(key)) => key,
+                    _ => continue,
+                }
+            }
+            _ => continue,
+        };
+        if let Some(choice) = Choice::from_key(&key) {
+            return Ok(choice);
+        }
+    }
+}
+
+fn run(app: &mut App, (mut terminal, theme): (Screen, ui::Theme)) -> Result<()> {
     loop {
         app.poll_backend_events();
 
@@ -309,7 +359,7 @@ USAGE:
 
 OPTIONS:
     -D, --demo             Show a built-in demo mailbox instead of the configured
-                           accounts (also shown if none are configured)
+                           accounts
         --no-color         Draw without colour, in bold and reverse video only
                            (also honours the NO_COLOR environment variable)
     -L, --login [ACCOUNT]  Sign in to a JMAP account in the browser and
@@ -347,32 +397,6 @@ impl Accounts {
             )],
             first_usable: 0,
             problems: Vec::new(),
-        }
-    }
-}
-
-fn load_accounts(
-    demo_mode: bool,
-    config: Option<Config>,
-    config_file: &ConfigFile,
-) -> Result<Accounts> {
-    if demo_mode {
-        return Ok(Accounts::demo());
-    }
-
-    match accounts_from_config(config)? {
-        Some(accounts) if !accounts.accounts.is_empty() => Ok(accounts),
-        Some(_) => {
-            eprintln!(
-                "No accounts configured; falling back to demo backend (use --demo to hide this message)."
-            );
-            Ok(Accounts::demo())
-        }
-        None => {
-            eprintln!(
-                "No configuration file at {config_file}; using demo backend (use --demo to hide this message)."
-            );
-            Ok(Accounts::demo())
         }
     }
 }
@@ -475,6 +499,8 @@ impl std::fmt::Display for ConfigFile {
 /// One that is not configured properly keeps none of the others from being
 /// used: it is listed with them and says what is wrong when opened.  Only when
 /// there is no other is that an error.
+///
+/// `None` if there is no account at all.
 fn accounts_from_config(config: Option<Config>) -> Result<Option<Accounts>> {
     let Some(config) = config else {
         return Ok(None);
@@ -503,7 +529,10 @@ fn accounts_from_config(config: Option<Config>) -> Result<Option<Accounts>> {
         }
     }
 
-    if first_usable.is_none() && !errors.is_empty() {
+    if accounts.is_empty() {
+        return Ok(None);
+    }
+    if first_usable.is_none() {
         return Err(if errors.len() == 1 {
             errors.remove(0)
         } else {
@@ -1581,6 +1610,24 @@ mod tests {
             error.to_string(),
             "accounts[0].password missing for Gmail backend"
         );
+    }
+
+    /// Which is what brings up the welcome screen.
+    #[test]
+    fn a_configuration_does_not_have_to_have_an_account() {
+        assert!(accounts_from_config(None).unwrap().is_none());
+        for source in ["", "theme = \"dark\"", "accounts = []"] {
+            let config = toml::from_str(source).expect("configuration should parse");
+            let accounts = accounts_from_config(Some(config)).unwrap();
+            assert!(accounts.is_none(), "{source}");
+        }
+    }
+
+    #[test]
+    fn the_example_of_the_welcome_screen_is_an_account() {
+        let loaded = accounts(welcome::EXAMPLE).expect("the example is valid");
+        assert_eq!(loaded.accounts.len(), 1);
+        assert_eq!(loaded.problems, [""; 0]);
     }
 
     #[test]
