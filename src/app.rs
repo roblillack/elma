@@ -12,7 +12,7 @@ use crate::calendar::{self, Invitation};
 use crate::clock;
 use crate::contacts::{self, AddressBook, Contact};
 use crate::help::{HelpScreen, HelpTopic};
-use crate::mailto::percent_decode;
+use crate::mailto::{Mailto, percent_decode};
 use crate::model::{
     Action, ActionType, MailboxKind, Message, MessageAttachment, MessageContent,
     MessageContentPart, MessageId, MessageStatus, SecurityInfo, format_size, padded_sender,
@@ -4922,6 +4922,37 @@ impl App {
         self.compose = Some(self.new_compose());
         self.message_view = None;
         self.mailbox.status_line = Some("Compose mode active.".to_string());
+    }
+
+    /// Open a message with what `mail` says filled in, and `attachments`.
+    /// Sending it is up to the user.
+    pub(crate) fn compose_message(&mut self, mail: Mailto, attachments: Vec<String>) -> Result<()> {
+        self.open_compose();
+        let Some(compose) = self.compose.as_mut() else {
+            return Ok(());
+        };
+        for (field, text) in [
+            (ComposeField::To, mail.to.join(", ")),
+            (ComposeField::Cc, mail.cc.join(", ")),
+            (ComposeField::Bcc, mail.bcc.join(", ")),
+            (ComposeField::Subject, mail.subject),
+        ] {
+            compose.set_field_text(field, text);
+        }
+        if !mail.body.is_empty() {
+            compose.set_body(Document::new().with_paragraphs(draft_paragraphs(&mail.body)));
+        }
+        compose.focus = if compose.to.value.is_empty() {
+            ComposeFocus::Field(ComposeField::To)
+        } else if compose.subject.value.is_empty() {
+            ComposeFocus::Field(ComposeField::Subject)
+        } else {
+            ComposeFocus::Body
+        };
+        if attachments.is_empty() {
+            return Ok(());
+        }
+        self.attach_paths(attachments)
     }
 
     /// Drop a pending load whose result would open the compose view.
@@ -11342,6 +11373,33 @@ mod tests {
             pump_until(&mut app, "the send to finish", |app| app.compose.is_none());
         }
         assert_eq!(backend.sent.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn a_message_started_outside_is_filled_in_and_not_sent() {
+        let folder = tempfile::tempdir().expect("a folder");
+        let file = folder.path().join("notes.txt");
+        fs::write(&file, "notes").expect("written");
+        let mut app = test_app(vec![]);
+        app.compose_message(
+            Mailto {
+                to: vec!["ada@example.com".to_string(), "bob@example.com".to_string()],
+                subject: "Hello".to_string(),
+                body: "First\n\nSecond".to_string(),
+                ..Mailto::default()
+            },
+            vec![file.to_str().expect("a path").to_string()],
+        )
+        .expect("a message");
+
+        let compose = app.compose.as_ref().expect("compose is open");
+        assert!(matches!(compose.focus, ComposeFocus::Body));
+        let message = compose.to_outgoing().expect("a message");
+        assert_eq!(message.to, ["ada@example.com", "bob@example.com"]);
+        assert_eq!(message.subject, "Hello");
+        assert_eq!(message.text_body.trim_end(), "First\n\nSecond");
+        assert_eq!(message.attachments.len(), 1);
+        assert!(app.outgoing.is_none());
     }
 
     #[test]
