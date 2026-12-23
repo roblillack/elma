@@ -15,6 +15,7 @@ use crate::calendar::{Answer, Invitation};
 use crate::clock;
 use crate::help::HelpTopic;
 use crate::model::{MailboxKind, MessageAttachment, SecurityInfo, SecurityLevel, format_size};
+use crate::mouse::{Click, Clicks};
 use crate::viewer;
 use ratatui::{
     Frame,
@@ -72,6 +73,20 @@ fn text_field_view(value: &str, cursor: usize, width: u16) -> (&str, u16) {
     (&value[start..end], before as u16)
 }
 
+/// The first character of `value` that [`text_field_view`] shows.
+fn text_field_start(value: &str, cursor: usize, width: u16) -> usize {
+    let (visible, before) = text_field_view(value, cursor, width);
+    let mut columns = 0;
+    let shown = visible
+        .chars()
+        .take_while(|ch| {
+            columns += ch.width().unwrap_or(0);
+            columns <= usize::from(before)
+        })
+        .count();
+    cursor.saturating_sub(shown)
+}
+
 /// Render the entire UI based on the currently active view.
 ///
 /// `theme` says what the terminal puts behind the frame, which is what decides
@@ -79,13 +94,15 @@ fn text_field_view(value: &str, cursor: usize, width: u16) -> (&str, u16) {
 pub fn render(frame: &mut Frame<'_>, app: &mut App, theme: Theme) {
     // A shortcut menu is drawn last and takes the next key, so whatever it is
     // drawn over steps back.
+    let clicks = app.clicks().clone();
+    clicks.clear();
     let menu_open = app.shortcut_menu().is_some() || app.help_screen().is_some();
 
     if app.compose_state().is_some() {
         render_inbox(frame, app, theme);
         render_compose(frame, app, theme, menu_open);
         if let Some(menu) = app.shortcut_menu() {
-            render_shortcut_menu(frame, menu, theme.focused());
+            render_shortcut_menu(frame, menu, theme.focused(), &clicks);
         }
         render_help(frame, app, theme.focused());
         render_passphrase_prompt(frame, app, theme);
@@ -99,15 +116,15 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App, theme: Theme) {
     }
 
     if let Some(menu) = app.shortcut_menu() {
-        render_shortcut_menu(frame, menu, theme.focused());
+        render_shortcut_menu(frame, menu, theme.focused(), &clicks);
     }
 
     if let Some(menu) = app.action_menu() {
-        render_action_menu(frame, menu, theme.focused());
+        render_action_menu(frame, menu, theme.focused(), &clicks);
     }
 
     if let Some(picker) = app.folder_picker()
-        && let Some((x, y)) = render_folder_picker(frame, picker, theme.focused())
+        && let Some((x, y)) = render_folder_picker(frame, picker, theme.focused(), &clicks)
     {
         frame.set_cursor_position((x, y));
     }
@@ -115,8 +132,14 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App, theme: Theme) {
     if let Some(dialog) = app.save_attachment_dialog() {
         let attachments = app.save_attachment_attachments();
         let question = app.confirmation_prompt();
-        let cursor =
-            render_save_attachment_dialog(frame, dialog, attachments, question, theme.focused());
+        let cursor = render_save_attachment_dialog(
+            frame,
+            dialog,
+            attachments,
+            question,
+            theme.focused(),
+            &clicks,
+        );
         if let Some((x, y)) = cursor {
             frame.set_cursor_position((x, y));
         }
@@ -128,9 +151,11 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App, theme: Theme) {
 
 /// List the keys of the current view, over that view.
 fn render_help(frame: &mut Frame<'_>, app: &mut App, surface: Surface) {
+    let clicks = app.clicks().clone();
     let Some(help) = app.help_screen_mut() else {
         return;
     };
+    const HINTS: [(&str, &str); 2] = [("Up/Down", "Scroll"), ("Esc", "Close")];
     let lines = help_lines(help.topic(), surface);
 
     let area = frame.area();
@@ -153,9 +178,12 @@ fn render_help(frame: &mut Frame<'_>, app: &mut App, surface: Surface) {
         .border_style(surface.border_style())
         .border_type(surface.border_type())
         .title_top(surface.title(help.topic().title()))
-        .title_bottom(surface.key_hints(&[("Up/Down", "Scroll"), ("Esc", "Close")]))
+        .title_bottom(surface.key_hints(&HINTS))
         .padding(Padding::horizontal(1));
     let inner = block.inner(popup);
+    clicks.add(area, Click::Dismiss);
+    clicks.add(popup, Click::Nothing);
+    clicks.add_hints(popup, &HINTS);
     help.set_extent(lines.len(), inner.height as usize);
     let scroll = u16::try_from(help.scroll()).unwrap_or(u16::MAX);
 
@@ -293,9 +321,13 @@ fn render_action_bar(
     text: String,
     indicator: Option<(String, ProgressMode)>,
     theme: Theme,
+    clicks: Option<&Clicks>,
 ) {
     if area.width == 0 {
         return;
+    }
+    if let Some(clicks) = clicks {
+        clicks.add_action_bar(area, &text);
     }
 
     if let Some((indicator, mode)) = indicator {
@@ -326,6 +358,9 @@ fn render_action_bar(
             .style(indicator_style)
             .block(Block::default().style(indicator_block_style));
         frame.render_widget(indicator_widget, segments[1]);
+        if let Some(clicks) = clicks {
+            clicks.add(segments[1], Click::Nothing);
+        }
     } else {
         let action_bar = Paragraph::new(text)
             .style(theme.bar_style())
@@ -364,6 +399,8 @@ fn render_inbox(frame: &mut Frame<'_>, app: &mut App, theme: Theme) {
         app.inbox_action_bar(),
         app.commit_indicator(),
         theme,
+        // Its keys are text while there is a query to type.
+        (!search_focused).then(|| app.clicks()),
     );
 
     let message_area = layout[1];
@@ -593,6 +630,10 @@ fn render_search_popup(frame: &mut Frame<'_>, area: Rect, app: &App, surface: Su
     let y = area.y + margin_top;
     let popup_area = Rect::new(x, y, width, height);
 
+    const HINTS: [(&str, &str); 2] = [("/", "Change"), ("Esc", "Clear")];
+    app.clicks().add(popup_area, Click::Nothing);
+    app.clicks().add_hints(popup_area, &HINTS);
+
     let popup_style = surface.style();
     let text_style = surface.text_style();
 
@@ -602,7 +643,7 @@ fn render_search_popup(frame: &mut Frame<'_>, area: Rect, app: &App, surface: Su
         .border_style(surface.border_style())
         .border_type(surface.border_type())
         .title_top(surface.title("Search"))
-        .title_bottom(surface.key_hints(&[("/", "Change"), ("Esc", "Clear")]))
+        .title_bottom(surface.key_hints(&HINTS))
         .padding(Padding::horizontal(1));
 
     let value_style = text_style.add_modifier(Modifier::BOLD);
@@ -730,6 +771,9 @@ fn render_compose(frame: &mut Frame<'_>, app: &mut App, theme: Theme, covered_by
 
     frame.render_widget(Clear, modal_area);
     frame.render_widget(block, modal_area);
+    let clicks = app.clicks().clone();
+    clicks.add(frame_area, Click::Nothing);
+    clicks.add_hints(modal_area, &keys);
 
     if inner.width == 0 || inner.height == 0 {
         return;
@@ -806,30 +850,40 @@ fn render_compose(frame: &mut Frame<'_>, app: &mut App, theme: Theme, covered_by
             (field_rows[2], "Bcc", ComposeField::Bcc),
             (field_rows[3], "Subject", ComposeField::Subject),
         ] {
+            let (value, cursor) = state.field_data(field);
+            let left = area.x + label.width() as u16 + 2;
+            let view_cursor = if state.is_field_focused(field) {
+                cursor
+            } else {
+                0
+            };
+            let first = text_field_start(value, view_cursor, area.right().saturating_sub(left));
+            clicks.add(area, Click::Field { field, left, first });
             if cursor_pos.is_none() {
                 cursor_pos = render_compose_field(frame, area, state, label, field, surface);
             } else {
                 render_compose_field(frame, area, state, label, field, surface);
             }
         }
-        render_compose_security(frame, field_rows[4], state, surface);
+        render_compose_security(frame, field_rows[4], state, surface, &clicks);
     }
 
     if attachments_height > 0 {
         let state = app.compose_state().expect("compose state should exist");
-        render_compose_attachments(frame, layout[1], state, surface);
+        render_compose_attachments(frame, layout[1], state, surface, &clicks);
     }
 
     render_compose_body(frame, layout[2], app, surface);
+    clicks.add(layout[2], Click::ComposeText);
 
     {
         let state = app.compose_state().expect("compose state should exist");
-        render_compose_buttons(frame, layout[3], state, busy, surface);
+        render_compose_buttons(frame, layout[3], state, busy, surface, &clicks);
     }
 
     if !covered && !busy {
         let state = app.compose_state().expect("compose state should exist");
-        render_suggestions(frame, field_rows.as_ref(), inner, state, surface);
+        render_suggestions(frame, field_rows.as_ref(), inner, state, surface, &clicks);
     }
 
     let status = Paragraph::new(status_lines.into_iter().map(Line::from).collect::<Vec<_>>())
@@ -846,7 +900,7 @@ fn render_compose(frame: &mut Frame<'_>, app: &mut App, theme: Theme, covered_by
         .and_then(|state| state.attachment_prompt().map(|(v, c)| (v.to_string(), c)))
     {
         let prompt_cursor =
-            render_attachment_prompt(frame, modal_area, &prompt.0, prompt.1, theme.focused());
+            render_attachment_prompt(frame, modal_area, &prompt, theme.focused(), &clicks);
         if let Some(pos) = prompt_cursor {
             cursor_pos = Some(pos);
         }
@@ -856,7 +910,9 @@ fn render_compose(frame: &mut Frame<'_>, app: &mut App, theme: Theme, covered_by
         .compose_state()
         .and_then(|state| state.large_attachment_question())
     {
-        render_large_attachment_prompt(frame, modal_area, &name, size, projected, theme.focused());
+        let sizes = (size, projected);
+        let surface = theme.focused();
+        render_large_attachment_prompt(frame, modal_area, &name, sizes, surface, &clicks);
         // The question owns the view until it is answered; nothing underneath
         // it takes typing, so nothing underneath it shows a caret.
         cursor_pos = None;
@@ -876,6 +932,7 @@ fn render_compose_attachments(
     area: Rect,
     state: &ComposeState,
     surface: Surface,
+    clicks: &Clicks,
 ) {
     if area.height == 0 || area.width == 0 {
         return;
@@ -950,6 +1007,7 @@ fn render_compose_attachments(
         let line = Line::from(Span::styled(text, row_style));
         let paragraph = Paragraph::new(line).style(surface.style());
         frame.render_widget(paragraph, *area);
+        clicks.add(*area, Click::Attachment(attachment_idx));
     }
 
     if total == 0 {
@@ -964,10 +1022,11 @@ fn render_compose_attachments(
 fn render_attachment_prompt(
     frame: &mut Frame<'_>,
     modal_area: Rect,
-    value: &str,
-    cursor: usize,
+    (value, cursor): &(String, usize),
     surface: Surface,
+    clicks: &Clicks,
 ) -> Option<(u16, u16)> {
+    const HINTS: [(&str, &str); 2] = [("Enter", "Attach"), ("Esc", "Cancel")];
     let min_width: u16 = 50;
     let width = modal_area
         .width
@@ -992,8 +1051,10 @@ fn render_attachment_prompt(
         .border_style(surface.border_style())
         .border_type(surface.border_type())
         .title_top(surface.title("Attach file"))
-        .title_bottom(surface.key_hints(&[("Enter", "Attach"), ("Esc", "Cancel")]));
+        .title_bottom(surface.key_hints(&HINTS));
     let inner = block.inner(area);
+    clicks.add(modal_area, Click::Nothing);
+    clicks.add_hints(area, &HINTS);
 
     frame.render_widget(Clear, area);
     frame.render_widget(block, area);
@@ -1005,7 +1066,7 @@ fn render_attachment_prompt(
     let label = "Path: ";
     let label_width = label.width() as u16;
     let (visible, cursor_col) =
-        text_field_view(value, cursor, inner.width.saturating_sub(label_width));
+        text_field_view(value, *cursor, inner.width.saturating_sub(label_width));
 
     let line = Line::from(vec![
         Span::styled(label, surface.label_style()),
@@ -1030,10 +1091,11 @@ fn render_large_attachment_prompt(
     frame: &mut Frame<'_>,
     modal_area: Rect,
     name: &str,
-    size: usize,
-    projected: usize,
+    (size, projected): (usize, usize),
     surface: Surface,
+    clicks: &Clicks,
 ) {
+    const HINTS: [(&str, &str); 2] = [("Enter/y", "Attach"), ("Esc/n", "Skip")];
     let min_width: u16 = 50;
     let width = modal_area
         .width
@@ -1062,8 +1124,10 @@ fn render_large_attachment_prompt(
         .border_style(surface.warning_style())
         .border_type(surface.border_type())
         .title_top(surface.title("Large attachment"))
-        .title_bottom(surface.key_hints(&[("Enter/y", "Attach"), ("Esc/n", "Skip")]));
+        .title_bottom(surface.key_hints(&HINTS));
     let inner = block.inner(area);
+    clicks.add(modal_area, Click::Nothing);
+    clicks.add_hints(area, &HINTS);
 
     frame.render_widget(Clear, area);
     frame.render_widget(block, area);
@@ -1092,6 +1156,7 @@ fn render_suggestions(
     dialog: Rect,
     state: &ComposeState,
     surface: Surface,
+    clicks: &Clicks,
 ) {
     let (suggestions, selected) = state.suggestions();
     let field = [
@@ -1117,6 +1182,9 @@ fn render_suggestions(
     .intersection(dialog);
     if area.is_empty() {
         return;
+    }
+    for (index, row) in area.rows().enumerate() {
+        clicks.add(row, Click::Suggestion(index));
     }
 
     let lines: Vec<_> = suggestions
@@ -1202,6 +1270,7 @@ fn render_compose_security(
     area: Rect,
     state: &ComposeState,
     surface: Surface,
+    clicks: &Clicks,
 ) {
     let Some(choice) = state.pgp() else {
         return;
@@ -1230,7 +1299,11 @@ fn render_compose_security(
         } else {
             surface.text_style()
         };
-        spans.push(Span::styled(format!("[{mark}] {label}"), style));
+        let left = area.x + spans.iter().map(Span::width).sum::<usize>() as u16;
+        let text = format!("[{mark}] {label}");
+        let switch = Rect::new(left, area.y, text.width() as u16, 1);
+        clicks.add(switch.intersection(area), Click::Security(toggle));
+        spans.push(Span::styled(text, style));
     }
 
     let paragraph = Paragraph::new(Line::from(spans)).style(surface.style());
@@ -1337,6 +1410,7 @@ fn render_compose_buttons(
     state: &ComposeState,
     disabled: bool,
     surface: Surface,
+    clicks: &Clicks,
 ) {
     if area.height == 0 || area.width == 0 {
         return;
@@ -1367,7 +1441,21 @@ fn render_compose_buttons(
         }
     }
 
-    let paragraph = Paragraph::new(Line::from(spans))
+    let line = Line::from(spans);
+    if !disabled {
+        // Every other span is a button, and the line is centered.
+        let mut left = area.x + (area.width.saturating_sub(line.width() as u16)) / 2;
+        for (index, span) in line.spans.iter().enumerate() {
+            let width = span.width() as u16;
+            if index % 2 == 0 {
+                let button = Rect::new(left, area.y, width, 1).intersection(area);
+                clicks.add(button, Click::Button(buttons[index / 2].0));
+            }
+            left += width;
+        }
+    }
+
+    let paragraph = Paragraph::new(line)
         .style(surface.style())
         .alignment(Alignment::Center);
 
@@ -1397,6 +1485,7 @@ fn render_message(frame: &mut Frame<'_>, app: &mut App, theme: Theme) {
         action_bar_text,
         app.commit_indicator(),
         theme,
+        Some(app.clicks()),
     );
 
     // Asked in the attachment dialog itself, if that is open.
@@ -1415,6 +1504,7 @@ fn render_message(frame: &mut Frame<'_>, app: &mut App, theme: Theme) {
         .style(theme.bar_style())
         .block(Block::default());
     frame.render_widget(info_bar, layout[2]);
+    app.clicks().add(layout[1], Click::MessageText);
 
     if let Some(view) = app.message_view_mut() {
         render_message_body(frame, view, layout[1], theme);
@@ -1449,6 +1539,9 @@ fn render_message_table(frame: &mut Frame<'_>, app: &mut App, area: Rect, theme:
     }
 
     app.set_inbox_viewport(top, height);
+    for (index, row) in (top..total).zip(area.rows()) {
+        app.clicks().add(row, Click::Message(index));
+    }
 
     let now = clock::now_utc();
     let widths = [
@@ -1739,7 +1832,12 @@ fn text_width(value: &str) -> usize {
     value.chars().count()
 }
 
-fn render_shortcut_menu(frame: &mut Frame<'_>, menu: &ShortcutMenu, surface: Surface) {
+fn render_shortcut_menu(
+    frame: &mut Frame<'_>,
+    menu: &ShortcutMenu,
+    surface: Surface,
+    clicks: &Clicks,
+) {
     let title = surface.title(menu.title());
 
     let mut lines = Vec::new();
@@ -1786,6 +1884,11 @@ fn render_shortcut_menu(frame: &mut Frame<'_>, menu: &ShortcutMenu, surface: Sur
         .border_style(surface.border_style())
         .border_type(surface.border_type())
         .title_top(title);
+    clicks.add(frame_area, Click::Dismiss);
+    clicks.add(area, Click::Nothing);
+    for (entry, row) in menu.entries().zip(block.inner(area).rows()) {
+        clicks.add_key(row, &entry.key.to_string());
+    }
 
     frame.render_widget(Clear, area);
     let paragraph = Paragraph::new(lines)
@@ -1801,7 +1904,8 @@ const FOLDER_PICKER_ROWS: usize = 12;
 
 /// Draw the folder picker in the middle of the screen, returning where the
 /// cursor goes in its query field.
-fn render_action_menu(frame: &mut Frame<'_>, menu: &ActionMenu, surface: Surface) {
+fn render_action_menu(frame: &mut Frame<'_>, menu: &ActionMenu, surface: Surface, clicks: &Clicks) {
+    const HINTS: [(&str, &str); 2] = [("Enter", "Do it"), ("Esc", "Close")];
     let items = menu.items();
     let keys: Vec<String> = items.iter().map(ActionItem::key_name).collect();
     let key_width = keys.iter().map(|key| key.width()).max().unwrap_or(0);
@@ -1829,9 +1933,15 @@ fn render_action_menu(frame: &mut Frame<'_>, menu: &ActionMenu, surface: Surface
         .border_style(surface.border_style())
         .border_type(surface.border_type())
         .title_top(surface.title("Message"))
-        .title_bottom(surface.key_hints(&[("Enter", "Do it"), ("Esc", "Close")]));
+        .title_bottom(surface.key_hints(&HINTS));
     let rows = usize::from(block.inner(area).height);
     let top = (menu.selected() + 1).saturating_sub(rows);
+    clicks.add(screen, Click::Dismiss);
+    clicks.add(area, Click::Nothing);
+    clicks.add_hints(area, &HINTS);
+    for (index, row) in (top..items.len()).zip(block.inner(area).rows()) {
+        clicks.add(row, Click::Action(index));
+    }
 
     let lines: Vec<Line> = items
         .iter()
@@ -1859,6 +1969,7 @@ fn render_folder_picker(
     frame: &mut Frame<'_>,
     picker: &FolderPicker,
     surface: Surface,
+    clicks: &Clicks,
 ) -> Option<(u16, u16)> {
     let frame_area = frame.area();
     // Sized by the whole list, not by what matches, so the box holds still
@@ -1880,13 +1991,17 @@ fn render_folder_picker(
         FolderPurpose::Open => ("Go to folder", "Open"),
         FolderPurpose::Move => ("Move to folder", "Move"),
     };
+    let hints = [("Up/Down", "Pick"), ("Enter", verb), ("Esc", "Cancel")];
+    clicks.add(frame_area, Click::Dismiss);
+    clicks.add(area, Click::Nothing);
+    clicks.add_hints(area, &hints);
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(surface.border_style())
         .border_type(surface.border_type())
         .style(surface.style())
         .title_top(surface.title(title))
-        .title_bottom(surface.key_hints(&[("Up/Down", "Pick"), ("Enter", verb), ("Esc", "Cancel")]))
+        .title_bottom(surface.key_hints(&hints))
         .padding(Padding::horizontal(1));
     let inner = block.inner(area);
 
@@ -1943,6 +2058,9 @@ fn render_folder_picker(
             let visible_rows = list_area.height.max(1) as usize;
             let selected = picker.selected();
             let start = selected.saturating_sub(visible_rows - 1);
+            for (index, row) in (start..matches.len()).zip(list_area.rows()) {
+                clicks.add(row, Click::Folder(index));
+            }
             for (index, (name, current)) in
                 matches.iter().enumerate().skip(start).take(visible_rows)
             {
@@ -1989,7 +2107,15 @@ fn render_save_attachment_dialog(
     attachments: &[MessageAttachment],
     question: Option<&str>,
     surface: Surface,
+    clicks: &Clicks,
 ) -> Option<(u16, u16)> {
+    const HINTS: [(&str, &str); 5] = [
+        ("Tab", "Switch focus"),
+        ("Up/Down", "Pick"),
+        ("Enter", "Save"),
+        ("o", "Open"),
+        ("Esc", "Close"),
+    ];
     let frame_area = frame.area();
     let width = frame_area.width.min(80).max(30.min(frame_area.width));
     let list_rows = attachments.len().min(10) as u16;
@@ -2014,14 +2140,10 @@ fn render_save_attachment_dialog(
         .border_type(surface.border_type())
         .style(surface.style())
         .title_top(surface.title("Save attachment"))
-        .title_bottom(surface.key_hints(&[
-            ("Tab", "Switch focus"),
-            ("Up/Down", "Pick"),
-            ("Enter", "Save"),
-            ("o", "Open"),
-            ("Esc", "Close"),
-        ]));
+        .title_bottom(surface.key_hints(&HINTS));
     let inner = block.inner(area);
+    clicks.add(frame_area, Click::Nothing);
+    clicks.add_hints(area, &HINTS);
 
     frame.render_widget(Clear, area);
     frame.render_widget(block, area);
@@ -2048,6 +2170,8 @@ fn render_save_attachment_dialog(
         Paragraph::new(Line::from(Span::styled("Folder:", label_style))).style(surface.style()),
         layout[0],
     );
+
+    clicks.add(layout[1], Click::SaveFolder);
 
     let folder_focused = matches!(dialog.focus(), SaveAttachmentFocus::Folder);
     let (folder_value, folder_cursor) = dialog.folder_data();
@@ -2114,6 +2238,7 @@ fn render_save_attachment_dialog(
                 let Some(area) = rows.get(row_idx) else {
                     break;
                 };
+                clicks.add(*area, Click::SaveAttachment(attachment_idx));
                 let attachment = &attachments[attachment_idx];
                 let is_selected = attachment_idx == selected;
                 let row_style = if list_focused && is_selected {
@@ -2696,8 +2821,8 @@ fn pad_to_width(text: &str, width: u16) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        LoadPhase, LoadingState, MailboxKind, Surface, Theme, recipients_line, text_field_view,
-        wrap_words,
+        Clicks, LoadPhase, LoadingState, MailboxKind, Surface, Theme, recipients_line,
+        text_field_view, wrap_words,
     };
 
     #[test]
@@ -2804,7 +2929,13 @@ mod tests {
             terminal
                 .draw(|frame| {
                     let area = frame.area();
-                    super::render_attachment_prompt(frame, area, path, cursor, SURFACE);
+                    super::render_attachment_prompt(
+                        frame,
+                        area,
+                        &(path.to_string(), cursor),
+                        SURFACE,
+                        &Clicks::default(),
+                    );
                 })
                 .expect("draw");
         }
@@ -2827,9 +2958,9 @@ mod tests {
                     frame,
                     area,
                     "holiday.mov",
-                    24_000_000,
-                    33_000_000,
+                    (24_000_000, 33_000_000),
                     SURFACE,
+                    &Clicks::default(),
                 );
             })
             .expect("draw");
@@ -2864,9 +2995,9 @@ mod tests {
                         frame,
                         area,
                         "holiday.mov",
-                        24_000_000,
-                        33_000_000,
+                        (24_000_000, 33_000_000),
                         SURFACE,
+                        &Clicks::default(),
                     );
                 })
                 .expect("draw");

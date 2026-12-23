@@ -33,6 +33,7 @@ use crossterm::{
 };
 use ratatui::{Terminal, prelude::CrosstermBackend};
 
+use crate::mouse::{CaptureMouse, ReleaseMouse};
 use crate::ui::Theme;
 
 /// How long the terminal has to answer the background query.  Long enough for
@@ -125,7 +126,7 @@ pub fn no_colour_in_env() -> bool {
 ///
 /// The terminal is back to normal once the [`Screen`] is gone, however that
 /// comes about, and before a panic is reported.
-pub fn init(preference: ThemePreference) -> Result<(Screen, Theme)> {
+pub fn init(preference: ThemePreference, mouse: bool) -> Result<(Screen, Theme)> {
     install_panic_hook();
     let modes = Modes::enter()?;
 
@@ -137,6 +138,9 @@ pub fn init(preference: ThemePreference) -> Result<(Screen, Theme)> {
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)
         .context("failed to enter alternate screen")?;
+    if mouse {
+        execute!(stdout, CaptureMouse).context("failed to turn on the mouse")?;
+    }
     let backend = CrosstermBackend::new(stdout);
     let terminal = Terminal::new(backend).context("failed to create terminal instance")?;
     Ok((
@@ -178,7 +182,7 @@ static TAKEN: AtomicBool = AtomicBool::new(false);
 /// gone with it.
 static HELD_BACK: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-/// Raw mode, the alternate screen and bracketed paste, until dropped.
+/// Raw mode, the alternate screen, bracketed paste and the mouse, until dropped.
 struct Modes;
 
 impl Modes {
@@ -205,6 +209,8 @@ fn restore() {
         return;
     }
     let _ = disable_raw_mode();
+    // On its own, as it may fail if the mouse was never captured.
+    let _ = execute!(io::stdout(), ReleaseMouse);
     let _ = leave_screen(&mut io::stdout());
 
     let held_back = std::mem::take(&mut *HELD_BACK.lock().unwrap_or_else(|err| err.into_inner()));
