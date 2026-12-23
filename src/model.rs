@@ -6,6 +6,8 @@ pub type MessageId = u64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MessageStatus {
+    /// Scheduled to be moved to a folder.
+    Moved,
     Read,
     New,
     Deleted,
@@ -150,6 +152,7 @@ impl Message {
             MessageStatus::New => 'N',
             MessageStatus::Read => ' ',
             MessageStatus::PendingInbox => 'I',
+            MessageStatus::Moved => 'M',
             MessageStatus::Spam => '!',
         };
 
@@ -443,6 +446,12 @@ pub struct MessageContentPart {
 pub enum ActionType {
     Delete,
     Archive,
+    /// Move from the mailbox the message is listed in to another one, which
+    /// has no action of its own.
+    MoveToFolder {
+        from: MailboxKind,
+        to: MailboxKind,
+    },
     MoveToInboxUnread,
     MoveToInboxRead,
     MarkAsStarred,
@@ -522,6 +531,7 @@ impl fmt::Display for MessageStatus {
             MessageStatus::Deleted => "Deleted",
             MessageStatus::Archived => "Archived",
             MessageStatus::PendingInbox => "Pending inbox",
+            MessageStatus::Moved => "Moved",
             MessageStatus::Spam => "Spam",
         };
         f.write_str(text)

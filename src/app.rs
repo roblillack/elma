@@ -145,6 +145,7 @@ fn merge_backend_update(existing: &mut Message, update: Message) {
         MessageStatus::Deleted
         | MessageStatus::Archived
         | MessageStatus::PendingInbox
+        | MessageStatus::Moved
         | MessageStatus::Spam => {
             existing.status = local_status;
         }
@@ -2488,6 +2489,7 @@ pub(crate) struct FolderPicker {
     selected: usize,
     /// The folder already open, marked as such in the list.
     current: MailboxKind,
+    purpose: FolderPurpose,
     started: Instant,
 }
 
@@ -2498,8 +2500,38 @@ pub(crate) enum FolderListState<'a> {
     Ready,
 }
 
+/// What a folder is picked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FolderPurpose {
+    Open,
+    /// To move the open or selected message there.
+    Move,
+}
+
+impl FolderPurpose {
+    /// Whether `folder` is one to pick for this, with `current` open.
+    ///
+    /// Nothing is moved to where it already is, nor to the folders that list
+    /// what is starred, important, sent or a draft.
+    fn allows(self, folder: MailboxKind, current: MailboxKind) -> bool {
+        self == Self::Open
+            || folder != current
+                && !matches!(
+                    folder,
+                    MailboxKind::Starred
+                        | MailboxKind::Important
+                        | MailboxKind::Sent
+                        | MailboxKind::Drafts
+                )
+    }
+}
+
 impl FolderPicker {
-    fn new(current: MailboxKind, loader: Receiver<Result<Vec<MailboxKind>, String>>) -> Self {
+    fn new(
+        purpose: FolderPurpose,
+        current: MailboxKind,
+        loader: Receiver<Result<Vec<MailboxKind>, String>>,
+    ) -> Self {
         Self {
             query: TextFieldState::default(),
             folders: None,
@@ -2508,8 +2540,13 @@ impl FolderPicker {
             matches: Vec::new(),
             selected: 0,
             current,
+            purpose,
             started: Instant::now(),
         }
+    }
+
+    pub(crate) fn purpose(&self) -> FolderPurpose {
+        self.purpose
     }
 
     /// Take the list once the backend has sent it.
@@ -2524,7 +2561,8 @@ impl FolderPicker {
         };
         self.loader = None;
         match result {
-            Ok(folders) => {
+            Ok(mut folders) => {
+                folders.retain(|folder| self.purpose.allows(*folder, self.current));
                 self.folders = Some(sorted_folders(folders));
                 self.refilter();
             }
@@ -2933,7 +2971,9 @@ impl App {
                     Some(ShortcutAction::SwitchAccount(index)) => {
                         self.begin_navigation(NavigationTarget::Account(index))?;
                     }
-                    Some(ShortcutAction::PickFolder) => self.open_folder_picker(),
+                    Some(ShortcutAction::PickFolder) => {
+                        self.open_folder_picker(FolderPurpose::Open)
+                    }
                     None => {
                         self.current_account_mut().mailbox.status_line =
                             Some(format!("Unknown go to target: {ch}"));
@@ -2956,14 +2996,30 @@ impl App {
 
     /// Put up the [`FolderPicker`] and ask the backend for the folders to go
     /// in it.
-    fn open_folder_picker(&mut self) {
+    /// Pick the folder to move the open or selected message to.
+    fn open_move_picker(&mut self) {
+        if self.message_view.is_none() && self.mailbox.selected.is_none() {
+            return;
+        }
+        if self.target_message().is_none() {
+            self.mailbox.status_line = Some("Message is still loading.".to_string());
+            return;
+        }
+        self.open_folder_picker(FolderPurpose::Move);
+    }
+
+    fn open_folder_picker(&mut self, purpose: FolderPurpose) {
         let backend = Arc::clone(&self.backend);
         let (sender, receiver) = std::sync::mpsc::channel();
         thread::spawn(move || {
             let _ = sender.send(backend.list_folders().map_err(|err| format!("{err:#}")));
         });
-        self.folder_picker = Some(FolderPicker::new(self.current_mailbox, receiver));
-        self.mailbox.status_line = Some("Go to folder: type part of its name.".to_string());
+        self.folder_picker = Some(FolderPicker::new(purpose, self.current_mailbox, receiver));
+        let what = match purpose {
+            FolderPurpose::Open => "Go to folder",
+            FolderPurpose::Move => "Move to folder",
+        };
+        self.mailbox.status_line = Some(format!("{what}: type part of its name."));
     }
 
     fn handle_folder_picker_key(&mut self, key: KeyEvent) -> Result<()> {
@@ -2980,8 +3036,14 @@ impl App {
             }
             KeyCode::Enter => match picker.chosen() {
                 Some(target) => {
+                    let purpose = picker.purpose;
                     self.folder_picker = None;
-                    self.begin_navigation(NavigationTarget::Mailbox(target))?;
+                    match purpose {
+                        FolderPurpose::Open => {
+                            self.begin_navigation(NavigationTarget::Mailbox(target))?;
+                        }
+                        FolderPurpose::Move => self.schedule_move(target),
+                    }
                 }
                 None if picker.folders.is_some() => {
                     self.mailbox.status_line = Some("No folder matches.".to_string());
@@ -4112,7 +4174,7 @@ impl App {
             } else {
                 "Spam"
             };
-        format!("y:{archive} d:{delete} !:{spam}")
+        format!("y:{archive} d:{delete} !:{spam} m:Move")
     }
 
     pub(crate) fn inbox_action_bar(&self) -> String {
@@ -4178,7 +4240,11 @@ impl App {
                 MessageStatus::Spam => {
                     text.push_str(" r:Reply y:Archive d:Delete");
                 }
+                MessageStatus::Moved => {
+                    text.push_str(" r:Reply u:DontMove y:Archive d:Delete");
+                }
             }
+            text.push_str(" m:Move");
 
             if msg.status != MessageStatus::PendingInbox {
                 if matches!(msg.status, MessageStatus::Spam) || in_spam {
@@ -4541,6 +4607,7 @@ impl App {
             KeyCode::Char('a') | KeyCode::Char('A') => self.open_reply(ReplyKind::All)?,
             KeyCode::Char('f') | KeyCode::Char('F') => self.open_forward()?,
             KeyCode::Char('!') => self.schedule_spam(),
+            KeyCode::Char('m' | 'M') => self.open_move_picker(),
             KeyCode::Char('$') => self.commit_actions()?,
             KeyCode::Enter => self.open_selected_entry()?,
             KeyCode::Right => self.open_selected_message()?,
@@ -4579,6 +4646,10 @@ impl App {
             }
             KeyCode::Char('!') => {
                 self.schedule_spam();
+                return Ok(());
+            }
+            KeyCode::Char('m' | 'M') => {
+                self.open_move_picker();
                 return Ok(());
             }
             KeyCode::Char('$') => return self.commit_actions(),
@@ -6578,6 +6649,7 @@ impl App {
             ActionType::Delete
             | ActionType::Archive
             | ActionType::MoveToSpam
+            | ActionType::MoveToFolder { .. }
             | ActionType::MoveToInboxUnread
             | ActionType::MoveToInboxRead => {}
         }
@@ -6662,6 +6734,26 @@ impl App {
         }
     }
 
+    /// Schedule the message to go to `target`, with the action that has a key
+    /// of its own if there is one.
+    fn schedule_move(&mut self, target: MailboxKind) {
+        let from = self.current_mailbox;
+        match target {
+            MailboxKind::Inbox => self.schedule_move_to_inbox(),
+            MailboxKind::Archive => self.schedule_archive(),
+            MailboxKind::Trash => self.schedule_delete(),
+            MailboxKind::Spam => {
+                self.schedule_on_target(ActionType::MoveToSpam, MessageStatus::Spam);
+            }
+            to => {
+                let action_type = ActionType::MoveToFolder { from, to };
+                if self.schedule_on_target(action_type, MessageStatus::Moved) {
+                    self.mailbox.status_line = Some(format!("Will be moved to {to}."));
+                }
+            }
+        }
+    }
+
     fn schedule_move_to_inbox(&mut self) {
         let unread = self
             .target_message()
@@ -6702,17 +6794,17 @@ impl App {
         self.sync_message_view_state();
 
         if self.message_view.is_some() {
-            self.advance_viewer_after_action(status);
+            self.advance_viewer_after_action(action_type);
         } else if let Some(selected) = self.mailbox.selected {
             self.advance_selection_after_action(selected);
         }
         true
     }
 
-    /// Open the message after the one just marked with `status`, the way the
+    /// Open the message after the one just scheduled for `action_type`, the way the
     /// cursor moves on in the list.  Behind the last one there is nowhere to
     /// go, so that one stays and says what is going to happen to it.
-    fn advance_viewer_after_action(&mut self, status: MessageStatus) {
+    fn advance_viewer_after_action(&mut self, action_type: ActionType) {
         let before = self.mailbox.selected;
         if let Err(err) = self.open_adjacent_message(1) {
             self.mailbox.status_line = Some(format!("Failed to open the next message: {err:#}"));
@@ -6720,11 +6812,12 @@ impl App {
         if self.message_loader.is_some() && self.mailbox.selected != before {
             return;
         }
-        let what = match status {
-            MessageStatus::Archived => "archived",
-            MessageStatus::Deleted => "deleted",
-            MessageStatus::Spam => "moved to spam",
-            _ => "moved to the inbox",
+        let what = match action_type {
+            ActionType::Archive => "archived".to_string(),
+            ActionType::Delete => "deleted".to_string(),
+            ActionType::MoveToSpam => "moved to spam".to_string(),
+            ActionType::MoveToFolder { to, .. } => format!("moved to {to}"),
+            _ => "moved to the inbox".to_string(),
         };
         if let Some(view) = self.message_view.as_mut() {
             view.info_line = Some(format!("Scheduled to be {what}. $ commits."));
@@ -6762,7 +6855,10 @@ impl App {
                 self.change_flag(Action::new(action_type, message_id));
                 return;
             }
-            MessageStatus::Deleted | MessageStatus::Archived | MessageStatus::Spam => {
+            MessageStatus::Deleted
+            | MessageStatus::Archived
+            | MessageStatus::Spam
+            | MessageStatus::Moved => {
                 let message_id = msg.id;
                 let current_status = msg.status;
                 let idx = self.mailbox.selected.unwrap();
@@ -12270,7 +12366,7 @@ mod tests {
     fn picker_with(folders: Vec<MailboxKind>) -> FolderPicker {
         let (sender, receiver) = mpsc::channel();
         sender.send(Ok(folders)).unwrap();
-        let mut picker = FolderPicker::new(MailboxKind::Inbox, receiver);
+        let mut picker = FolderPicker::new(FolderPurpose::Open, MailboxKind::Inbox, receiver);
         picker.poll();
         picker
     }
@@ -12343,7 +12439,7 @@ mod tests {
     fn a_folder_list_that_fails_says_why() {
         let (sender, receiver) = mpsc::channel();
         sender.send(Err("server said no".to_string())).unwrap();
-        let mut picker = FolderPicker::new(MailboxKind::Inbox, receiver);
+        let mut picker = FolderPicker::new(FolderPurpose::Open, MailboxKind::Inbox, receiver);
         picker.poll();
 
         assert!(matches!(

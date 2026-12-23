@@ -288,8 +288,13 @@ impl Theme {
         let mut style = match status {
             MessageStatus::New if mono => Style::new().add_modifier(Modifier::BOLD),
             MessageStatus::New => Style::new().fg(Color::Red),
+            MessageStatus::Moved if mono => {
+                Style::new().add_modifier(Modifier::ITALIC | Modifier::UNDERLINED)
+            }
             MessageStatus::Archived if mono => Style::new().add_modifier(Modifier::ITALIC),
-            MessageStatus::Archived => Style::new().fg(ARCHIVED_FG).add_modifier(Modifier::ITALIC),
+            MessageStatus::Archived | MessageStatus::Moved => {
+                Style::new().fg(ARCHIVED_FG).add_modifier(Modifier::ITALIC)
+            }
             MessageStatus::Deleted => {
                 Style::new().add_modifier(Modifier::CROSSED_OUT | Modifier::DIM)
             }
@@ -601,6 +606,7 @@ mod tests {
             MessageStatus::Archived,
             MessageStatus::Deleted,
             MessageStatus::PendingInbox,
+            MessageStatus::Moved,
             MessageStatus::Spam,
         ] {
             styles.push(("row", theme.row_style(status, false)));
@@ -692,6 +698,7 @@ mod tests {
             MessageStatus::Archived,
             MessageStatus::Deleted,
             MessageStatus::PendingInbox,
+            MessageStatus::Moved,
             MessageStatus::Spam,
         ];
 

@@ -33,6 +33,7 @@ use lettre::{
 use mailparse;
 use rustls_platform_verifier::ConfigVerifierExt;
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, HashMap},
     pin::Pin,
     str,
@@ -808,6 +809,23 @@ struct SpecialMailboxes {
     trash: String,
 }
 
+impl SpecialMailboxes {
+    /// The IMAP name of `mailbox`.
+    fn name(&self, mailbox: MailboxKind) -> String {
+        match mailbox {
+            MailboxKind::Inbox => "INBOX".to_string(),
+            MailboxKind::Starred => self.starred.clone(),
+            MailboxKind::Important => self.important.clone(),
+            MailboxKind::Sent => self.sent.clone(),
+            MailboxKind::Drafts => self.drafts.clone(),
+            MailboxKind::Archive => self.archive.clone(),
+            MailboxKind::Spam => self.spam.clone(),
+            MailboxKind::Trash => self.trash.clone(),
+            MailboxKind::Folder(folder) => folder.id.clone(),
+        }
+    }
+}
+
 impl Default for SpecialMailboxes {
     fn default() -> Self {
         Self {
@@ -1503,19 +1521,7 @@ impl GmailInner {
 
     /// Resolve the IMAP mailbox name for `mailbox`.
     async fn mailbox_name(&self, mailbox: MailboxKind) -> Result<String> {
-        let labels = self.labels.lock().await;
-        let name = match mailbox {
-            MailboxKind::Inbox => "INBOX".to_string(),
-            MailboxKind::Starred => labels.starred.clone(),
-            MailboxKind::Important => labels.important.clone(),
-            MailboxKind::Sent => labels.sent.clone(),
-            MailboxKind::Drafts => labels.drafts.clone(),
-            MailboxKind::Archive => labels.archive.clone(),
-            MailboxKind::Spam => labels.spam.clone(),
-            MailboxKind::Trash => labels.trash.clone(),
-            MailboxKind::Folder(folder) => folder.id.clone(),
-        };
-        Ok(name)
+        Ok(self.labels.lock().await.name(mailbox))
     }
 
     /// Select the given mailbox so subsequent fetches operate on the right context.
@@ -2592,7 +2598,7 @@ impl GmailInner {
             match command {
                 ActionCommand::Move(target) => self.move_message(id, &target).await?,
                 ActionCommand::Flags(query) => self.update_flags(id, query).await?,
-                ActionCommand::Labels(query) => self.update_gmail_labels(id, query).await?,
+                ActionCommand::Labels(query) => self.update_gmail_labels(id, &query).await?,
             }
         }
         Ok(())
@@ -2630,11 +2636,13 @@ impl GmailInner {
                     ActionCommand::Move(target) => {
                         bounded(session.uid_mv(uid.to_string(), target)).await
                     }
-                    ActionCommand::Flags(query) | ActionCommand::Labels(query) => {
-                        bounded(
-                            session.run_command_and_check_ok(format!("UID STORE {uid} {query}")),
-                        )
-                        .await
+                    ActionCommand::Flags(query) => {
+                        let command = format!("UID STORE {uid} {query}");
+                        bounded(session.run_command_and_check_ok(command)).await
+                    }
+                    ActionCommand::Labels(query) => {
+                        let command = format!("UID STORE {uid} {query}");
+                        bounded(session.run_command_and_check_ok(command)).await
                     }
                 }
                 .with_context(|| format!("applying the action in {folder_name}"))?;
@@ -3150,7 +3158,7 @@ enum ActionCommand {
     /// `UID STORE` of standard flags.
     Flags(&'static str),
     /// `UID STORE` of Gmail labels.
-    Labels(&'static str),
+    Labels(Cow<'static, str>),
 }
 
 impl ActionCommand {
@@ -3165,6 +3173,7 @@ impl ActionCommand {
             ActionType::Archive => vec![Self::Move(labels.archive.clone())],
             ActionType::Delete => vec![Self::Move(labels.trash.clone())],
             ActionType::MoveToSpam => vec![Self::Move(labels.spam.clone())],
+            ActionType::MoveToFolder { to, .. } => Self::file(labels.name(to), folder),
             ActionType::MoveToInboxUnread => Self::restore("-FLAGS.SILENT (\\Seen)", folder),
             ActionType::MoveToInboxRead => Self::restore("+FLAGS.SILENT (\\Seen)", folder),
             ActionType::MarkAsRead => vec![Self::Flags("+FLAGS.SILENT (\\Seen)")],
@@ -3173,8 +3182,31 @@ impl ActionCommand {
             ActionType::MarkAsUnstarred => vec![Self::Flags("-FLAGS.SILENT (\\Flagged)")],
             ActionType::MarkAsAnswered => vec![Self::Flags("+FLAGS.SILENT (\\Answered)")],
             ActionType::MarkAsForwarded => vec![Self::Flags("+FLAGS.SILENT ($Forwarded)")],
-            ActionType::MarkAsImportant => vec![Self::Labels("+X-GM-LABELS (\\Important)")],
-            ActionType::MarkAsUnimportant => vec![Self::Labels("-X-GM-LABELS (\\Important)")],
+            ActionType::MarkAsImportant => vec![Self::Labels("+X-GM-LABELS (\\Important)".into())],
+            ActionType::MarkAsUnimportant => {
+                vec![Self::Labels("-X-GM-LABELS (\\Important)".into())]
+            }
+        }
+    }
+
+    /// Move a message listed in `folder` to the mailbox `target`.
+    ///
+    /// Where the message only shows up for being starred or sent, say, moving
+    /// it would undo that, and moving it out of All Mail would take all of its
+    /// labels away.  There, it is relabelled instead.
+    fn file(target: String, folder: MailboxKind) -> Vec<Self> {
+        match folder {
+            MailboxKind::Inbox
+            | MailboxKind::Trash
+            | MailboxKind::Spam
+            | MailboxKind::Folder(_) => vec![Self::Move(target)],
+            _ => {
+                let label = target.replace('\\', "\\\\").replace('"', "\\\"");
+                vec![
+                    Self::Labels(format!("+X-GM-LABELS (\"{label}\")").into()),
+                    Self::Labels("-X-GM-LABELS (\\Inbox)".into()),
+                ]
+            }
         }
     }
 
@@ -3189,7 +3221,7 @@ impl ActionCommand {
     fn restore(seen: &'static str, folder: MailboxKind) -> Vec<Self> {
         let back = match folder {
             MailboxKind::Trash | MailboxKind::Spam => Self::Move("INBOX".to_string()),
-            _ => Self::Labels("+X-GM-LABELS (\\Inbox)"),
+            _ => Self::Labels("+X-GM-LABELS (\\Inbox)".into()),
         };
         vec![Self::Flags(seen), back]
     }
@@ -3202,7 +3234,7 @@ fn build_message_from_attrs(
 ) -> Result<Option<StoredMessage>> {
     let mut uid = None;
     let mut envelope = None;
-    let mut flags_raw: Option<&Vec<std::borrow::Cow<'_, str>>> = None;
+    let mut flags_raw: Option<&Vec<Cow<'_, str>>> = None;
     let mut internal_date_str: Option<&str> = None;
     let mut size = 0u32;
     let mut body_structure: Option<&BodyStructure<'_>> = None;
@@ -3503,7 +3535,7 @@ fn parse_internal_date(raw: &str) -> Option<OffsetDateTime> {
     OffsetDateTime::from_unix_timestamp(parsed.timestamp()).ok()
 }
 
-fn decode_header(value: Option<&std::borrow::Cow<'_, [u8]>>, field_name: &str) -> String {
+fn decode_header(value: Option<&Cow<'_, [u8]>>, field_name: &str) -> String {
     let Some(raw) = value else {
         return String::new();
     };
@@ -3888,7 +3920,7 @@ mod tests {
     use super::{fake_server::FakeServer, *};
     use imap_proto::{ContentDisposition, ContentEncoding, ContentType};
     use mailparse::MailHeaderMap;
-    use std::{borrow::Cow, sync::mpsc::Receiver};
+    use std::sync::mpsc::Receiver;
 
     /// Nothing else in the suite opens a TLS connection, so a dependency that
     /// quietly switches on a second rustls crypto provider would otherwise get
@@ -5210,6 +5242,38 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_message_is_filed_without_losing_what_else_is_known_about_it() {
+        let labels = SpecialMailboxes::default();
+        let to = MailboxKind::Folder(Folder::intern("Bills \"old\"", "Bills \"old\""));
+        for from in [
+            MailboxKind::Inbox,
+            MailboxKind::Trash,
+            MailboxKind::Spam,
+            MailboxKind::Folder(Folder::intern("Receipts", "Receipts")),
+        ] {
+            let steps =
+                ActionCommand::for_action(ActionType::MoveToFolder { from, to }, from, &labels);
+            assert!(
+                matches!(&steps[..], [ActionCommand::Move(target)] if target == "Bills \"old\""),
+                "{from}"
+            );
+        }
+        for from in [
+            MailboxKind::Archive,
+            MailboxKind::Starred,
+            MailboxKind::Sent,
+        ] {
+            let steps =
+                ActionCommand::for_action(ActionType::MoveToFolder { from, to }, from, &labels);
+            let [ActionCommand::Labels(add), ActionCommand::Labels(remove)] = &steps[..] else {
+                panic!("{from}: two label changes");
+            };
+            assert_eq!(add, r#"+X-GM-LABELS ("Bills \"old\"")"#);
+            assert_eq!(remove, r"-X-GM-LABELS (\Inbox)");
+        }
+    }
+
     /// Restoring is decided by the folder the message was listed in, which
     /// the id carries -- not by whichever folder is open when the action runs.
     #[test]
@@ -5237,8 +5301,8 @@ mod tests {
                     steps.as_slice(),
                     [
                         ActionCommand::Flags("+FLAGS.SILENT (\\Seen)"),
-                        ActionCommand::Labels("+X-GM-LABELS (\\Inbox)"),
-                    ]
+                        ActionCommand::Labels(query),
+                    ] if query == "+X-GM-LABELS (\\Inbox)"
                 ),
                 "from {folder}: the Inbox label goes back on, nothing is expunged"
             );

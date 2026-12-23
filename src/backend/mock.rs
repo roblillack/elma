@@ -433,6 +433,14 @@ impl MockBackend {
                 };
                 target_kind = MailboxKind::Spam;
             }
+            ActionType::MoveToFolder { to, .. } => {
+                mock.message.status = if was_new {
+                    MessageStatus::New
+                } else {
+                    MessageStatus::Read
+                };
+                target_kind = to;
+            }
             ActionType::MoveToInboxUnread => {
                 mock.message.status = MessageStatus::New;
                 mock.message.labels.retain(|label| {
