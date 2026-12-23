@@ -54,6 +54,9 @@ Supported backends are:
 - `demo`: A mock backend that generates fake messages for demonstration
   purposes.
 
+An account that is not configured properly is listed all the same. Opening it
+shows what is wrong; the other accounts are not affected.
+
 `--config <path>` reads another file instead of `~/.elmarc`, also together with
 `--login`.
 
