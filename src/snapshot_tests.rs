@@ -667,6 +667,65 @@ fn folder_opened_from_picker() {
     assert_svg("folder_opened_from_picker", &mut app);
 }
 
+// -- Help ------------------------------------------------------------------
+
+/// `?` lists the keys of the view it is pressed in, and gives the view back
+/// as it was.
+#[test]
+fn help_for_the_message_list() {
+    let mut app = inbox();
+    let before = app.buffer_lines();
+    app.char('?');
+    assert_on_screen(&app, "Keys in the message list");
+    assert_svg("help_message_list", &mut app);
+
+    app.key(KeyCode::End);
+    assert_on_screen(&app, "Quit");
+    let end = app.buffer_lines();
+    app.key(KeyCode::Down);
+    assert_eq!(app.buffer_lines(), end, "there is nothing below the end");
+
+    // Not a key of the list while the help is up.
+    app.char('d');
+    app.key(KeyCode::Esc);
+    assert_eq!(app.buffer_lines(), before);
+}
+
+#[test]
+fn help_for_an_open_message() {
+    let mut app = message_view();
+    app.char('?');
+    assert_on_screen(&app, "Keys in a message");
+    assert_svg("help_message_view", &mut app);
+    app.char('?');
+    assert_on_screen(&app, "Invoice 2026-0342");
+}
+
+/// A question mark is text in a field, where F1 takes its place.
+#[test]
+fn help_while_composing() {
+    let mut app = inbox();
+    app.char('c');
+    app.char('?');
+    assert_on_screen(&app, "To: ?");
+    app.key(KeyCode::F(1));
+    assert_on_screen(&app, "Keys while composing");
+    assert_svg("help_compose", &mut app);
+    app.key(KeyCode::Esc);
+    assert_on_screen(&app, "To: ?");
+}
+
+/// The help still opens on a terminal it does not fit on.
+#[test]
+fn help_on_a_small_terminal() {
+    for (width, height) in [(30, 8), (12, 3), (1, 1)] {
+        let mut app = TestApp::inbox(width, height);
+        app.char('?');
+        app.key(KeyCode::PageDown);
+        app.key(KeyCode::Esc);
+    }
+}
+
 // -- Without colour --------------------------------------------------------
 
 /// The list as `--color=never` would have it: the bars in reverse video, the

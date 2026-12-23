@@ -306,6 +306,7 @@ Message status is indicated by a four symbol character prefix in the message lis
 
 ### Key bindings
 
+- `?` or `F1` lists the keys of the current view. While composing, `?` is text in a field, and `F1` works everywhere.
 - `Ctrl+Q` quits to the shell.
 - `Enter`/`Right` opens the selected message; `Esc`/`Left` closes the viewer.
 - `d`, `Delete`, or `Backspace` schedule the message for deletion.

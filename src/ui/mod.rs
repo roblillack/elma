@@ -10,6 +10,7 @@ use crate::app::{
     SaveAttachmentFocus, SecurityToggle, ShortcutMenu, byte_index_for,
 };
 use crate::clock;
+use crate::help::HelpTopic;
 use crate::model::{MailboxKind, MessageAttachment, SecurityInfo, SecurityLevel, format_size};
 use crate::viewer;
 use ratatui::{
@@ -75,7 +76,7 @@ fn text_field_view(value: &str, cursor: usize, width: u16) -> (&str, u16) {
 pub fn render(frame: &mut Frame<'_>, app: &mut App, theme: Theme) {
     // A shortcut menu is drawn last and takes the next key, so whatever it is
     // drawn over steps back.
-    let menu_open = app.shortcut_menu().is_some();
+    let menu_open = app.shortcut_menu().is_some() || app.help_screen().is_some();
 
     if app.compose_state().is_some() {
         render_inbox(frame, app, theme);
@@ -83,6 +84,7 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App, theme: Theme) {
         if let Some(menu) = app.shortcut_menu() {
             render_shortcut_menu(frame, menu, theme.focused());
         }
+        render_help(frame, app, theme.focused());
         render_passphrase_prompt(frame, app, theme);
         return;
     }
@@ -111,7 +113,79 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App, theme: Theme) {
         }
     }
 
+    render_help(frame, app, theme.focused());
     render_passphrase_prompt(frame, app, theme);
+}
+
+/// List the keys of the current view, over that view.
+fn render_help(frame: &mut Frame<'_>, app: &mut App, surface: Surface) {
+    let Some(help) = app.help_screen_mut() else {
+        return;
+    };
+    let lines = help_lines(help.topic(), surface);
+
+    let area = frame.area();
+    let content_width = lines.iter().map(Line::width).max().unwrap_or(0) as u16;
+    let width = (content_width + 4).min(area.width);
+    let height = (lines.len() as u16 + 2).min(area.height.saturating_sub(2));
+    if width < 20 || height < 3 {
+        return;
+    }
+    let popup = Rect::new(
+        area.x + (area.width - width) / 2,
+        area.y + (area.height - height) / 2,
+        width,
+        height,
+    );
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .style(surface.style())
+        .border_style(surface.border_style())
+        .border_type(surface.border_type())
+        .title_top(surface.title(help.topic().title()))
+        .title_bottom(surface.key_hints(&[("Up/Down", "Scroll"), ("Esc", "Close")]))
+        .padding(Padding::horizontal(1));
+    let inner = block.inner(popup);
+    help.set_extent(lines.len(), inner.height as usize);
+    let scroll = u16::try_from(help.scroll()).unwrap_or(u16::MAX);
+
+    frame.render_widget(Clear, popup);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .style(surface.style())
+            .block(block)
+            .scroll((scroll, 0)),
+        popup,
+    );
+}
+
+fn help_lines(topic: HelpTopic, surface: Surface) -> Vec<Line<'static>> {
+    let sections = topic.sections();
+    let key_width = sections
+        .iter()
+        .flat_map(|section| section.keys)
+        .map(|(key, _)| key.width())
+        .max()
+        .unwrap_or(0);
+
+    let mut lines = Vec::new();
+    for section in sections {
+        if !lines.is_empty() {
+            lines.push(Line::raw(""));
+        }
+        lines.push(Line::from(Span::styled(
+            section.heading,
+            surface.label_style(),
+        )));
+        for (key, description) in section.keys {
+            lines.push(Line::from(vec![
+                Span::styled(format!("  {key:<key_width$}"), surface.hot_style()),
+                Span::styled(format!("  {description}"), surface.text_style()),
+            ]));
+        }
+    }
+    lines
 }
 
 /// Ask for the passphrase a worker is waiting on, over whatever is showing.
@@ -1346,7 +1420,9 @@ fn render_message_table(frame: &mut Frame<'_>, app: &mut App, area: Rect, theme:
         // A focused search prompt or an open menu takes the keys the selection
         // would otherwise move, so the bar steps back while one is up.
         .row_highlight_style(theme.selection_style(
-            !(app.search_state().is_some_and(|s| s.2) || app.shortcut_menu().is_some()),
+            !(app.search_state().is_some_and(|s| s.2)
+                || app.shortcut_menu().is_some()
+                || app.help_screen().is_some()),
         ))
         .highlight_symbol("");
 
@@ -2074,7 +2150,7 @@ fn message_lines(view: &MessageViewState, area_width: u16, theme: Theme) -> Vec<
 }
 
 fn message_action_bar(app: &App, view: &MessageViewState) -> String {
-    let mut text = String::from("q:Close");
+    let mut text = String::from("q:Close ?:Help");
     if app.has_scheduled_actions() {
         text.push_str(" $:Commit");
     }

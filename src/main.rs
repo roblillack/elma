@@ -1,6 +1,7 @@
 mod app;
 mod backend;
 mod clock;
+mod help;
 mod model;
 mod openpgp;
 mod terminal;

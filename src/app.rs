@@ -9,6 +9,7 @@ use crate::backend::{
     ActionStatus, BackendEvent, MailBackend, OutgoingAttachment, OutgoingMessage,
 };
 use crate::clock;
+use crate::help::{HelpScreen, HelpTopic};
 use crate::model::{
     Action, ActionType, MailboxKind, Message, MessageAttachment, MessageContent,
     MessageContentPart, MessageId, MessageStatus, SecurityInfo, format_size, padded_sender,
@@ -579,6 +580,7 @@ pub struct App {
     pending_shortcut: Option<ShortcutMenuState>,
     pending_navigation: Option<PendingNavigation>,
     folder_picker: Option<FolderPicker>,
+    help: Option<HelpScreen>,
     save_attachment: Option<SaveAttachmentDialog>,
     /// Send or draft-save running on a worker thread.
     outgoing: Option<OutgoingOperation>,
@@ -2621,6 +2623,7 @@ impl App {
             pending_shortcut: None,
             pending_navigation: None,
             folder_picker: None,
+            help: None,
             save_attachment: None,
             outgoing: None,
             needs_full_redraw: false,
@@ -2743,6 +2746,11 @@ impl App {
             return Ok(());
         }
 
+        if self.help.is_some() {
+            self.handle_help_key(key);
+            return Ok(());
+        }
+
         if self.folder_picker.is_some() {
             return self.handle_folder_picker_key(key);
         }
@@ -2778,6 +2786,10 @@ impl App {
                 }
                 KeyCode::Char('G') => {
                     self.open_account_menu();
+                    return Ok(());
+                }
+                KeyCode::Char('?') | KeyCode::F(1) => {
+                    self.open_help();
                     return Ok(());
                 }
                 _ => {}
@@ -2946,6 +2958,55 @@ impl App {
 
     pub(crate) fn folder_picker(&self) -> Option<&FolderPicker> {
         self.folder_picker.as_ref()
+    }
+
+    fn open_help(&mut self) {
+        let topic = match self.active_view() {
+            ActiveView::Mailbox => HelpTopic::MessageList,
+            ActiveView::Message => HelpTopic::MessageView,
+            ActiveView::Compose => HelpTopic::Compose,
+        };
+        self.help = Some(HelpScreen::new(topic));
+    }
+
+    fn handle_help_key(&mut self, key: KeyEvent) {
+        let Some(help) = self.help.as_mut() else {
+            return;
+        };
+        if key.code == KeyCode::Char('q') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            // Closed first, so that the question it may lead to can be seen.
+            self.help = None;
+            self.request_quit();
+            return;
+        }
+        if is_modified_char(&key) {
+            return;
+        }
+
+        let page = page_rows(help.height()) as isize;
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => help.scroll_by(-1),
+            KeyCode::Down | KeyCode::Char('j') => help.scroll_by(1),
+            KeyCode::Char(' ') if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                help.scroll_by(-page);
+            }
+            KeyCode::PageUp => help.scroll_by(-page),
+            KeyCode::PageDown | KeyCode::Char(' ') => help.scroll_by(page),
+            KeyCode::Home => help.scroll_by(isize::MIN),
+            KeyCode::End => help.scroll_by(isize::MAX),
+            KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q' | '?') | KeyCode::F(1) => {
+                self.help = None;
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn help_screen(&self) -> Option<&HelpScreen> {
+        self.help.as_ref()
+    }
+
+    pub(crate) fn help_screen_mut(&mut self) -> Option<&mut HelpScreen> {
+        self.help.as_mut()
     }
 
     fn open_account_menu(&mut self) {
@@ -3983,7 +4044,7 @@ impl App {
     }
 
     pub(crate) fn inbox_action_bar(&self) -> String {
-        let mut text = String::from("^Q:Quit g:GoToMailbox G:Accounts c:Compose");
+        let mut text = String::from("^Q:Quit ?:Help g:GoToMailbox G:Accounts c:Compose");
 
         if let Some(real_idx) = self.real_selected_index()
             && let Some(msg) = self.mailbox.messages.get(real_idx)
@@ -4205,6 +4266,7 @@ impl App {
             ("Shift+Tab", "Prev"),
             ("Esc", "Cancel"),
             ("Enter", "Activate"),
+            ("F1", "Help"),
         ];
         if compose.reply_kind().is_some() {
             keys.push(("^R", "Reply type"));
@@ -5169,6 +5231,18 @@ impl App {
                 compose.focus_prev();
                 return Ok(());
             }
+            KeyCode::F(1) => {
+                self.open_help();
+                return Ok(());
+            }
+            // Text, where there is a field to type it into.
+            KeyCode::Char('?')
+                if !is_modified_char(&key)
+                    && !matches!(compose.focus(), ComposeFocus::Field(_)) =>
+            {
+                self.open_help();
+                return Ok(());
+            }
             _ => {}
         }
 
@@ -5617,7 +5691,7 @@ impl App {
         }
 
         // Compose is locked while the backend has the message; see handle_compose_key.
-        if self.outgoing.is_some() {
+        if self.outgoing.is_some() || self.help.is_some() {
             return Ok(());
         }
 
@@ -7640,6 +7714,7 @@ mod tests {
             pending_shortcut: None,
             pending_navigation: None,
             folder_picker: None,
+            help: None,
             save_attachment: None,
             outgoing: None,
             needs_full_redraw: false,
