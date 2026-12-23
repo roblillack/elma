@@ -448,8 +448,11 @@ fn build_account_from_config(mut config: AccountConfig, index: usize) -> Result<
             )?
             .ok_or_else(|| anyhow!("accounts[{index}].password missing for Gmail backend"))?
             .reveal()?;
-            let backend = GmailBackend::new(&username, password)
+            let mut backend = GmailBackend::new(&username, password)
                 .with_context(|| format!("failed to initialize Gmail backend for {username}"))?;
+            if let Some(display_name) = &config.display_name {
+                backend = backend.with_display_name(display_name);
+            }
             let name = config.name.unwrap_or(username);
             Ok(AccountDescriptor::new(name, Arc::new(backend)))
         }
@@ -459,6 +462,12 @@ fn build_account_from_config(mut config: AccountConfig, index: usize) -> Result<
             Ok(AccountDescriptor::new(name, backend))
         }
         "jmap" => {
+            if config.display_name.is_some() {
+                return Err(anyhow!(
+                    "accounts[{index}].display_name: a JMAP account sends mail under the name \
+                     set on the server"
+                ));
+            }
             let JmapSetup {
                 username,
                 config: jmap,
@@ -998,7 +1007,10 @@ impl Config {
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AccountConfig {
+    /// What the account is called within Elma.
     name: Option<String>,
+    /// The name mail from the account goes out under.
+    display_name: Option<String>,
     /// Which backend serves the account.  `type` is accepted as well: both
     /// spellings have been documented, and a configuration that names the older
     /// one would otherwise fail to parse at all.
@@ -1032,6 +1044,7 @@ impl std::fmt::Debug for AccountConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AccountConfig")
             .field("name", &self.name)
+            .field("display_name", &self.display_name)
             .field("backend", &self.backend)
             .field("email", &self.email)
             .field("password", &self.password.as_ref().map(|_| "***"))
@@ -1132,6 +1145,32 @@ mod tests {
 
     fn jmap_setup(toml_source: &str) -> Result<JmapSetup> {
         jmap_setup_from_config(&mut account(toml_source), 0)
+    }
+
+    #[test]
+    fn a_display_name_is_for_accounts_that_do_not_have_one_on_the_server() {
+        let build = |source: &str| build_account_from_config(account(source), 0).map(|_| ());
+        build(
+            r#"
+            [[accounts]]
+            backend = "gmail"
+            email = "rob@example.com"
+            password = "secret"
+            display_name = "Rob"
+            "#,
+        )
+        .expect("a Gmail account takes a display name");
+        let error = build(
+            r#"
+            [[accounts]]
+            backend = "jmap"
+            username = "rob@example.com"
+            token = "secret"
+            display_name = "Rob"
+            "#,
+        )
+        .expect_err("a JMAP account does not");
+        assert!(error.to_string().contains("accounts[0].display_name"));
     }
 
     fn pgp(toml_source: &str) -> Option<openpgp::Settings> {

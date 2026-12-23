@@ -715,6 +715,8 @@ pub struct GmailBackend {
 /// coordinate through `Arc` and async locks.
 struct GmailInner {
     email: String,
+    /// What recipients see next to the address.
+    display_name: Option<String>,
     password: String,
     runtime: Arc<Runtime>,
     session: AsyncMutex<Option<AsyncSession>>,
@@ -856,6 +858,7 @@ impl GmailBackend {
         Ok(Self {
             inner: Arc::new(GmailInner {
                 email: email.into(),
+                display_name: None,
                 password: password.into(),
                 runtime,
                 session: AsyncMutex::new(None),
@@ -875,6 +878,16 @@ impl GmailBackend {
                 test_port: None,
             }),
         })
+    }
+}
+
+impl GmailBackend {
+    /// Send mail as `name <address>`.
+    pub fn with_display_name(mut self, name: &str) -> Self {
+        let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+        let inner = Arc::get_mut(&mut self.inner).expect("nothing runs yet");
+        inner.display_name = (!name.is_empty()).then_some(name);
+        self
     }
 }
 
@@ -1982,10 +1995,11 @@ impl GmailInner {
 
     /// Build the message to send or, with `draft`, the draft to store.
     fn build_compose_email(&self, outgoing: OutgoingMessage, draft: bool) -> Result<LettreEmail> {
-        let from: LettreMailbox = self
+        let address = self
             .email
             .parse()
             .with_context(|| format!("invalid Gmail address: {}", self.email))?;
+        let from = LettreMailbox::new(self.display_name.clone(), address);
         build_compose_message(from, outgoing, draft)
     }
 
@@ -4407,6 +4421,29 @@ mod tests {
             .formatted();
         let parsed = mailparse::parse_mail(&sent).expect("parsing the message");
         assert!(parsed.headers.get_first_header("Bcc").is_none());
+    }
+
+    #[test]
+    fn mail_goes_out_under_the_display_name() {
+        for (name, from) in [
+            (None, "rob@example.com"),
+            (Some("  "), "rob@example.com"),
+            (Some("Rob Example"), "Rob Example <rob@example.com>"),
+            (Some("Example,\n Röb"), "\"Example, Röb\" <rob@example.com>"),
+        ] {
+            let mut backend = GmailBackend::new("rob@example.com", "unused").expect("a backend");
+            if let Some(name) = name {
+                backend = backend.with_display_name(name);
+            }
+            let sent = backend
+                .inner
+                .build_compose_email(outgoing_with_bcc(), false)
+                .expect("the message builds")
+                .formatted();
+            let parsed = mailparse::parse_mail(&sent).expect("parsing the message");
+            let content = build_message_content(&parsed).expect("building content");
+            assert_eq!(content.from, [from]);
+        }
     }
 
     fn populate_state(count: u32) -> SharedState {
