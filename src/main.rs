@@ -169,7 +169,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Invocation> {
 fn run(app: &mut App, theme_preference: ThemePreference) -> Result<()> {
     let (mut terminal, theme) =
         terminal::init(theme_preference).context("failed to set up terminal")?;
-    let result = loop {
+    loop {
         app.poll_backend_events();
 
         // Something -- the editor -- had the screen and wiped what the renderer
@@ -185,7 +185,7 @@ fn run(app: &mut App, theme_preference: ThemePreference) -> Result<()> {
             .context("failed to render frame")?;
 
         if app.should_quit() {
-            break Ok(());
+            return Ok(());
         }
 
         if event::poll(TICK_RATE).context("failed to poll for events")? {
@@ -200,10 +200,7 @@ fn run(app: &mut App, theme_preference: ThemePreference) -> Result<()> {
                 Event::FocusGained | Event::FocusLost => {}
             }
         }
-    };
-
-    terminal::restore(terminal)?;
-    result
+    }
 }
 
 const USAGE: &str = "\
