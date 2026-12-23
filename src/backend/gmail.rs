@@ -3717,6 +3717,56 @@ mod tests {
         }
     }
 
+    /// The body as it is shown, part by part.
+    fn shown_body(raw: &str) -> Vec<String> {
+        let raw = raw.replace('\n', "\r\n");
+        let parsed = mailparse::parse_mail(raw.as_bytes()).expect("parsing the fixture");
+        build_message_content(&parsed)
+            .expect("building content")
+            .body_parts()
+            .map(|part| String::from_utf8_lossy(&part.content).trim().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn text_around_an_attachment_is_all_part_of_the_body() {
+        let shown = shown_body(
+            "Content-Type: multipart/mixed; boundary=\"b\"\n\n\
+             --b\nContent-Type: text/plain\n\nbefore\n\
+             --b\nContent-Type: image/png; name=\"a.png\"\n\nPNG\n\
+             --b\nContent-Type: text/html\n\n<p>after</p>\n\
+             --b\nContent-Type: text/plain\n\nfooter\n--b--\n",
+        );
+        assert_eq!(shown, ["before", "<p>after</p>", "footer"]);
+    }
+
+    #[test]
+    fn one_version_is_picked_among_alternatives_and_only_there() {
+        let shown = shown_body(
+            "Content-Type: multipart/mixed; boundary=\"m\"\n\n\
+             --m\nContent-Type: multipart/alternative; boundary=\"a\"\n\n\
+             --a\nContent-Type: text/plain\n\nplain\n\
+             --a\nContent-Type: text/html\n\n<p>html</p>\n\
+             --a\nContent-Type: text/calendar\n\nBEGIN:VCALENDAR\n--a--\n\
+             --m\nContent-Type: text/plain\n\nfooter\n--m--\n",
+        );
+        assert_eq!(shown, ["<p>html</p>", "footer"]);
+    }
+
+    /// Apple Mail's way: HTML, a file and more HTML as one of the versions.
+    #[test]
+    fn an_alternative_of_several_parts_is_shown_whole() {
+        let shown = shown_body(
+            "Content-Type: multipart/alternative; boundary=\"a\"\n\n\
+             --a\nContent-Type: text/plain\n\nplain\n\
+             --a\nContent-Type: multipart/mixed; boundary=\"m\"\n\n\
+             --m\nContent-Type: text/html\n\n<p>one</p>\n\
+             --m\nContent-Type: application/pdf; name=\"a.pdf\"\n\nPDF\n\
+             --m\nContent-Type: text/html\n\n<p>two</p>\n--m--\n--a--\n",
+        );
+        assert_eq!(shown, ["<p>one</p>", "<p>two</p>"]);
+    }
+
     #[test]
     fn body_text_stays_the_body_when_its_mailer_names_it() {
         // The root of a `multipart/related`, which carries a Content-ID.

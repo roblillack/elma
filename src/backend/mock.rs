@@ -579,11 +579,13 @@ impl MockBackend {
         content_state.parts.push(MessageContentPart {
             content_type: "text/plain".to_string(),
             content: text_body.into_bytes(),
+            superseded: html_body.is_some(),
         });
         if let Some(html_body) = html_body {
             content_state.parts.push(MessageContentPart {
                 content_type: "text/html".to_string(),
                 content: html_body.into_bytes(),
+                superseded: false,
             });
         }
         for attachment in &attachments {
@@ -832,10 +834,12 @@ fn new_random_message(
     content.parts.push(MessageContentPart {
         content_type: "text/html".to_string(),
         content: html.as_bytes().to_vec(),
+        superseded: false,
     });
     content.parts.push(MessageContentPart {
         content_type: "text/plain".to_string(),
         content: plain.into_bytes(),
+        superseded: true,
     });
 
     let attachments = generate_mock_attachments(rng);

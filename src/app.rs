@@ -353,9 +353,6 @@ struct MessageLoadOperation {
     /// The list entry the load started from; headers are taken from here.
     message: Message,
     purpose: MessageLoadPurpose,
-    /// Body the viewer had already rendered, reused so a reply quotes exactly
-    /// what was on screen.
-    cached_document: Option<Document>,
     receiver: Receiver<Result<LoadedMessage, String>>,
     started: Instant,
     /// What the progress indicator says while this runs.
@@ -680,8 +677,7 @@ pub(crate) struct MessageViewState {
     pub(crate) message_index: usize,
     pub(crate) message: Message,
     pub(crate) content: MessageContent,
-    pub(crate) document: Option<Document>,
-    pub(crate) raw_html: Option<String>,
+    pub(crate) body: Vec<BodySection>,
     pub(crate) scroll: u16,
     pub(crate) unformatted: bool,
     pub(crate) info_line: Option<String>,
@@ -1601,36 +1597,41 @@ impl TextFieldState {
     }
 }
 
+/// One part of the body, ready to be shown.
+pub(crate) struct BodySection {
+    /// The part as it was sent.
+    pub(crate) source: String,
+    /// What the part says, if it is HTML.  Plain text is shown as it is.
+    pub(crate) document: Option<Document>,
+}
+
+/// The body of a message as it is read: every part of it, in order.
+fn body_sections(content: &MessageContent) -> Vec<BodySection> {
+    content
+        .body_parts()
+        .map(|part| {
+            let source = String::from_utf8_lossy(&part.content).into_owned();
+            let document = mime_type_matches(part, "text/html")
+                .then(|| html::parse(Cursor::new(source.as_str())).ok())
+                .flatten();
+            BodySection { source, document }
+        })
+        .collect()
+}
+
+/// The body of a message as one document, for quoting it or editing it on.
 fn document_from_message_content(content: &MessageContent) -> Document {
-    if let Some(html_part) = content
-        .parts
-        .iter()
-        .find(|part| mime_type_matches(part, "text/html"))
-    {
-        let html = String::from_utf8_lossy(&html_part.content);
-        if let Ok(document) = html::parse(Cursor::new(html.as_ref())) {
-            return document;
+    let mut document = Document::new();
+    for section in body_sections(content) {
+        let parsed = section
+            .document
+            .or_else(|| markdown::parse(Cursor::new(section.source.as_str())).ok());
+        match parsed {
+            Some(parsed) => document.paragraphs.extend(parsed.paragraphs),
+            None => document.add_paragraph(text_paragraph(section.source)),
         }
     }
-
-    if let Some(plain_part) = content
-        .parts
-        .iter()
-        .find(|part| mime_type_matches(part, "text/plain"))
-    {
-        let text = String::from_utf8_lossy(&plain_part.content);
-        if let Ok(document) = markdown::parse(Cursor::new(text.as_ref())) {
-            return document;
-        }
-
-        let mut paragraph = Paragraph::new_text();
-        paragraph
-            .content_mut()
-            .push(Span::new_text(text.into_owned()));
-        return Document::new().with_paragraphs(vec![paragraph]);
-    }
-
-    Document::new()
+    document
 }
 
 /// Where the plain text that goes alongside HTML is wrapped.
@@ -4508,7 +4509,6 @@ impl App {
         message: Message,
         purpose: MessageLoadPurpose,
         mut cached: Option<MessageContent>,
-        cached_document: Option<Document>,
     ) {
         // Repeating the keystroke that started a load should not start a second.
         if self
@@ -4528,7 +4528,6 @@ impl App {
             self.deliver_loaded_message(
                 message,
                 purpose,
-                cached_document,
                 LoadedMessage {
                     content,
                     attachments: Vec::new(),
@@ -4568,7 +4567,6 @@ impl App {
         self.current_account_mut().message_loader = Some(MessageLoadOperation {
             message,
             purpose,
-            cached_document,
             receiver,
             started: Instant::now(),
             label,
@@ -4612,7 +4610,7 @@ impl App {
             }
         };
 
-        self.deliver_loaded_message(op.message, op.purpose, op.cached_document, loaded);
+        self.deliver_loaded_message(op.message, op.purpose, loaded);
     }
 
     /// Hand a loaded body to whatever asked for it.
@@ -4620,7 +4618,6 @@ impl App {
         &mut self,
         message: Message,
         purpose: MessageLoadPurpose,
-        cached_document: Option<Document>,
         loaded: LoadedMessage,
     ) {
         self.sync_attachment_indicator(message.id, marks_as_having_attachments(&loaded.content));
@@ -4630,8 +4627,7 @@ impl App {
             return;
         }
 
-        let document =
-            cached_document.unwrap_or_else(|| document_from_message_content(&loaded.content));
+        let document = document_from_message_content(&loaded.content);
         let security = loaded.content.security.clone();
 
         match purpose {
@@ -4686,16 +4682,13 @@ impl App {
 
         // The open viewer already holds the body, so reuse it; only blob-backed
         // attachments then still need the network.
-        let (cached, cached_document) = match self
+        let cached = self
             .message_view
             .as_ref()
             .filter(|view| view.message_id == message.id)
-        {
-            Some(view) => (Some(view.content.clone()), view.document.clone()),
-            None => (None, None),
-        };
+            .map(|view| view.content.clone());
 
-        self.begin_message_load(message, purpose, cached, cached_document);
+        self.begin_message_load(message, purpose, cached);
     }
 
     fn open_reply(&mut self, kind: ReplyKind) -> Result<()> {
@@ -5729,7 +5722,7 @@ impl App {
             return Ok(false);
         }
 
-        self.begin_message_load(message, MessageLoadPurpose::Draft, None, None);
+        self.begin_message_load(message, MessageLoadPurpose::Draft, None);
         Ok(true)
     }
 
@@ -6347,7 +6340,7 @@ impl App {
             }
         };
 
-        self.begin_message_load(message, MessageLoadPurpose::View, None, None);
+        self.begin_message_load(message, MessageLoadPurpose::View, None);
         Ok(())
     }
 
@@ -6397,12 +6390,7 @@ impl App {
         message.has_attachments = has_attachments;
         self.sync_attachment_indicator(message_id, has_attachments);
 
-        let raw_html = content
-            .part("text/html")
-            .map(|part| String::from_utf8_lossy(&part.content).into_owned());
-        let document = raw_html
-            .as_ref()
-            .and_then(|html| html::parse(Cursor::new(html)).ok());
+        let body = body_sections(&content);
 
         // Schedule mark-as-read after 3 seconds if the message is unread.
         let read_at = if message.status == MessageStatus::New {
@@ -6434,8 +6422,7 @@ impl App {
             message_index: real_idx,
             message,
             content,
-            document,
-            raw_html,
+            body,
             scroll: 0,
             unformatted: false,
             info_line: None,
@@ -8434,7 +8421,6 @@ mod tests {
         app.deliver_loaded_message(
             message,
             MessageLoadPurpose::Forward,
-            None,
             LoadedMessage {
                 content: MessageContent {
                     attachments: vec![attachment(
@@ -8543,7 +8529,6 @@ mod tests {
         app.deliver_loaded_message(
             message,
             MessageLoadPurpose::Draft,
-            None,
             LoadedMessage {
                 content: MessageContent {
                     to: vec!["\"Doe, John\" <john@example.com>".to_string()],
@@ -8619,7 +8604,6 @@ mod tests {
         app.deliver_loaded_message(
             message,
             MessageLoadPurpose::Draft,
-            None,
             LoadedMessage {
                 content: MessageContent::default(),
                 attachments: Vec::new(),
@@ -9320,7 +9304,6 @@ mod tests {
         app.deliver_loaded_message(
             message,
             MessageLoadPurpose::View,
-            None,
             LoadedMessage {
                 content: MessageContent {
                     mailer: String::new(),
@@ -9340,6 +9323,39 @@ mod tests {
     }
 
     #[test]
+    fn every_part_of_the_body_is_shown_and_quoted_in_order() {
+        let part = |content_type: &str, content: &str, superseded| MessageContentPart {
+            content_type: content_type.to_string(),
+            content: content.as_bytes().to_vec(),
+            superseded,
+        };
+        let content = MessageContent {
+            parts: vec![
+                part("text/plain", "before", false),
+                part("text/plain", "not shown", true),
+                part("text/html", "<p>in <b>between</b></p>", false),
+                part("text/plain", "after", false),
+            ],
+            ..Default::default()
+        };
+
+        let sections = body_sections(&content);
+        let html: Vec<_> = sections.iter().map(|s| s.document.is_some()).collect();
+        assert_eq!(html, [false, true, false]);
+
+        let quoted = build_reply_document(
+            &document_from_message_content(&content),
+            "Ada",
+            OffsetDateTime::UNIX_EPOCH,
+        );
+        let text = document_to_plain_text(&quoted, PLAIN_TEXT_WIDTH).unwrap();
+        assert!(
+            text.ends_with("> before\n> \n> in between\n> \n> after\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn forwarding_carries_the_original_attachments() {
         let message = make_message(1, MessageStatus::Read);
         let mut app = test_app_with_backend(vec![message.clone()], Arc::new(BlobBackend));
@@ -9353,6 +9369,7 @@ mod tests {
                 parts: vec![MessageContentPart {
                     content_type: "text/plain".to_string(),
                     content: b"original body".to_vec(),
+                    superseded: false,
                 }],
                 attachments: vec![attachment(
                     Some("invoice.pdf"),
@@ -9362,8 +9379,7 @@ mod tests {
                 )],
                 ..Default::default()
             },
-            document: None,
-            raw_html: None,
+            body: Vec::new(),
             scroll: 0,
             unformatted: false,
             info_line: None,
@@ -9463,6 +9479,7 @@ mod tests {
                 parts: vec![MessageContentPart {
                     content_type: "text/plain".to_string(),
                     content: b"loaded body".to_vec(),
+                    superseded: false,
                 }],
                 attachments: vec![],
                 ..Default::default()

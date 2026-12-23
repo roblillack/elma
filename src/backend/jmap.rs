@@ -2789,12 +2789,22 @@ fn build_message_content(email: &JmapEmail) -> Result<MessageContent> {
 
     let mut parts = Vec::new();
 
-    if let Some(text_parts) = email.text_body() {
-        collect_parts(email, text_parts, &mut parts);
-    }
-    if let Some(html_parts) = email.html_body() {
-        collect_parts(email, html_parts, &mut parts);
-    }
+    // The server has settled which parts are the body, and in which order.  A
+    // part without an alternative is in both lists; one that is in the text
+    // body alone has an HTML version, which is the one to show.
+    let html_parts = email.html_body().unwrap_or_default();
+    let text_only: Vec<_> = email
+        .text_body()
+        .unwrap_or_default()
+        .iter()
+        .filter(|part| {
+            !html_parts
+                .iter()
+                .any(|other| other.part_id() == part.part_id())
+        })
+        .collect();
+    collect_parts(email, text_only, !html_parts.is_empty(), &mut parts);
+    collect_parts(email, html_parts, false, &mut parts);
 
     // `attachments` is everything outside the text and HTML bodies, so it also
     // holds the images an HTML mail references as `cid:…`.  The server leaves
@@ -2887,9 +2897,10 @@ fn jmap_part_role(part: &EmailBodyPart) -> PartRole {
     .role()
 }
 
-fn collect_parts(
+fn collect_parts<'a>(
     email: &JmapEmail,
-    segments: &[EmailBodyPart],
+    segments: impl IntoIterator<Item = &'a EmailBodyPart>,
+    superseded: bool,
     parts: &mut Vec<MessageContentPart>,
 ) {
     for segment in segments {
@@ -2900,6 +2911,7 @@ fn collect_parts(
             parts.push(MessageContentPart {
                 content_type,
                 content: body.value().as_bytes().to_vec(),
+                superseded,
             });
         }
     }
@@ -4027,6 +4039,38 @@ mod tests {
 
         assert!(!is_draft(&email(&["m1"], &["$seen"])));
         assert!(is_draft(&email(&["m2"], &["$draft", "$seen"])));
+    }
+
+    /// `textBody` and `htmlBody` share every part that has no alternative.
+    #[test]
+    fn the_whole_body_is_shown_in_order_and_each_text_once() {
+        let email: JmapEmail = serde_json::from_value(serde_json::json!({
+            "id": "M1",
+            "textBody": [
+                {"partId": "1", "type": "text/plain"},
+                {"partId": "3", "type": "image/png"},
+                {"partId": "4", "type": "text/plain"},
+            ],
+            "htmlBody": [
+                {"partId": "2", "type": "text/html"},
+                {"partId": "3", "type": "image/png"},
+                {"partId": "4", "type": "text/plain"},
+            ],
+            "bodyValues": {
+                "1": {"value": "plain"},
+                "2": {"value": "<p>html</p>"},
+                "4": {"value": "footer"},
+            },
+        }))
+        .expect("parsing the canned email");
+
+        let content = build_message_content(&email).expect("content builds");
+        let shown: Vec<_> = content
+            .body_parts()
+            .map(|part| String::from_utf8_lossy(&part.content).into_owned())
+            .collect();
+        assert_eq!(shown, ["<p>html</p>", "footer"]);
+        assert_eq!(content.parts.len(), 3, "the plain version is still there");
     }
 
     #[test]

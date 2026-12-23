@@ -272,6 +272,7 @@ fn contents() -> HashMap<MessageId, MessageContent> {
                     content_type: "text/plain".to_string(),
                     content: b"The auditors are asking for the countersigned vendor agreement."
                         .to_vec(),
+                    superseded: true,
                 },
                 MessageContentPart {
                     content_type: "text/html".to_string(),
@@ -284,6 +285,7 @@ folder.</p>
 <p>Thanks!<br>Mira</p>
 </body></html>"#
                         .to_vec(),
+                    superseded: false,
                 },
             ],
             attachments: Vec::new(),
@@ -300,6 +302,7 @@ folder.</p>
                     content_type: "text/plain".to_string(),
                     content: b"Invoice 2026-0342 is attached. Payment is due within 14 days."
                         .to_vec(),
+                    superseded: true,
                 },
                 MessageContentPart {
                     content_type: "text/html".to_string(),
@@ -317,6 +320,7 @@ billed against is the one your auditors will ask for.</p>
 <p>Kind regards,<br>Vendor Billing</p>
 </body></html>"#
                         .to_vec(),
+                    superseded: false,
                 },
             ],
             attachments: vec![MessageAttachment {
