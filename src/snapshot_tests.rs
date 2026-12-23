@@ -177,7 +177,7 @@ fn message_view_formatted() {
 #[test]
 fn message_view_raw_html() {
     let mut app = message_view();
-    app.char('.');
+    app.char('u');
     assert_on_screen(&app, "Showing raw HTML");
     assert_svg("message_view_raw_html", &mut app);
 }
@@ -369,7 +369,7 @@ fn message_view_with_an_invitation() {
     );
     app.draw();
     assert_on_screen(&app, "Bring your numbers.");
-    app.char('.');
+    app.char('u');
     assert_on_screen(&app, "BEGIN:VCALENDAR");
 }
 
@@ -769,6 +769,22 @@ fn account_switched() {
     app.char('2');
     assert_on_screen(&app, "Work");
     assert_svg("account_switched", &mut app);
+}
+
+/// `.` shows what there is to do, in the list and in a message.
+#[test]
+fn action_menu() {
+    let mut app = inbox();
+    app.char('.');
+    app.key(KeyCode::Down);
+    assert_on_screen(&app, "Reply to all");
+    assert_svg("action_menu_list", &mut app);
+
+    app.key(KeyCode::Esc);
+    app.key(KeyCode::Enter);
+    app.char('.');
+    assert_on_screen(&app, "Show raw HTML");
+    assert_svg("action_menu_message", &mut app);
 }
 
 /// People from the loaded messages are suggested under the field.

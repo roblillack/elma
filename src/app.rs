@@ -5,6 +5,7 @@
 //! The type is intentionally synchronous from the TUI's perspective yet internally
 //! manages asynchronous commit results via channels so the UI thread never blocks.
 
+use crate::action_menu::{ActionItem, ActionMenu};
 use crate::backend::{
     ActionStatus, BackendEvent, MailBackend, NotStored, OutgoingAttachment, OutgoingMessage,
 };
@@ -587,6 +588,8 @@ pub struct App {
     pending_shortcut: Option<ShortcutMenuState>,
     pending_navigation: Option<PendingNavigation>,
     folder_picker: Option<FolderPicker>,
+    /// The menu of what to do with a message, while it is open.
+    action_menu: Option<ActionMenu>,
     help: Option<HelpScreen>,
     save_attachment: Option<SaveAttachmentDialog>,
     /// Send or draft-save running on a worker thread.
@@ -2839,6 +2842,7 @@ impl App {
             pending_navigation: None,
             folder_picker: None,
             help: None,
+            action_menu: None,
             save_attachment: None,
             outgoing: None,
             unsubscribing: None,
@@ -2978,6 +2982,10 @@ impl App {
             return Ok(());
         }
 
+        if self.action_menu.is_some() {
+            return self.handle_action_menu_key(key);
+        }
+
         if self.folder_picker.is_some() {
             return self.handle_folder_picker_key(key);
         }
@@ -3017,6 +3025,10 @@ impl App {
                 }
                 KeyCode::Char('?') | KeyCode::F(1) => {
                     self.open_help();
+                    return Ok(());
+                }
+                KeyCode::Char('.') => {
+                    self.open_action_menu();
                     return Ok(());
                 }
                 _ => {}
@@ -3218,6 +3230,157 @@ impl App {
             ActiveView::Compose => HelpTopic::Compose,
         };
         self.help = Some(HelpScreen::new(topic));
+    }
+
+    pub(crate) fn action_menu(&self) -> Option<&ActionMenu> {
+        self.action_menu.as_ref()
+    }
+
+    /// Open the menu of what can be done with the open or selected message.
+    fn open_action_menu(&mut self) {
+        let items = self.message_actions();
+        if items.is_empty() {
+            self.mailbox.status_line = Some(if self.mailbox.selected.is_some() {
+                "Message is still loading.".to_string()
+            } else {
+                "No message selected.".to_string()
+            });
+            return;
+        }
+        self.action_menu = Some(ActionMenu::new(items));
+    }
+
+    /// Everything there is to do with the open or selected message, as things
+    /// stand.
+    fn message_actions(&self) -> Vec<ActionItem> {
+        let Some(message) = self.target_message() else {
+            return Vec::new();
+        };
+        let view = self.message_view.as_ref();
+        let status = message.status;
+        let scheduled = self
+            .scheduled_actions
+            .iter()
+            .any(|action| action.message_id == message.id);
+        let back = "Move back to the Inbox";
+
+        let mut items = Vec::new();
+        let mut add = |key: KeyCode, label| items.push(ActionItem::new(key, label));
+        if view.is_none() {
+            add(
+                KeyCode::Enter,
+                if message.draft { "Edit draft" } else { "Open" },
+            );
+        }
+        add(KeyCode::Char('r'), "Reply");
+        add(KeyCode::Char('a'), "Reply to all");
+        add(KeyCode::Char('f'), "Forward");
+
+        add(
+            KeyCode::Char('s'),
+            if message.starred { "Unstar" } else { "Star" },
+        );
+        if message.important {
+            add(KeyCode::Char('-'), "Mark as not important");
+        } else {
+            add(KeyCode::Char('+'), "Mark as important");
+        }
+        if view.is_none() {
+            let label = match status {
+                _ if scheduled => "Take back what is scheduled",
+                MessageStatus::New => "Mark as read",
+                MessageStatus::Read => "Mark as unread",
+                _ => back,
+            };
+            add(KeyCode::Char('u'), label);
+        }
+
+        // What is scheduled already does not need to be offered.
+        let coming_back = status == MessageStatus::PendingInbox;
+        match self.current_mailbox {
+            MailboxKind::Archive if coming_back => {}
+            MailboxKind::Archive => add(KeyCode::Char('y'), back),
+            _ if status == MessageStatus::Archived => {}
+            _ => add(KeyCode::Char('y'), "Archive"),
+        }
+        match self.current_mailbox {
+            MailboxKind::Trash if coming_back => {}
+            MailboxKind::Trash => add(KeyCode::Char('d'), back),
+            _ if status == MessageStatus::Deleted => {}
+            _ => add(KeyCode::Char('d'), "Delete"),
+        }
+        match self.current_mailbox {
+            MailboxKind::Spam if coming_back => {}
+            MailboxKind::Spam => add(KeyCode::Char('!'), "Not spam"),
+            _ if status == MessageStatus::Spam => add(KeyCode::Char('!'), "Not spam"),
+            _ => add(KeyCode::Char('!'), "Move to Spam"),
+        }
+        add(KeyCode::Char('m'), "Move to a folder...");
+        if !self.scheduled_actions.is_empty() {
+            add(KeyCode::Char('$'), "Commit everything scheduled");
+        }
+
+        if let Some(view) = view {
+            if !view.content.attachments.is_empty() {
+                add(KeyCode::Char('S'), "Save or open attachments...");
+            }
+            if view.unsubscribe.is_some() {
+                add(KeyCode::Char('U'), "Unsubscribe...");
+            }
+            add(
+                KeyCode::Char('h'),
+                if view.all_headers {
+                    "Show the usual headers"
+                } else {
+                    "Show all headers"
+                },
+            );
+            add(
+                KeyCode::Char('u'),
+                if view.unformatted {
+                    "Show formatted text"
+                } else {
+                    "Show raw HTML"
+                },
+            );
+            if view.message_index + 1 < self.inbox_messages().len() {
+                add(KeyCode::Char('j'), "Next message");
+            }
+            if view.message_index > 0 {
+                add(KeyCode::Char('k'), "Previous message");
+            }
+            add(KeyCode::Char('q'), "Close");
+        }
+        items
+    }
+
+    fn handle_action_menu_key(&mut self, key: KeyEvent) -> Result<()> {
+        let Some(menu) = self.action_menu.as_mut() else {
+            return Ok(());
+        };
+        if key.code == KeyCode::Char('q') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.action_menu = None;
+            self.request_quit();
+            return Ok(());
+        }
+        if is_modified_char(&key) {
+            return Ok(());
+        }
+        // A key does what it says in the menu before it does anything else.
+        if let Some(item) = menu.chosen(key.code) {
+            let key = item.key();
+            self.action_menu = None;
+            return self.handle_key(key);
+        }
+        match key.code {
+            KeyCode::Up => menu.move_by(-1),
+            KeyCode::Down => menu.move_by(1),
+            KeyCode::Home | KeyCode::PageUp => menu.select(0),
+            KeyCode::End | KeyCode::PageDown => menu.select(usize::MAX),
+            KeyCode::Esc | KeyCode::Char('.' | 'q') => self.action_menu = None,
+            _ => {}
+        }
+        Ok(())
     }
 
     fn handle_help_key(&mut self, key: KeyEvent) {
@@ -4296,7 +4459,7 @@ impl App {
     }
 
     pub(crate) fn inbox_action_bar(&self) -> String {
-        let mut text = String::from("^Q:Quit ?:Help g:GoToMailbox G:Accounts c:Compose");
+        let mut text = String::from("^Q:Quit ?:Help .:Menu g:GoToMailbox G:Accounts c:Compose");
 
         if let Some(real_idx) = self.real_selected_index()
             && let Some(msg) = self.mailbox.messages.get(real_idx)
@@ -4900,7 +5063,7 @@ impl App {
                 view.scroll_pages(-1);
             }
             KeyCode::Char('h' | 'H') => view.toggle_headers(),
-            KeyCode::Char('.') | KeyCode::Char('u') => {
+            KeyCode::Char('u') => {
                 view.unformatted = !view.unformatted;
                 view.position = None;
                 view.info_line = Some(if view.unformatted {
@@ -8448,6 +8611,7 @@ mod tests {
             pending_navigation: None,
             folder_picker: None,
             help: None,
+            action_menu: None,
             save_attachment: None,
             outgoing: None,
             unsubscribing: None,
@@ -11373,6 +11537,60 @@ mod tests {
             pump_until(&mut app, "the send to finish", |app| app.compose.is_none());
         }
         assert_eq!(backend.sent.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn the_menu_offers_what_applies_and_does_it() {
+        let mut app = test_app(vec![
+            make_message(1, MessageStatus::New),
+            make_message(2, MessageStatus::Read),
+        ]);
+        let labels = |app: &App| {
+            let menu = app.action_menu().expect("the menu is open");
+            menu.items()
+                .iter()
+                .map(|item| item.label)
+                .collect::<Vec<_>>()
+        };
+        app.mailbox.selected = Some(0);
+        press(&mut app, KeyCode::Char('.'));
+        assert!(labels(&app).contains(&"Mark as read"));
+        assert!(!labels(&app).contains(&"Commit everything scheduled"));
+
+        // By its key, and what it does goes for the message.
+        press(&mut app, KeyCode::Char('s'));
+        assert!(app.action_menu().is_none());
+        assert!(app.mailbox.messages[0].starred);
+
+        press(&mut app, KeyCode::Char('.'));
+        assert!(labels(&app).contains(&"Unstar"));
+        // By going there.
+        let delete = labels(&app)
+            .iter()
+            .position(|label| *label == "Delete")
+            .expect("it can be deleted");
+        for _ in 0..delete {
+            press(&mut app, KeyCode::Down);
+        }
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.mailbox.messages[0].status, MessageStatus::Deleted);
+
+        app.mailbox.selected = Some(0);
+        press(&mut app, KeyCode::Char('.'));
+        let offered = labels(&app);
+        assert!(offered.contains(&"Take back what is scheduled"));
+        assert!(offered.contains(&"Commit everything scheduled"));
+        assert!(!offered.contains(&"Delete"));
+        press(&mut app, KeyCode::Esc);
+        assert!(app.action_menu().is_none());
+        assert_eq!(app.scheduled_actions.len(), 1);
+    }
+
+    #[test]
+    fn there_is_no_menu_without_a_message() {
+        let mut app = test_app(vec![]);
+        press(&mut app, KeyCode::Char('.'));
+        assert!(app.action_menu().is_none());
     }
 
     #[test]

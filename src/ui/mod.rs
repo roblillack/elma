@@ -4,6 +4,7 @@
 //! widgets.  All layout decisions are centralised here so the controller logic in
 //! [`crate::app`] remains agnostic of the terminal representation.
 
+use crate::action_menu::{ActionItem, ActionMenu};
 use crate::app::{
     ActiveView, App, AttachmentUse, ComposeButton, ComposeField, ComposeFocus, ComposeState,
     FolderListState, FolderPicker, FolderPurpose, LoadPhase, LoadingState, MessageViewState,
@@ -99,6 +100,10 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App, theme: Theme) {
 
     if let Some(menu) = app.shortcut_menu() {
         render_shortcut_menu(frame, menu, theme.focused());
+    }
+
+    if let Some(menu) = app.action_menu() {
+        render_action_menu(frame, menu, theme.focused());
     }
 
     if let Some(picker) = app.folder_picker()
@@ -1492,6 +1497,7 @@ fn render_message_table(frame: &mut Frame<'_>, app: &mut App, area: Rect, theme:
         .row_highlight_style(theme.selection_style(
             !(app.search_state().is_some_and(|s| s.2)
                 || app.shortcut_menu().is_some()
+                || app.action_menu().is_some()
                 || app.help_screen().is_some()),
         ))
         .highlight_symbol("");
@@ -1795,6 +1801,60 @@ const FOLDER_PICKER_ROWS: usize = 12;
 
 /// Draw the folder picker in the middle of the screen, returning where the
 /// cursor goes in its query field.
+fn render_action_menu(frame: &mut Frame<'_>, menu: &ActionMenu, surface: Surface) {
+    let items = menu.items();
+    let keys: Vec<String> = items.iter().map(ActionItem::key_name).collect();
+    let key_width = keys.iter().map(|key| key.width()).max().unwrap_or(0);
+    let label_width = items.iter().map(|item| item.label.width()).max();
+    let label_width = label_width.unwrap_or(0);
+    // A blank on either side, and two between the columns.
+    let content_width = key_width + label_width + 4;
+
+    let screen = frame.area();
+    let width = (content_width as u16 + 2).min(screen.width);
+    // The bars at the top and bottom stay in sight.
+    let height = (items.len() as u16 + 2).min(screen.height.saturating_sub(2));
+    if width < 10 || height < 3 {
+        return;
+    }
+    let area = Rect::new(
+        screen.x + (screen.width - width) / 2,
+        screen.y + (screen.height - height) / 2,
+        width,
+        height,
+    );
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .style(surface.style())
+        .border_style(surface.border_style())
+        .border_type(surface.border_type())
+        .title_top(surface.title("Message"))
+        .title_bottom(surface.key_hints(&[("Enter", "Do it"), ("Esc", "Close")]));
+    let rows = usize::from(block.inner(area).height);
+    let top = (menu.selected() + 1).saturating_sub(rows);
+
+    let lines: Vec<Line> = items
+        .iter()
+        .zip(&keys)
+        .enumerate()
+        .skip(top)
+        .map(|(index, (item, key))| {
+            let key = Span::raw(format!(" {key:<key_width$}  "));
+            let label = Span::raw(format!("{:<label_width$} ", item.label));
+            if index == menu.selected() {
+                Line::from(vec![key, label]).style(surface.select_style())
+            } else {
+                Line::from(vec![key.style(surface.hot_style()), label])
+            }
+        })
+        .collect();
+    frame.render_widget(Clear, area);
+    frame.render_widget(
+        Paragraph::new(lines).style(surface.style()).block(block),
+        area,
+    );
+}
+
 fn render_folder_picker(
     frame: &mut Frame<'_>,
     picker: &FolderPicker,
@@ -2449,7 +2509,7 @@ fn message_lines(view: &MessageViewState, area_width: u16, theme: Theme) -> Vec<
 }
 
 fn message_action_bar(app: &App, view: &MessageViewState) -> String {
-    let mut text = String::from("q:Close ?:Help");
+    let mut text = String::from("q:Close ?:Help .:Menu");
     if app.has_scheduled_actions() {
         text.push_str(" $:Commit");
     }
