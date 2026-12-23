@@ -7,6 +7,7 @@
 //! What only some servers can do -- Gmail's labels, `MOVE`, `IDLE` -- is in
 //! [`Features`], and everything else gets by without.
 
+use super::web::percent_encode;
 use crate::{
     backend::{
         ActionStatus, BackendEvent, FAILURES_BEFORE_REPORT, LeafPart, MailBackend, MailboxSnapshot,
@@ -718,6 +719,34 @@ pub struct ImapConfig {
     pub smtp_password: String,
 }
 
+/// Where Gmail's mail is, for Google Workspace accounts as well.
+const GMAIL_HOST: &str = "imap.gmail.com";
+
+/// The page `view` of the Gmail account `email`.
+fn gmail_url(email: &str, view: &str) -> String {
+    let account = percent_encode(email);
+    format!("https://mail.google.com/mail/?authuser={account}#{view}")
+}
+
+/// What Gmail's web interface calls `mailbox`.
+fn gmail_folder(mailbox: MailboxKind) -> String {
+    let name = match mailbox {
+        MailboxKind::Inbox => "inbox",
+        MailboxKind::Starred => "starred",
+        MailboxKind::Important => "imp",
+        MailboxKind::Sent => "sent",
+        MailboxKind::Drafts => "drafts",
+        MailboxKind::Archive => "all",
+        MailboxKind::Spam => "spam",
+        MailboxKind::Trash => "trash",
+        MailboxKind::Folder(folder) => {
+            let label = percent_encode(&folder.name).replace("%20", "+");
+            return format!("label/{label}");
+        }
+    };
+    name.to_string()
+}
+
 /// What a server can do beyond plain IMAP.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Features {
@@ -894,6 +923,8 @@ struct StoredMessage {
     message: Message,
     seq: u32,
     uid: u32,
+    /// The `Message-ID` header, without the angle brackets.
+    header_id: Option<String>,
 }
 
 /// A line of `LIST` output.
@@ -1052,7 +1083,7 @@ impl ImapBackend {
         };
         Self::with_features(
             ImapConfig {
-                imap: server("imap.gmail.com", 993),
+                imap: server(GMAIL_HOST, 993),
                 smtp: server("smtp.gmail.com", 465),
                 username: email.clone(),
                 password: password.clone(),
@@ -1134,6 +1165,33 @@ impl MailBackend for ImapBackend {
             ));
         }
         Ok(folders)
+    }
+
+    fn has_web_interface(&self) -> bool {
+        self.inner
+            .account
+            .imap
+            .host
+            .eq_ignore_ascii_case(GMAIL_HOST)
+    }
+
+    fn web_url(&self, mailbox: MailboxKind, message: Option<MessageId>) -> Result<Option<String>> {
+        if !self.has_web_interface() {
+            return Ok(None);
+        }
+        let email = &self.inner.account.email;
+        let Some(message) = message else {
+            return Ok(Some(gmail_url(email, &gmail_folder(mailbox))));
+        };
+        let header_id = self.inner.runtime.block_on(async {
+            let state = self.inner.state.lock().await;
+            state.messages.get(&message)?.header_id.clone()
+        });
+        Ok(header_id.map(|id| {
+            // A search leaves out Spam and Trash, unless told otherwise.
+            let query = percent_encode(&format!("in:anywhere rfc822msgid:{id}"));
+            gmail_url(email, &format!("search/{}", query.replace("%20", "+")))
+        }))
     }
 
     /// Fetch `mailbox` and subscribe to the server's notifications for it.
@@ -3750,7 +3808,19 @@ fn build_message_from_attrs(
         has_attachments,
     };
 
-    Ok(Some(StoredMessage { message, seq, uid }))
+    let header_id = envelope
+        .message_id
+        .as_ref()
+        .map(|id| String::from_utf8_lossy(id))
+        .map(|id| id.trim().trim_matches(['<', '>']).to_string())
+        .filter(|id| !id.is_empty());
+
+    Ok(Some(StoredMessage {
+        message,
+        seq,
+        uid,
+        header_id,
+    }))
 }
 
 /// Whether the message described by this BODYSTRUCTURE carries an attachment.
@@ -4507,6 +4577,7 @@ mod tests {
             message,
             seq,
             uid: id as u32,
+            header_id: None,
         }
     }
 
@@ -4530,7 +4601,12 @@ mod tests {
             has_attachments: false,
         };
 
-        StoredMessage { message, seq, uid }
+        StoredMessage {
+            message,
+            seq,
+            uid,
+            header_id: None,
+        }
     }
 
     // ---------------------------------------------------------------
@@ -5328,6 +5404,43 @@ mod tests {
             .recv_timeout(Duration::from_secs(10))
             .expect("the action to finish")
             .result
+    }
+
+    #[test]
+    fn messages_and_folders_have_an_address_at_gmail() {
+        let server = FakeServer::start([5]);
+        let backend = plain_account(&server, server.address());
+        let (snapshot, _events) = backend.load_mailbox(MailboxKind::Inbox).expect("the inbox");
+        let message = Some(snapshot.messages[0].id);
+        assert_eq!(backend.web_url(MailboxKind::Inbox, message).unwrap(), None);
+
+        let gmail = ImapBackend::gmail("ada+x@gmail.com", "secret").expect("a backend");
+        let folder = |kind| gmail.web_url(kind, None).unwrap().expect("an address");
+        assert_eq!(
+            folder(MailboxKind::Trash),
+            "https://mail.google.com/mail/?authuser=ada%2Bx%40gmail.com#trash"
+        );
+        let label = MailboxKind::Folder(Folder::intern("Jobs/New ones", "Jobs/New ones"));
+        assert!(folder(label).ends_with("#label/Jobs%2FNew+ones"));
+
+        // As if the message had come from there.
+        let messages = backend.inner.runtime.block_on(async {
+            let mut state = backend.inner.state.lock().await;
+            std::mem::take(&mut state.messages)
+        });
+        gmail.inner.runtime.block_on(async {
+            gmail.inner.state.lock().await.messages = messages;
+        });
+        assert_eq!(
+            gmail
+                .web_url(MailboxKind::Inbox, message)
+                .unwrap()
+                .as_deref(),
+            Some(
+                "https://mail.google.com/mail/?authuser=ada%2Bx%40gmail.com\
+                 #search/in%3Aanywhere+rfc822msgid%3A5%40example.com"
+            )
+        );
     }
 
     /// No IDLE, no MOVE, nothing said about folders, and no labels to ask for.

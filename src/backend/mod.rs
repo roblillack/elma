@@ -25,6 +25,7 @@ pub(crate) mod mime;
 pub mod mock;
 pub mod oauth;
 pub mod unavailable;
+pub mod web;
 
 /// A message has been sent, but there is no copy of it in the Sent folder.
 #[derive(Debug)]
@@ -380,6 +381,21 @@ pub trait MailBackend: Send + Sync {
     /// The default implementation simply delegates to [`apply_actions`](MailBackend::apply_actions).
     fn apply_immediate_actions(&self, actions: Vec<Action>) -> Result<Receiver<ActionStatus>> {
         self.apply_actions(actions)
+    }
+    /// Whether [`web_url`](MailBackend::web_url) has anything to offer.
+    fn has_web_interface(&self) -> bool {
+        false
+    }
+    /// The address of `message`, or else of `mailbox`, in the web interface of
+    /// the account.  None if it has no address there.
+    ///
+    /// Called from a worker thread, so it may go to the server.
+    fn web_url(
+        &self,
+        _mailbox: MailboxKind,
+        _message: Option<MessageId>,
+    ) -> Result<Option<String>> {
+        Ok(None)
     }
     /// Send a fully composed message.
     ///
