@@ -3171,6 +3171,8 @@ impl ActionCommand {
             ActionType::MarkAsUnread => vec![Self::Flags("-FLAGS.SILENT (\\Seen)")],
             ActionType::MarkAsStarred => vec![Self::Flags("+FLAGS.SILENT (\\Flagged)")],
             ActionType::MarkAsUnstarred => vec![Self::Flags("-FLAGS.SILENT (\\Flagged)")],
+            ActionType::MarkAsAnswered => vec![Self::Flags("+FLAGS.SILENT (\\Answered)")],
+            ActionType::MarkAsForwarded => vec![Self::Flags("+FLAGS.SILENT ($Forwarded)")],
             ActionType::MarkAsImportant => vec![Self::Labels("+X-GM-LABELS (\\Important)")],
             ActionType::MarkAsUnimportant => vec![Self::Labels("-X-GM-LABELS (\\Important)")],
         }

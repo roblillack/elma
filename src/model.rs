@@ -426,6 +426,8 @@ pub enum ActionType {
     MarkAsRead,
     MarkAsUnread,
     MarkAsUnimportant,
+    MarkAsAnswered,
+    MarkAsForwarded,
     MoveToSpam,
 }
 

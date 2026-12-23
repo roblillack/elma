@@ -431,6 +431,8 @@ struct OutgoingOperation {
     kind: OutgoingKind,
     /// Draft this submission replaces; deleted once the backend accepts it.
     draft_id: Option<MessageId>,
+    /// See [`ComposeState::when_sent`].
+    when_sent: Option<Action>,
     receiver: Receiver<Result<(), String>>,
     started: Instant,
 }
@@ -845,6 +847,9 @@ pub(crate) struct ComposeState {
     /// Where in a conversation the message goes, for a reply and the draft of
     /// one.
     thread: Thread,
+    /// What to do to the message this one replies to or forwards, once it has
+    /// been sent.
+    when_sent: Option<Action>,
     focus: ComposeFocus,
     status: Option<String>,
     body_scroll: usize,
@@ -998,6 +1003,7 @@ impl Default for ComposeState {
             plain_text_lists: PlainTextLists::default(),
             draft_id: None,
             thread: Thread::default(),
+            when_sent: None,
             reply: None,
             focus: ComposeFocus::Field(ComposeField::To),
             status: None,
@@ -3652,26 +3658,7 @@ impl App {
                 // On failure, revert the local flag change.
                 if !batch.failed.is_empty() {
                     for (action, _error) in &batch.failed {
-                        if let Some(msg) = self
-                            .mailbox
-                            .messages
-                            .iter_mut()
-                            .find(|m| m.id == action.message_id)
-                        {
-                            match action.action_type {
-                                ActionType::MarkAsStarred => msg.starred = false,
-                                ActionType::MarkAsUnstarred => msg.starred = true,
-                                ActionType::MarkAsImportant => msg.important = false,
-                                ActionType::MarkAsUnimportant => msg.important = true,
-                                ActionType::MarkAsRead => {
-                                    msg.status = MessageStatus::New;
-                                }
-                                ActionType::MarkAsUnread => {
-                                    msg.status = MessageStatus::Read;
-                                }
-                                _ => {}
-                            }
-                        }
+                        self.revert_flag(action);
                     }
                     let summary = format!(
                         "Failed to apply {} action(s): {}",
@@ -4981,6 +4968,7 @@ impl App {
         kind: ReplyKind,
     ) {
         let mut compose = self.new_compose();
+        compose.when_sent = Some(Action::new(ActionType::MarkAsAnswered, message.id));
         let subject = prefix_subject(&message.subject, "Re:");
         compose.set_field_text(ComposeField::Subject, subject);
 
@@ -5024,6 +5012,7 @@ impl App {
         loaded: LoadedMessage,
     ) {
         let mut compose = self.new_compose();
+        compose.when_sent = Some(Action::new(ActionType::MarkAsForwarded, message.id));
         let subject = prefix_subject(&message.subject, "Fwd:");
         compose.set_field_text(ComposeField::Subject, subject);
         compose.set_body(build_forward_document(&document, message));
@@ -5909,6 +5898,10 @@ impl App {
         self.outgoing = Some(OutgoingOperation {
             kind,
             draft_id,
+            when_sent: self
+                .compose
+                .as_ref()
+                .and_then(|compose| compose.when_sent.clone()),
             receiver,
             started: Instant::now(),
         });
@@ -5960,6 +5953,13 @@ impl App {
                             }
                         };
                     }
+                }
+
+                if op.kind == OutgoingKind::Send
+                    && let Some(action) = op.when_sent
+                    && let Err(err) = self.mark_original(action)
+                {
+                    status = format!("Message sent but failed to mark the original: {err:#}");
                 }
 
                 self.compose = None;
@@ -6115,6 +6115,59 @@ impl App {
             current_status,
         ));
         ScheduleOutcome::Added
+    }
+
+    /// Mark the message just replied to or forwarded as such.
+    fn mark_original(&mut self, action: Action) -> Result<()> {
+        let original = self
+            .mailbox
+            .messages
+            .iter_mut()
+            .find(|message| message.id == action.message_id);
+        if let Some(message) = original {
+            let mark = match action.action_type {
+                ActionType::MarkAsForwarded => &mut message.forwarded,
+                _ => &mut message.answered,
+            };
+            if *mark {
+                return Ok(());
+            }
+            *mark = true;
+        }
+
+        let result = self.submit_immediate_actions(vec![action.clone()]);
+        if result.is_err() {
+            self.revert_flag(&action);
+        }
+        self.sync_message_view_state();
+        result
+    }
+
+    /// Show the flag `action` was to change as it was before.
+    fn revert_flag(&mut self, action: &Action) {
+        let Some(message) = self
+            .mailbox
+            .messages
+            .iter_mut()
+            .find(|message| message.id == action.message_id)
+        else {
+            return;
+        };
+        match action.action_type {
+            ActionType::MarkAsStarred => message.starred = false,
+            ActionType::MarkAsUnstarred => message.starred = true,
+            ActionType::MarkAsImportant => message.important = false,
+            ActionType::MarkAsUnimportant => message.important = true,
+            ActionType::MarkAsRead => message.status = MessageStatus::New,
+            ActionType::MarkAsUnread => message.status = MessageStatus::Read,
+            ActionType::MarkAsAnswered => message.answered = false,
+            ActionType::MarkAsForwarded => message.forwarded = false,
+            ActionType::Delete
+            | ActionType::Archive
+            | ActionType::MoveToSpam
+            | ActionType::MoveToInboxUnread
+            | ActionType::MoveToInboxRead => {}
+        }
     }
 
     fn toggle_star(&mut self) {
@@ -9017,6 +9070,65 @@ mod tests {
     }
 
     #[test]
+    fn sending_a_reply_or_forward_marks_the_original() {
+        let send = |app: &mut App, kind| {
+            app.compose
+                .as_mut()
+                .expect("compose is open")
+                .set_field_text(ComposeField::To, "bob@example.com");
+            app.submit_outgoing(kind).unwrap();
+            pump_until(app, "the message to go out", |app| app.outgoing.is_none());
+            assert!(app.compose.is_none());
+        };
+        let marks = |app: &App| {
+            let message = &app.mailbox.messages[0];
+            (message.answered, message.forwarded)
+        };
+        let backend = Arc::new(DeferredBackend::new());
+        let mut app = test_app_with_backend(
+            vec![make_message(1, MessageStatus::Read)],
+            Arc::clone(&backend) as Arc<dyn MailBackend>,
+        );
+        let open = |app: &mut App, key| {
+            press(app, KeyCode::Char(key));
+            pump_until(app, "compose to open", |app| app.compose.is_some());
+        };
+
+        open(&mut app, 'r');
+        send(&mut app, OutgoingKind::Draft);
+        assert_eq!(marks(&app), (false, false), "nothing has been sent yet");
+
+        open(&mut app, 'r');
+        send(&mut app, OutgoingKind::Send);
+        assert_eq!(marks(&app), (true, false));
+        assert_eq!(app.mailbox.status_line.as_deref(), Some("Message sent."));
+
+        open(&mut app, 'f');
+        send(&mut app, OutgoingKind::Send);
+        assert_eq!(marks(&app), (true, true));
+
+        let submitted: Vec<_> = backend
+            .pending
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(|(actions, _)| actions)
+            .map(|action| (action.action_type, action.message_id))
+            .collect();
+        assert_eq!(
+            submitted,
+            [
+                (ActionType::MarkAsAnswered, 1),
+                (ActionType::MarkAsForwarded, 1)
+            ]
+        );
+
+        backend.complete_with_failures(&[1].into_iter().collect());
+        app.poll_commit_updates();
+        assert_eq!(marks(&app), (false, false), "the server has neither");
+    }
+
+    #[test]
     fn ctrl_q_quits_from_the_viewer() {
         let mut app = test_app(vec![make_message(1, MessageStatus::Read)]);
         press(&mut app, KeyCode::Enter);
@@ -10603,6 +10715,7 @@ mod tests {
         app.outgoing = Some(OutgoingOperation {
             kind: OutgoingKind::Send,
             draft_id: None,
+            when_sent: None,
             receiver,
             started: Instant::now(),
         });
