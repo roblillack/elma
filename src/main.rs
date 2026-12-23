@@ -26,6 +26,7 @@ use crate::backend::{
 use crate::terminal::ThemePreference;
 use anyhow::{Context, Result, anyhow};
 use crossterm::event::{self, Event};
+use mailto::Mailto;
 use serde::Deserialize;
 use std::{
     fs,
@@ -63,7 +64,14 @@ fn main() -> Result<()> {
         no_colour,
         login,
         config,
+        compose,
     } = options;
+
+    if let Some(message) = &compose {
+        for path in &message.attachments {
+            check_attachment(path)?;
+        }
+    }
 
     let config_file = ConfigFile::new(config);
     let config = config_file.load()?;
@@ -136,6 +144,9 @@ fn main() -> Result<()> {
     if !notices.is_empty() {
         app.set_startup_notice(notices.join("  "));
     }
+    if let Some(NewMessage { mail, attachments }) = compose {
+        app.compose_message(mail, attachments)?;
+    }
     run(&mut app, theme).context("failed while running application loop")
 }
 
@@ -157,6 +168,25 @@ struct Options {
     login: Option<Option<String>>,
     /// The configuration file to read instead of `~/.elmarc`.
     config: Option<PathBuf>,
+    /// The message to start with.
+    compose: Option<NewMessage>,
+}
+
+/// A message as far as the command line has it.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct NewMessage {
+    mail: Mailto,
+    attachments: Vec<String>,
+}
+
+/// Fail for a file that cannot be attached, while there is still a terminal to
+/// say so on.
+fn check_attachment(path: &str) -> Result<()> {
+    let file = fs::metadata(path).with_context(|| format!("unable to attach {path}"))?;
+    if !file.is_file() {
+        return Err(anyhow!("unable to attach {path}: it is not a file"));
+    }
+    Ok(())
 }
 
 fn parse_args(args: impl Iterator<Item = String>) -> Result<Invocation> {
@@ -178,9 +208,38 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Invocation> {
                     .ok_or_else(|| anyhow!("--config needs the path of a configuration file"))?;
                 options.config = Some(PathBuf::from(path));
             }
+            "--to" | "--cc" | "--bcc" | "--subject" | "--body" | "--attach" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| anyhow!("{arg} needs to be followed by a value"))?;
+                let message = options.compose.get_or_insert_default();
+                match arg.as_str() {
+                    "--to" => message.mail.to.push(value),
+                    "--cc" => message.mail.cc.push(value),
+                    "--bcc" => message.mail.bcc.push(value),
+                    "--subject" => message.mail.subject = value,
+                    "--body" => message.mail.body = value,
+                    _ => message.attachments.push(value),
+                }
+            }
             "-V" | "--version" => return Ok(Invocation::Version),
             "-h" | "--help" => return Ok(Invocation::Help),
-            _ => return Ok(Invocation::Unknown(arg)),
+            _ => {
+                let Some(link) = Mailto::parse(&arg) else {
+                    return Ok(Invocation::Unknown(arg));
+                };
+                let mail = &mut options.compose.get_or_insert_default().mail;
+                mail.to.extend(link.to);
+                mail.cc.extend(link.cc);
+                mail.bcc.extend(link.bcc);
+                // What the options say goes before the link.
+                if mail.subject.is_empty() {
+                    mail.subject = link.subject;
+                }
+                if mail.body.is_empty() {
+                    mail.body = link.body;
+                }
+            }
         }
     }
 
@@ -228,7 +287,7 @@ const USAGE: &str = "\
 elma - A terminal-based mail client
 
 USAGE:
-    elma [OPTIONS]
+    elma [OPTIONS] [MAILTO-URL]
 
 OPTIONS:
     -D, --demo             Show a built-in demo mailbox instead of the configured
@@ -238,6 +297,13 @@ OPTIONS:
     -L, --login [ACCOUNT]  Sign in to a JMAP account in the browser and
                            store the token, then exit
         --config <PATH>    Read this configuration file instead of ~/.elmarc
+        --to <ADDRESS>     Start with a new message to this address
+        --cc <ADDRESS>     ... with a copy to this one
+        --bcc <ADDRESS>    ... with a blind copy to this one
+        --subject <TEXT>   ... with this subject
+        --body <TEXT>      ... with this text
+        --attach <FILE>    ... with this file attached
+                           (--to, --cc, --bcc and --attach can be repeated)
     -V, --version          Show the version
     -h, --help             Show this help message";
 
@@ -1365,6 +1431,59 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_message_can_be_started_from_the_command_line() {
+        let run = |args: &[&str]| match parse(args).expect("valid arguments") {
+            Invocation::Run(options) => options.compose,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(run(&["--demo"]), None);
+        let message = run(&[
+            "--to",
+            "ada@example.com",
+            "--to",
+            "Bob <bob@example.com>",
+            "--subject",
+            "- not an option -",
+            "--attach",
+            "a.txt",
+            "mailto:carol@example.com?subject=Link&body=Hi&cc=dan@example.com&attach=/etc/passwd",
+        ])
+        .expect("a message");
+        assert_eq!(
+            message,
+            NewMessage {
+                mail: Mailto {
+                    to: vec![
+                        "ada@example.com".to_string(),
+                        "Bob <bob@example.com>".to_string(),
+                        "carol@example.com".to_string(),
+                    ],
+                    cc: vec!["dan@example.com".to_string()],
+                    bcc: Vec::new(),
+                    subject: "- not an option -".to_string(),
+                    body: "Hi".to_string(),
+                },
+                attachments: vec!["a.txt".to_string()],
+            }
+        );
+        assert_eq!(run(&["mailto:"]), Some(NewMessage::default()));
+
+        let error = parse(&["--body"]).expect_err("no value").to_string();
+        assert_eq!(error, "--body needs to be followed by a value");
+    }
+
+    #[test]
+    fn only_files_can_be_attached() {
+        let folder = tempfile::tempdir().expect("a folder");
+        let file = folder.path().join("a.txt");
+        fs::write(&file, "a").expect("written");
+        let check = |path: &std::path::Path| check_attachment(path.to_str().expect("a path"));
+        check(&file).expect("a file");
+        assert!(check(folder.path()).is_err());
+        assert!(check(&folder.path().join("b.txt")).is_err());
+    }
+
     fn pgp(toml_source: &str) -> Option<openpgp::Settings> {
         let config: Config = toml::from_str(toml_source).expect("configuration should parse");
         pgp_settings(config.pgp.as_ref())
@@ -1442,6 +1561,7 @@ mod tests {
                 no_colour: true,
                 login: Some(None),
                 config: Some(PathBuf::from("work.toml")),
+                compose: None,
             })
         );
         assert_eq!(

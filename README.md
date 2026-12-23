@@ -62,6 +62,27 @@ shows what is wrong; the other accounts are not affected.
 `--config <path>` reads another file instead of `~/.elmarc`, also together with
 `--login`.
 
+To start with a new message, say what is known about it already:
+
+```bash
+elma --to ada@example.com --subject "Minutes" --attach minutes.pdf
+elma "mailto:ada@example.com?subject=Minutes"
+```
+
+`--cc`, `--bcc` and `--body` work the same way. The compose view opens with all of
+it filled in, and nothing is sent until you do so there. A `mailto:` URL cannot
+attach files. On Linux, a desktop entry makes Elma available as the default mail
+application:
+
+```ini
+[Desktop Entry]
+Type=Application
+Name=Elma
+Exec=elma %u
+Terminal=true
+MimeType=x-scheme-handler/mailto;
+```
+
 `type` is accepted as a spelling of `backend`, and `username` as a spelling of
 `email`. A key Elma does not know is an error, which names the key and where it
 is.
