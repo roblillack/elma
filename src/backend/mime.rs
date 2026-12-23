@@ -165,7 +165,7 @@ impl Collector<'_> {
             return Ok(());
         }
 
-        self.collect_leaf(mail)
+        self.collect_leaf(mail, depth == 0)
     }
 
     /// RFC 3156 section 5: the first part is what was signed, byte for byte,
@@ -244,7 +244,8 @@ impl Collector<'_> {
         }
     }
 
-    fn collect_leaf(&mut self, mail: &ParsedMail<'_>) -> Result<()> {
+    /// `alone` is a message that is this one part and nothing else.
+    fn collect_leaf(&mut self, mail: &ParsedMail<'_>, alone: bool) -> Result<()> {
         let content_type = mail.ctype.mimetype.clone();
         let data = if mail.ctype.mimetype.starts_with("text/") {
             match mail.get_body() {
@@ -279,9 +280,16 @@ impl Collector<'_> {
         }
         .role();
 
+        // A message that is nothing but one text part is its own body, even when
+        // its mailer gave that part a file name.
+        let is_body = role == PartRole::Body
+            || (alone
+                && content_type.starts_with("text/")
+                && disposition_name != Some("attachment"));
+
         // Inline PGP lives in body text; an attached `.asc` file is left as
         // the file it is.
-        let data = if role == PartRole::Body && content_type.eq_ignore_ascii_case("text/plain") {
+        let data = if is_body && content_type.eq_ignore_ascii_case("text/plain") {
             self.inline_pgp(data)
         } else {
             data
@@ -299,10 +307,13 @@ impl Collector<'_> {
                 inline: role == PartRole::Inline,
             });
         }
-        self.parts.push(MessageContentPart {
-            content_type,
-            content: data,
-        });
+        // An attached file is never body text, whatever type it is of.
+        if is_body {
+            self.parts.push(MessageContentPart {
+                content_type,
+                content: data,
+            });
+        }
         Ok(())
     }
 

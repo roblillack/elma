@@ -3686,7 +3686,53 @@ mod tests {
             Some(&b"PNG"[..]),
             "the bytes have to come with it, or there is nothing to save"
         );
-        assert!(content.part("image/png").is_some());
+        assert!(
+            content.part("image/png").is_none(),
+            "an image is no part of the body text"
+        );
+        assert!(content.part("text/html").is_some());
+    }
+
+    /// An attached file is not the body, even when it is of a type the body
+    /// could be.
+    #[test]
+    fn an_attached_html_file_is_not_taken_for_the_body() {
+        for headers in [
+            "Content-Type: text/html\r\nContent-Disposition: attachment; filename=\"r.html\"\r\n",
+            "Content-Type: text/html; name=\"r.html\"\r\n",
+            "Content-Type: text/html\r\nContent-Disposition: inline; filename=\"r.html\"\r\n",
+        ] {
+            let raw = format!(
+                "Content-Type: multipart/mixed; boundary=\"b\"\r\n\r\n\
+                 --b\r\nContent-Type: text/plain\r\n\r\nThe report is attached.\r\n\
+                 --b\r\n{headers}\r\n<h1>Report</h1>\r\n--b--\r\n"
+            );
+            let parsed = mailparse::parse_mail(raw.as_bytes()).expect("parsing the fixture");
+            let content = build_message_content(&parsed).expect("building content");
+
+            assert_eq!(content.parts.len(), 1, "{headers}");
+            assert_eq!(content.parts[0].content_type, "text/plain");
+            assert_eq!(content.attachments.len(), 1, "{headers}");
+            assert_eq!(content.attachments[0].filename.as_deref(), Some("r.html"));
+        }
+    }
+
+    #[test]
+    fn body_text_stays_the_body_when_its_mailer_names_it() {
+        // The root of a `multipart/related`, which carries a Content-ID.
+        let raw = "Content-Type: multipart/related; boundary=\"b\"\r\n\r\n\
+                   --b\r\nContent-Type: text/html\r\nContent-ID: <root@example.com>\r\n\r\n\
+                   <p>Hello</p>\r\n--b--\r\n";
+        let parsed = mailparse::parse_mail(raw.as_bytes()).expect("parsing the fixture");
+        let content = build_message_content(&parsed).expect("building content");
+        assert!(content.part("text/html").is_some());
+        assert!(content.attachments.is_empty());
+
+        // A message that is one part with a file name.
+        let raw = "Content-Type: text/plain; name=\"message.txt\"\r\n\r\nHello\r\n";
+        let parsed = mailparse::parse_mail(raw.as_bytes()).expect("parsing the fixture");
+        let content = build_message_content(&parsed).expect("building content");
+        assert!(content.part("text/plain").is_some());
     }
 
     #[test]
