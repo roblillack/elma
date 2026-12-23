@@ -18,6 +18,7 @@ use crate::help::HelpTopic;
 use crate::model::{MailboxKind, MessageAttachment, SecurityInfo, SecurityLevel, format_size};
 use crate::mouse::{Click, Clicks};
 use crate::viewer;
+use crate::welcome::{self, Section};
 use ratatui::{
     Frame,
     layout::{Alignment, Constraint, Direction, Layout, Rect},
@@ -148,6 +149,60 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App, theme: Theme) {
 
     render_help(frame, app, theme.focused());
     render_passphrase_prompt(frame, app, theme);
+}
+
+/// Say how to configure an account in the file at `config_path`, on a screen
+/// that has nothing else to show.
+pub(crate) fn render_welcome(
+    frame: &mut Frame<'_>,
+    config_path: &str,
+    theme: Theme,
+    clicks: &Clicks,
+) {
+    clicks.clear();
+    let surface = theme.focused();
+    let mut lines = Vec::new();
+    for section in welcome::instructions(config_path) {
+        if !lines.is_empty() {
+            lines.push(Line::raw(""));
+        }
+        match section {
+            Section::Text(text) => lines.push(Line::styled(text, surface.text_style())),
+            Section::Literal(text) => lines.extend(
+                text.lines()
+                    .map(|line| Line::styled(format!("  {line}"), surface.label_style())),
+            ),
+        }
+    }
+
+    let area = frame.area();
+    let content_width = lines.iter().map(Line::width).max().unwrap_or(0) as u16;
+    let width = content_width.saturating_add(4).min(area.width);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .style(surface.style())
+        .border_style(surface.border_style())
+        .border_type(surface.border_type())
+        .title_top(surface.title("Welcome to Elma"))
+        .title_bottom(surface.key_hints(&welcome::HINTS))
+        .padding(Padding::horizontal(1));
+    let paragraph = Paragraph::new(lines)
+        .style(surface.style())
+        .block(block)
+        .wrap(Wrap { trim: false });
+    let height = u16::try_from(paragraph.line_count(width))
+        .unwrap_or(u16::MAX)
+        .min(area.height);
+    let popup = Rect::new(
+        area.x + (area.width - width) / 2,
+        area.y + (area.height - height) / 2,
+        width,
+        height,
+    );
+    if popup.height > 0 {
+        clicks.add_hints(popup, &welcome::HINTS);
+    }
+    frame.render_widget(paragraph, popup);
 }
 
 /// List the keys of the current view, over that view.

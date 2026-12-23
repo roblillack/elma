@@ -54,6 +54,8 @@ mod ui;
 mod unsubscribe;
 #[path = "../../src/viewer.rs"]
 mod viewer;
+#[path = "../../src/welcome.rs"]
+mod welcome;
 
 mod mailbox;
 mod recorder;
