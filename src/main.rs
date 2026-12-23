@@ -3,12 +3,14 @@ mod backend;
 mod calendar;
 mod clock;
 mod help;
+mod mailto;
 mod model;
 mod openpgp;
 mod terminal;
 #[cfg(test)]
 mod test_harness;
 mod ui;
+mod unsubscribe;
 mod viewer;
 
 use crate::app::{AccountDescriptor, App, PlainTextLists};

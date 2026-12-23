@@ -11,11 +11,13 @@ use crate::backend::{
 use crate::calendar::{self, Invitation};
 use crate::clock;
 use crate::help::{HelpScreen, HelpTopic};
+use crate::mailto::percent_decode;
 use crate::model::{
     Action, ActionType, MailboxKind, Message, MessageAttachment, MessageContent,
     MessageContentPart, MessageId, MessageStatus, SecurityInfo, format_size, padded_sender,
 };
 use crate::openpgp::prompt::{PassphraseQueue, PassphraseRequest, PendingPassphrase};
+use crate::unsubscribe::{self, Unsubscribe};
 use anyhow::{Context, Result, anyhow};
 use crossterm::{
     cursor::Show,
@@ -587,6 +589,7 @@ pub struct App {
     save_attachment: Option<SaveAttachmentDialog>,
     /// Send or draft-save running on a worker thread.
     outgoing: Option<OutgoingOperation>,
+    unsubscribing: Option<UnsubscribeOperation>,
     /// Set when something took the screen away from the renderer, so the next
     /// frame has to be painted in full rather than diffed against a screen that
     /// no longer holds what the renderer last drew.
@@ -611,6 +614,12 @@ pub struct App {
 
 /// Opens a file or a URL outside of Elma.
 pub(crate) type Opener = Box<dyn Fn(&OsStr) -> io::Result<()>>;
+
+/// A request to leave a mailing list, on its way.
+struct UnsubscribeOperation {
+    receiver: Receiver<Result<(), String>>,
+    started: Instant,
+}
 
 /// The passphrase being typed for a worker that is waiting on it.
 pub(crate) struct PassphrasePrompt {
@@ -637,6 +646,7 @@ enum Confirmation {
     Quit,
     /// Open the file at this path, although it is a program.
     OpenAttachment(PathBuf),
+    Unsubscribe(Unsubscribe),
 }
 
 struct PendingConfirmation {
@@ -857,6 +867,8 @@ pub(crate) struct MessageViewState {
     position: Option<(usize, u16)>,
     /// The event the message is an invitation to.
     pub(crate) invitation: Option<Invitation>,
+    /// The way off the mailing list the message came over.
+    pub(crate) unsubscribe: Option<Unsubscribe>,
     pub(crate) unformatted: bool,
     /// Whether all headers are shown, rather than the usual few.
     pub(crate) all_headers: bool,
@@ -2680,6 +2692,7 @@ impl App {
             help: None,
             save_attachment: None,
             outgoing: None,
+            unsubscribing: None,
             needs_full_redraw: false,
             confirmation: None,
             passphrase: None,
@@ -2794,6 +2807,7 @@ impl App {
                     Confirmation::DiscardCompose => self.cancel_compose(),
                     Confirmation::Quit => self.should_quit = true,
                     Confirmation::OpenAttachment(path) => self.open_written_attachment(&path),
+                    Confirmation::Unsubscribe(way) => self.unsubscribe(way),
                 }
             }
             return Ok(());
@@ -3462,6 +3476,7 @@ impl App {
         }
         self.poll_save_attachment_operation();
         self.poll_outgoing_operation();
+        self.poll_unsubscribe_operation();
 
         // Every account, not just the visible one -- for the same reason
         // `poll_mailbox_loader` does it: a background account has to stay
@@ -4378,6 +4393,13 @@ impl App {
             .map(|op| (op.label.as_str(), clock::elapsed(op.started)))
     }
 
+    /// Elapsed time of the request to leave a mailing list in flight.
+    pub(crate) fn pending_unsubscribe(&self) -> Option<std::time::Duration> {
+        self.unsubscribing
+            .as_ref()
+            .map(|op| clock::elapsed(op.started))
+    }
+
     /// Label and elapsed time of the send or draft save in flight.
     pub(crate) fn pending_outgoing(&self) -> Option<(&str, std::time::Duration)> {
         self.outgoing
@@ -4609,6 +4631,11 @@ impl App {
             return Ok(());
         }
 
+        if matches!(key.code, KeyCode::Char('U')) {
+            self.request_unsubscribe();
+            return Ok(());
+        }
+
         if matches!(key.code, KeyCode::Char('+') | KeyCode::Char('=')) {
             let current_id = self.message_view.as_ref().map(|view| view.message_id);
             self.mark_selected_important(true);
@@ -4685,7 +4712,7 @@ impl App {
                 view.scroll_pages(-1);
             }
             KeyCode::Char('h' | 'H') => view.toggle_headers(),
-            KeyCode::Char('.') | KeyCode::Char('u') | KeyCode::Char('U') => {
+            KeyCode::Char('.') | KeyCode::Char('u') => {
                 view.unformatted = !view.unformatted;
                 view.position = None;
                 view.info_line = Some(if view.unformatted {
@@ -6087,6 +6114,9 @@ impl App {
         {
             return Some("Quit and discard the message you are writing? (y/n)".to_string());
         }
+        if self.unsubscribing.is_some() {
+            return Some("You are still being unsubscribed. Quit anyway? (y/n)".to_string());
+        }
         if self
             .accounts
             .iter()
@@ -6115,6 +6145,84 @@ impl App {
         self.confirmation
             .as_ref()
             .map(|pending| pending.question.as_str())
+    }
+
+    /// Ask whether to leave the mailing list the open message came over.
+    fn request_unsubscribe(&mut self) {
+        // The status line already shows the one on its way.
+        if self.unsubscribing.is_some() {
+            return;
+        }
+        let Some(view) = self.message_view.as_mut() else {
+            return;
+        };
+        match view.unsubscribe.clone() {
+            Some(way) => {
+                self.confirmation = Some(PendingConfirmation {
+                    question: way.question(),
+                    kind: Confirmation::Unsubscribe(way),
+                });
+            }
+            None => {
+                view.info_line = Some("This message does not say how to unsubscribe".to_string());
+            }
+        }
+    }
+
+    fn unsubscribe(&mut self, way: Unsubscribe) {
+        if let Unsubscribe::Web(url) = &way {
+            let status = match (self.opener)(OsStr::new(url.as_str())) {
+                Ok(()) => "Opened the page to unsubscribe".to_string(),
+                Err(err) => format!("Cannot open {url}: {err}"),
+            };
+            self.report(status);
+            return;
+        }
+
+        let backend = Arc::clone(&self.backend);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let result = match way {
+                Unsubscribe::Mail { to, subject, body } => backend.send_message(OutgoingMessage {
+                    to: vec![to],
+                    subject,
+                    text_body: body,
+                    ..Default::default()
+                }),
+                Unsubscribe::OneClick(url) | Unsubscribe::Web(url) => unsubscribe::request(&url),
+            };
+            let _ = sender.send(result.map_err(|err| format!("{err:#}")));
+        });
+        self.unsubscribing = Some(UnsubscribeOperation {
+            receiver,
+            started: Instant::now(),
+        });
+    }
+
+    fn poll_unsubscribe_operation(&mut self) {
+        let Some(op) = self.unsubscribing.as_ref() else {
+            return;
+        };
+        let result = match op.receiver.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => {
+                Err("the worker thread exited unexpectedly".to_string())
+            }
+        };
+        self.unsubscribing = None;
+        self.report(match result {
+            Ok(()) => "Asked to be unsubscribed".to_string(),
+            Err(err) => format!("Failed to unsubscribe: {err}"),
+        });
+    }
+
+    /// Show `status` at the bottom of the open message, or of the list.
+    fn report(&mut self, status: String) {
+        match self.message_view.as_mut() {
+            Some(view) => view.info_line = Some(status),
+            None => self.mailbox.status_line = Some(status),
+        }
     }
 
     fn cancel_compose(&mut self) {
@@ -6959,6 +7067,7 @@ impl App {
         self.sync_attachment_indicator(message_id, has_attachments);
 
         let body = body_sections(&content);
+        let unsubscribe = Unsubscribe::from_headers(&content.headers);
         let invitation = content.calendar().and_then(|source| {
             calendar::parse(
                 &String::from_utf8_lossy(source),
@@ -7003,6 +7112,7 @@ impl App {
             height: 0,
             position: None,
             invitation,
+            unsubscribe,
             unformatted: false,
             all_headers: false,
             info_line: None,
@@ -7638,30 +7748,6 @@ fn unescape_path_chars(text: &str) -> String {
     out
 }
 
-/// Decode `%XX` escapes in a `file://` URL path.
-///
-/// Invalid escapes are passed through verbatim rather than dropped, so a
-/// malformed URL still produces a path the user can recognise in the error
-/// message.
-fn percent_decode(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
-    let mut idx = 0;
-    while idx < bytes.len() {
-        if bytes[idx] == b'%' && idx + 2 < bytes.len() {
-            let hex = &text[idx + 1..idx + 3];
-            if let Ok(byte) = u8::from_str_radix(hex, 16) {
-                out.push(byte);
-                idx += 3;
-                continue;
-            }
-        }
-        out.push(bytes[idx]);
-        idx += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 /// Content type to send an attached file as, derived from its extension.
 ///
 /// `mime_guess` carries the full extension table -- a hand-written one always
@@ -7753,6 +7839,7 @@ impl App {
                 || account.message_loader.is_some()
                 || !account.commit_batches.is_empty()
         }) || self.outgoing.is_some()
+            || self.unsubscribing.is_some()
             || self
                 .folder_picker
                 .as_ref()
@@ -8016,6 +8103,7 @@ mod tests {
             help: None,
             save_attachment: None,
             outgoing: None,
+            unsubscribing: None,
             needs_full_redraw: false,
             confirmation: None,
             passphrase: None,
@@ -10496,6 +10584,92 @@ mod tests {
         );
     }
 
+    /// An app showing a message from a list with this `List-Unsubscribe`.
+    fn app_reading_list_mail(backend: Arc<dyn MailBackend>, unsubscribe: &str) -> App {
+        let mut app = test_app_with_backend(vec![make_message(1, MessageStatus::Read)], backend);
+        app.show_loaded_message(
+            1,
+            MessageContent {
+                headers: vec![("List-Unsubscribe".to_string(), unsubscribe.to_string())],
+                ..Default::default()
+            },
+        );
+        app
+    }
+
+    #[test]
+    fn unsubscribing_by_mail_takes_a_yes() {
+        let (backend, release) = GatedBackend::new(false);
+        let mut app =
+            app_reading_list_mail(backend.clone(), "<mailto:leave@example.com?subject=out>");
+        press(&mut app, KeyCode::Char('U'));
+        assert_eq!(
+            app.confirmation_prompt(),
+            Some("Unsubscribe with an email to leave@example.com? (y/n)")
+        );
+        press(&mut app, KeyCode::Char('n'));
+        assert!(app.unsubscribing.is_none());
+
+        press(&mut app, KeyCode::Char('U'));
+        press(&mut app, KeyCode::Char('y'));
+        assert!(app.unsubscribing.is_some());
+        release.send(()).expect("release the backend");
+        pump_until(&mut app, "the mail to be sent", |app| {
+            app.unsubscribing.is_none()
+        });
+
+        let sent = backend.sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].to, ["leave@example.com"]);
+        assert_eq!(sent[0].subject, "out");
+        let info = app.message_view().and_then(|view| view.info_line.clone());
+        assert_eq!(info.as_deref(), Some("Asked to be unsubscribed"));
+    }
+
+    #[test]
+    fn a_failure_to_unsubscribe_is_reported() {
+        let (backend, release) = GatedBackend::new(true);
+        let mut app = app_reading_list_mail(backend, "<mailto:leave@example.com>");
+        press(&mut app, KeyCode::Char('U'));
+        press(&mut app, KeyCode::Char('y'));
+        press(&mut app, KeyCode::Esc);
+        release.send(()).expect("release the backend");
+        pump_until(&mut app, "the mail to fail", |app| {
+            app.unsubscribing.is_none()
+        });
+        let status = app.mailbox.status_line.clone().unwrap_or_default();
+        assert!(
+            status.starts_with("Failed to unsubscribe: "),
+            "the list says so once the message is closed: {status}"
+        );
+    }
+
+    #[test]
+    fn a_page_to_unsubscribe_opens_outside() {
+        let mut app =
+            app_reading_list_mail(Arc::new(NoopBackend), "<https://example.com/leave?id=1>");
+        let opened = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let log = std::rc::Rc::clone(&opened);
+        app.set_opener(Box::new(move |target| {
+            log.borrow_mut().push(target.to_os_string());
+            Ok(())
+        }));
+        press(&mut app, KeyCode::Char('U'));
+        assert_eq!(
+            app.confirmation_prompt(),
+            Some("Open the page to unsubscribe at example.com? (y/n)")
+        );
+        press(&mut app, KeyCode::Char('y'));
+        assert_eq!(*opened.borrow(), ["https://example.com/leave?id=1"]);
+    }
+
+    #[test]
+    fn a_message_from_no_list_cannot_be_unsubscribed_from() {
+        let mut app = app_reading_list_mail(Arc::new(NoopBackend), "NO");
+        press(&mut app, KeyCode::Char('U'));
+        assert!(app.confirmation_prompt().is_none());
+    }
+
     /// The whole point of the flag: listed for saving, ignored by the marker.
     #[test]
     fn opening_a_message_with_an_inline_image_leaves_the_marker_alone() {
@@ -10645,6 +10819,7 @@ mod tests {
             height: 0,
             position: None,
             invitation: None,
+            unsubscribe: None,
             unformatted: false,
             all_headers: false,
             info_line: None,
