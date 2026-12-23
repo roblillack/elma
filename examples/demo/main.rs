@@ -40,6 +40,8 @@ mod help;
 mod mailto;
 #[path = "../../src/model.rs"]
 mod model;
+#[path = "../../src/mouse.rs"]
+mod mouse;
 #[path = "../../src/openpgp/mod.rs"]
 mod openpgp;
 #[path = "../../src/test_harness.rs"]

@@ -27,7 +27,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::{
     Terminal,
     backend::{Backend as _, TestBackend},
@@ -36,6 +36,7 @@ use ratatui::{
     style::{Color, Modifier},
 };
 use time::{OffsetDateTime, macros::datetime};
+use unicode_width::UnicodeWidthStr;
 
 use crate::app::{AccountDescriptor, App};
 use crate::backend::{ActionStatus, BackendEvent, MailBackend, MailboxSnapshot, OutgoingMessage};
@@ -281,6 +282,33 @@ impl TestApp {
 
     pub(crate) fn char(&mut self, ch: char) {
         self.key(KeyCode::Char(ch));
+    }
+
+    /// Use the mouse on the first place on the screen that says `text`.
+    pub(crate) fn mouse(&mut self, kind: MouseEventKind, text: &str) {
+        let place = self
+            .buffer_lines()
+            .iter()
+            .enumerate()
+            .find_map(|(row, line)| {
+                let column = line[..line.find(text)?].width();
+                Some((column as u16, row as u16))
+            });
+        let (column, row) = place.unwrap_or_else(|| panic!("{text:?} is not on screen"));
+        self.app
+            .handle_mouse(MouseEvent {
+                kind,
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            })
+            .expect("handle the mouse");
+        self.settle();
+        self.draw();
+    }
+
+    pub(crate) fn click(&mut self, text: &str) {
+        self.mouse(MouseEventKind::Down(MouseButton::Left), text);
     }
 
     pub(crate) fn type_text(&mut self, text: &str) {

@@ -18,6 +18,7 @@ use crate::model::{
     Action, ActionType, MailboxKind, Message, MessageAttachment, MessageContent,
     MessageContentPart, MessageId, MessageStatus, SecurityInfo, format_size, padded_sender,
 };
+use crate::mouse::{CaptureMouse, Click, Clicks, ReleaseMouse, WHEEL_STEP};
 use crate::openpgp::prompt::{PassphraseQueue, PassphraseRequest, PendingPassphrase};
 use crate::unsubscribe::{self, Unsubscribe};
 use anyhow::{Context, Result, anyhow};
@@ -25,6 +26,7 @@ use crossterm::{
     cursor::Show,
     event::{
         DisableBracketedPaste, EnableBracketedPaste, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
+        MouseButton, MouseEvent, MouseEventKind,
     },
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
@@ -55,6 +57,7 @@ use tdoc::{
 };
 use tempfile::{NamedTempFile, TempDir};
 use time::{OffsetDateTime, format_description::well_known::Rfc2822};
+use unicode_width::UnicodeWidthChar;
 use zeroize::Zeroizing;
 
 /// How far `Page Up` and `Page Down` move in the [`FolderPicker`].
@@ -588,6 +591,9 @@ pub struct App {
     pending_shortcut: Option<ShortcutMenuState>,
     pending_navigation: Option<PendingNavigation>,
     folder_picker: Option<FolderPicker>,
+    /// Whether clicks and the wheel are taken from the terminal.
+    mouse: bool,
+    clicks: Clicks,
     /// The menu of what to do with a message, while it is open.
     action_menu: Option<ActionMenu>,
     help: Option<HelpScreen>,
@@ -1864,6 +1870,22 @@ impl ComposeState {
 }
 
 impl TextFieldState {
+    /// Put the cursor in front of the character shown `column` columns into
+    /// the field, when `first` is the first character shown.
+    fn move_to_column(&mut self, first: usize, column: u16) {
+        let mut columns = 0;
+        let before = self
+            .value
+            .chars()
+            .skip(first)
+            .take_while(|ch| {
+                columns += ch.width().unwrap_or(0);
+                columns <= usize::from(column)
+            })
+            .count();
+        self.cursor = first + before;
+    }
+
     fn insert(&mut self, ch: char) -> bool {
         if ch == '\n' {
             return false;
@@ -2843,6 +2865,8 @@ impl App {
             folder_picker: None,
             help: None,
             action_menu: None,
+            mouse: false,
+            clicks: Clicks::default(),
             save_attachment: None,
             outgoing: None,
             unsubscribing: None,
@@ -3040,6 +3064,173 @@ impl App {
             ActiveView::Message => self.handle_message_key(key),
             ActiveView::Compose => self.handle_compose_key(key),
         }
+    }
+
+    /// Say whether clicks and the wheel are taken from the terminal.
+    pub fn set_mouse(&mut self, mouse: bool) {
+        self.mouse = mouse;
+    }
+
+    /// Where the renderer notes what can be clicked.
+    pub(crate) fn clicks(&self) -> &Clicks {
+        &self.clicks
+    }
+
+    /// Entry point for the mouse.
+    pub fn handle_mouse(&mut self, event: MouseEvent) -> Result<()> {
+        // A question is answered with a key, not by a click that was meant for
+        // something else, and a message on its way stays as it is.
+        if self.passphrase.is_some()
+            || self.confirmation.is_some()
+            || self.pending_navigation.is_some()
+            || (self.compose.is_some() && self.outgoing.is_some())
+        {
+            return Ok(());
+        }
+        let click = self.clicks.at((event.column, event.row).into());
+        match (event.kind, click) {
+            (MouseEventKind::ScrollUp, _) => self.scroll_wheel(-WHEEL_STEP),
+            (MouseEventKind::ScrollDown, _) => self.scroll_wheel(WHEEL_STEP),
+            (MouseEventKind::Down(MouseButton::Left), Some(click)) => {
+                return self.handle_click(click, event.column);
+            }
+            (MouseEventKind::Down(MouseButton::Right), Some(Click::Message(index))) => {
+                self.leave_search_field()?;
+                self.mailbox.selected = Some(index);
+                self.open_action_menu();
+            }
+            (MouseEventKind::Down(MouseButton::Right), Some(Click::MessageText)) => {
+                self.open_action_menu();
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn handle_click(&mut self, click: Click, column: u16) -> Result<()> {
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        match click {
+            Click::Key(key) => return self.handle_key(key),
+            Click::Dismiss => {
+                return self.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+            }
+            Click::Nothing | Click::MessageText => {}
+            Click::Message(index) => {
+                self.leave_search_field()?;
+                if self.mailbox.selected == Some(index) {
+                    return self.open_selected_entry();
+                }
+                self.mailbox.selected = Some(index);
+            }
+            Click::Action(index) => {
+                if let Some(menu) = self.action_menu.as_mut() {
+                    menu.select(index);
+                    return self.handle_action_menu_key(enter);
+                }
+            }
+            Click::Folder(index) => {
+                if let Some(picker) = self.folder_picker.as_mut() {
+                    picker.selected = index;
+                    return self.handle_folder_picker_key(enter);
+                }
+            }
+            Click::SaveFolder => {
+                if let Some(dialog) = self.save_attachment.as_mut() {
+                    dialog.focus = SaveAttachmentFocus::Folder;
+                }
+            }
+            Click::SaveAttachment(index) => {
+                if let Some(dialog) = self.save_attachment.as_mut() {
+                    dialog.focus = SaveAttachmentFocus::List;
+                    dialog.selected = index;
+                }
+            }
+            Click::Field { .. }
+            | Click::Suggestion(_)
+            | Click::Security(_)
+            | Click::Attachment(_)
+            | Click::ComposeText
+            | Click::Button(_) => return self.handle_compose_click(click, column),
+        }
+        Ok(())
+    }
+
+    fn handle_compose_click(&mut self, click: Click, column: u16) -> Result<()> {
+        let Some(compose) = self.compose.as_mut() else {
+            return Ok(());
+        };
+        if let Click::Suggestion(index) = click {
+            compose.suggestions.selected = Some(index);
+            compose.accept_suggestion();
+            return Ok(());
+        }
+        compose.suggestions = Suggestions::default();
+        match click {
+            Click::Field { field, left, first } => {
+                compose.set_focus(ComposeFocus::Field(field));
+                compose
+                    .field_state_mut(field)
+                    .move_to_column(first, column.saturating_sub(left));
+            }
+            Click::Security(toggle) => {
+                compose.set_focus(ComposeFocus::Security(toggle));
+                compose.toggle_security(toggle);
+            }
+            Click::Attachment(index) => {
+                compose.set_focus(ComposeFocus::Attachments);
+                compose.attachment_selected = index;
+            }
+            Click::ComposeText => compose.set_focus(ComposeFocus::Body),
+            Click::Button(button) => {
+                compose.set_focus(ComposeFocus::Button(button));
+                return self.activate_compose_button(button);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Scroll whatever is on top.
+    fn scroll_wheel(&mut self, rows: isize) {
+        if let Some(help) = self.help.as_mut() {
+            help.scroll_by(rows);
+        } else if let Some(menu) = self.action_menu.as_mut() {
+            let next = menu.selected().saturating_add_signed(rows.signum());
+            menu.select(next);
+        } else if let Some(picker) = self.folder_picker.as_mut() {
+            picker.move_selection(rows.signum());
+        } else if self.save_attachment.is_some() || self.pending_shortcut.is_some() {
+            // Short enough to be there as a whole.
+        } else if let Some(compose) = self.compose.as_mut() {
+            compose.scroll_body_lines(rows);
+        } else if let Some(view) = self.message_view.as_mut() {
+            view.scroll_by(rows as i16);
+        } else {
+            self.scroll_list(rows);
+        }
+    }
+
+    /// Scroll the message list, with the selection staying where it is for as
+    /// long as that can be seen.
+    fn scroll_list(&mut self, rows: isize) {
+        let height = self.list_height;
+        let last_top = self.visible_message_count().saturating_sub(height);
+        let top = self.mailbox.scroll_top.saturating_add_signed(rows);
+        let top = top.min(last_top);
+        self.mailbox.scroll_top = top;
+        if height > 0
+            && let Some(selected) = self.mailbox.selected
+        {
+            self.mailbox.selected = Some(selected.clamp(top, top + height - 1));
+        }
+    }
+
+    /// Done typing a query, if one was being typed.
+    fn leave_search_field(&mut self) -> Result<()> {
+        if self.search.as_ref().is_some_and(|search| search.focused) {
+            self.handle_search_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))?;
+        }
+        Ok(())
     }
 
     fn handle_passphrase_key(&mut self, key: KeyEvent) {
@@ -6484,8 +6675,9 @@ impl App {
 
     /// Run the editor with the terminal handed over to it, then take it back.
     ///
-    /// The renderer owns three modes the editor cannot be expected to leave the
-    /// way it found them: raw mode, the alternate screen, and bracketed paste.
+    /// The renderer owns modes the editor cannot be expected to leave the
+    /// way it found them: raw mode, the alternate screen, bracketed
+    /// paste, and the mouse unless that is turned off.
     /// The editor needs a cooked terminal on the main screen to be usable at
     /// all, and it draws over whatever the renderer had put there.  Bracketed
     /// paste is the subtle one -- it is a terminal mode rather than a termios
@@ -6508,12 +6700,18 @@ impl App {
         // Hand over a terminal in the state a child expects to find one:
         // cooked, on the main screen, with a cursor it can see.
         let _ = disable_raw_mode();
+        if self.mouse {
+            let _ = execute!(terminal, ReleaseMouse);
+        }
         let _ = execute!(terminal, DisableBracketedPaste, LeaveAlternateScreen, Show);
 
         let status = command.status();
 
         let _ = enable_raw_mode();
         let _ = execute!(terminal, EnterAlternateScreen, EnableBracketedPaste);
+        if self.mouse {
+            let _ = execute!(terminal, CaptureMouse);
+        }
 
         // Re-entering the alternate screen clears it, so the renderer's record
         // of what is on screen is now wrong in every cell.
@@ -8612,6 +8810,8 @@ mod tests {
             folder_picker: None,
             help: None,
             action_menu: None,
+            mouse: false,
+            clicks: Clicks::default(),
             save_attachment: None,
             outgoing: None,
             unsubscribing: None,
@@ -10764,6 +10964,19 @@ mod tests {
             "re-entering the alternate screen clears it, so the next frame cannot be a diff"
         );
         assert!(!app.take_full_redraw(), "the request is taken, not latched");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_editor_gets_the_mouse_as_well() {
+        let mut app = test_app(vec![]);
+        app.set_mouse(true);
+        let mut terminal = Vec::new();
+        run_editor_in_test(&mut app, &mut terminal, "true").expect("run");
+        assert_eq!(
+            String::from_utf8(terminal).expect("utf-8"),
+            format!("\u{1b}[?1006l\u{1b}[?1000l{RELEASED}{RESTORED}\u{1b}[?1000h\u{1b}[?1006h")
+        );
     }
 
     /// An editor the user quit without saving exits non-zero -- but it still had

@@ -10,7 +10,7 @@
 
 use std::io::Write as _;
 
-use crossterm::event::{KeyCode, KeyModifiers};
+use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEventKind};
 
 use super::{FixtureBackend, TerminalTheme, TestApp, account};
 use crate::app::{LoadPhase, PlainTextLists};
@@ -769,6 +769,88 @@ fn account_switched() {
     app.char('2');
     assert_on_screen(&app, "Work");
     assert_svg("account_switched", &mut app);
+}
+
+#[test]
+fn messages_are_selected_and_opened_with_the_mouse() {
+    let mut app = inbox();
+    app.click("Lunch on Thursday?");
+    assert!(app.app.message_view().is_none());
+    app.click("Lunch on Thursday?");
+    assert_on_screen(&app, "q:Close");
+    assert_on_screen(&app, "Subject: Lunch on Thursday?");
+
+    // The bar at the top does what it says.
+    app.click("s:Star");
+    app.click("q:Close");
+    assert!(app.app.message_view().is_none());
+
+    let right = MouseEventKind::Down(MouseButton::Right);
+    app.mouse(right, "Invoice 2026-0342");
+    assert_on_screen(&app, "Reply to all");
+    app.click("Reply to all");
+    assert_on_screen(&app, "Re: Invoice 2026-0342");
+}
+
+#[test]
+fn a_click_beside_a_menu_closes_it() {
+    let mut app = inbox();
+    app.char('.');
+    app.click("^Q:Quit");
+    assert!(app.app.action_menu().is_none());
+    assert!(!app.app.should_quit());
+    assert!(app.app.confirmation_prompt().is_none());
+
+    app.click("g:GoToMailbox");
+    app.click("Drafts");
+    assert_on_screen(&app, "Drafts —");
+}
+
+#[test]
+fn the_wheel_scrolls_the_list_and_the_message() {
+    let mut app = inbox();
+    app.resize(100, 7);
+    app.key(KeyCode::Home);
+    app.mouse(MouseEventKind::ScrollDown, "^Q");
+    assert_eq!(app.app.inbox_scroll_top(), 3);
+    assert_eq!(app.app.inbox_selected(), Some(3), "it stays in sight");
+    app.mouse(MouseEventKind::ScrollUp, "^Q");
+    assert_eq!(app.app.inbox_scroll_top(), 0);
+    assert_eq!(app.app.inbox_selected(), Some(3));
+
+    app.key(KeyCode::End);
+    app.key(KeyCode::Enter);
+    app.mouse(MouseEventKind::ScrollDown, "q:Close");
+    let scroll = app.app.message_view().expect("an open message").scroll;
+    assert_eq!(scroll, 3);
+}
+
+#[test]
+fn a_message_is_written_with_the_mouse() {
+    let mut app = inbox();
+    app.click("c:Compose");
+    app.click("Subject:");
+    app.type_text("Hllo");
+    app.click("Cc:");
+    app.click("llo");
+    app.char('e');
+    assert_on_screen(&app, "Subject: Hello");
+
+    app.click("[Attach file...]");
+    assert_on_screen(&app, "Path:");
+    // What is under the prompt is out of reach.
+    app.click("[Cancel]");
+    assert_on_screen(&app, "Path:");
+    app.click("Esc:Cancel");
+    // The dialog's own hint comes first on the screen, but not this time.
+    assert!(app.app.compose_state().is_some());
+
+    app.click("[Cancel]");
+    let question = app.app.confirmation_prompt().map(str::to_string);
+    assert!(question.is_some());
+    // Not an answer.
+    app.click("[Send]");
+    assert_eq!(app.app.confirmation_prompt().map(str::to_string), question);
 }
 
 /// `.` shows what there is to do, in the list and in a message.

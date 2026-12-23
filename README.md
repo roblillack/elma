@@ -297,6 +297,22 @@ library drops every colour Elma writes under `NO_COLOR` regardless, so the
 alternative would be a colour theme with its colours taken away. `theme =
 "mono"` asks for it permanently.
 
+#### Mouse
+
+The wheel scrolls the message list and the open message. A click selects a
+message, and a click on the selected one opens it. Menu entries, buttons, fields
+and the keys in the bar at the top can be clicked, too, and a right click opens
+the menu of what can be done with a message.
+
+A terminal that reports the mouse does not select text with it. Most still do
+while `Shift` is held. To leave the mouse to the terminal altogether, put this
+in `~/.elmarc`:
+
+```toml
+# Default: true.
+mouse = false
+```
+
 ### General use
 
 Elma presents a terminal-based email client interface with a focus on keyboard navigation and

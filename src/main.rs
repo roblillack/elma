@@ -7,6 +7,7 @@ mod contacts;
 mod help;
 mod mailto;
 mod model;
+mod mouse;
 mod openpgp;
 mod terminal;
 #[cfg(test)]
@@ -119,6 +120,11 @@ fn main() -> Result<()> {
             prompts
         });
 
+    let mouse = config
+        .as_ref()
+        .and_then(|config| config.mouse)
+        .unwrap_or(true);
+
     // The demo mailbox has nobody in it worth remembering.
     let remember_recipients = !demo_mode && config.is_some();
 
@@ -137,6 +143,7 @@ fn main() -> Result<()> {
         app.listen_for_passphrases(prompts);
     }
     app.set_plain_text_lists(plain_text_lists);
+    app.set_mouse(mouse);
     if remember_recipients {
         app.set_address_book(contacts::AddressBook::at_default_path());
     }
@@ -148,7 +155,7 @@ fn main() -> Result<()> {
     if let Some(NewMessage { mail, attachments }) = compose {
         app.compose_message(mail, attachments)?;
     }
-    run(&mut app, theme).context("failed while running application loop")
+    run(&mut app, theme, mouse).context("failed while running application loop")
 }
 
 /// What the command line asks for.
@@ -247,9 +254,9 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Invocation> {
     Ok(Invocation::Run(options))
 }
 
-fn run(app: &mut App, theme_preference: ThemePreference) -> Result<()> {
+fn run(app: &mut App, theme_preference: ThemePreference, mouse: bool) -> Result<()> {
     let (mut terminal, theme) =
-        terminal::init(theme_preference).context("failed to set up terminal")?;
+        terminal::init(theme_preference, mouse).context("failed to set up terminal")?;
     loop {
         app.poll_backend_events();
 
@@ -274,7 +281,9 @@ fn run(app: &mut App, theme_preference: ThemePreference) -> Result<()> {
                 Event::Key(key) => app.handle_key(key).context("failed to handle key event")?,
                 // Drawing the next frame is all it takes.
                 Event::Resize(_, _) => {}
-                Event::Mouse(_) => {}
+                Event::Mouse(event) => app
+                    .handle_mouse(event)
+                    .context("failed to handle mouse event")?,
                 Event::Paste(text) => app
                     .handle_paste_text(&text)
                     .context("failed to handle paste event")?,
@@ -1156,6 +1165,9 @@ struct Config {
     /// `dark`, `light`, `mono` for no colour at all, or `auto` to ask the
     /// terminal -- which is the default.
     theme: Option<String>,
+    /// Whether to take clicks and the wheel, which keeps the terminal from
+    /// selecting text with them.  Yes, unless told otherwise.
+    mouse: Option<bool>,
     /// OpenPGP: see [`PgpConfig`].
     pgp: Option<PgpConfig>,
     /// Mailing lists -- addresses, or `@domain` for every list at a host --
