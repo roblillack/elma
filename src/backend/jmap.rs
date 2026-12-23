@@ -1025,6 +1025,7 @@ impl JmapInner {
         let mut loaded = self
             .fetch_body(&jmap_id, Some(MAX_BODY_VALUE_BYTES))
             .await?;
+        let calendar = calendar_part(&loaded.email);
         if is_cut_off(&loaded.email) {
             loaded = self.fetch_body(&jmap_id, None).await?;
         }
@@ -1049,6 +1050,11 @@ impl JmapInner {
         }
 
         let mut content = build_message_content(&email)?;
+        // Added here if the body has none: the server counts it among the
+        // attachments, whose content is not otherwise loaded.
+        if content.calendar().is_none() {
+            content.parts.extend(calendar);
+        }
         content.headers = headers.iter().filter_map(RawHeader::decode).collect();
         Ok(content)
     }
@@ -2808,6 +2814,24 @@ fn is_protected(email: &JmapEmail) -> bool {
     looks_protected(&content_types, &texts)
 }
 
+/// The calendar event among the attachments, if it was sent along in full.
+fn calendar_part(email: &JmapEmail) -> Option<MessageContentPart> {
+    email
+        .attachments()?
+        .iter()
+        .filter(|part| {
+            part.content_type()
+                .is_some_and(|ty| ty.eq_ignore_ascii_case("text/calendar"))
+        })
+        .filter_map(|part| email.body_value(part.part_id()?))
+        .find(|value| !value.is_truncated())
+        .map(|value| MessageContentPart {
+            content_type: "text/calendar".to_string(),
+            content: value.value().as_bytes().to_vec(),
+            superseded: true,
+        })
+}
+
 /// Whether some of the body is missing from what the server sent.
 fn is_cut_off(email: &JmapEmail) -> bool {
     [email.text_body(), email.html_body()]
@@ -4327,6 +4351,23 @@ mod tests {
         assert_eq!(content.message_id.as_deref(), Some("b@example.com"));
         assert_eq!(content.in_reply_to, ["a@example.com"]);
         assert_eq!(content.references, ["root@example.com", "a@example.com"]);
+    }
+
+    #[test]
+    fn an_invitation_is_found_among_the_attachments() {
+        let calendar = |truncated: bool| {
+            let email: JmapEmail = serde_json::from_value(serde_json::json!({
+                "id": "M1",
+                "attachments": [{"partId": "3", "blobId": "B3", "type": "text/calendar"}],
+                "bodyValues": {"3": {"value": "BEGIN:VCALENDAR", "isTruncated": truncated}},
+            }))
+            .expect("parsing the canned email");
+            calendar_part(&email)
+        };
+        let part = calendar(false).expect("the calendar");
+        assert_eq!(part.content, b"BEGIN:VCALENDAR");
+        assert!(part.superseded, "it is not text to read");
+        assert!(calendar(true).is_none());
     }
 
     #[test]

@@ -48,6 +48,7 @@ use ratatui::widgets::BorderType;
 
 use super::DisplayLabelKind;
 use crate::app::ProgressMode;
+use crate::calendar::Answer;
 use crate::model::MessageStatus;
 
 /// Which palette the client draws with.
@@ -91,6 +92,11 @@ pub struct Palette {
     pub key: Color,
     /// Keys the user can press, and errors.
     pub hot: Color,
+    /// Something that was agreed to.
+    pub good: Color,
+    /// Something still open.  Only for large marks: on a light surface, a yellow
+    /// that looks like one is too pale for text.
+    pub open: Color,
     /// Placeholders and help text: present, but not competing with `fg`.
     pub muted: Color,
     /// Behind the text field that has focus, so the caret sits in a lit row.
@@ -145,6 +151,8 @@ const INK: Palette = Palette {
     // Tango's bright scarlet.  The normal one is dark enough against black that
     // a lit key reads as a smudge.
     hot: Color::LightRed,
+    good: Color::LightGreen,
+    open: Color::Yellow,
     // Tango Aluminium 4.  Brighter than the DarkGray placeholders used to be,
     // which on black were barely there.
     muted: Color::Rgb(136, 138, 133),
@@ -167,6 +175,10 @@ const PAPER: Palette = Palette {
     heading: Color::Rgb(32, 74, 135),
     key: Color::Rgb(143, 89, 2),
     hot: Color::Rgb(164, 0, 0),
+    // Tango Chameleon 3.
+    good: Color::Rgb(78, 154, 6),
+    // Tango Butter 3.
+    open: Color::Rgb(196, 160, 0),
     muted: Color::Rgb(85, 87, 83),
     field_bg: Color::Rgb(186, 189, 182),
     select_bg: Color::Rgb(0, 92, 94),
@@ -185,6 +197,8 @@ const SLATE: Palette = Palette {
     heading: Color::LightBlue,
     key: Color::LightYellow,
     hot: Color::LightRed,
+    good: Color::LightGreen,
+    open: Color::LightYellow,
     muted: Color::Rgb(186, 189, 182),
     field_bg: Color::Rgb(95, 95, 95),
     select_bg: Color::Cyan,
@@ -211,6 +225,16 @@ impl Theme {
     /// The surface of a popup something else is covering.
     pub const fn covered(self) -> Surface {
         self.surface(Focus::Covered)
+    }
+
+    /// The surface of a box within the text of a message: near the terminal's
+    /// own background, as it is for reading and takes no keys.
+    pub const fn card(self) -> Surface {
+        match self {
+            // The covered one would be faint.
+            Self::Mono => self.focused(),
+            Self::Dark | Self::Light => self.covered(),
+        }
     }
 
     /// Whether the client is drawing without colour.
@@ -404,6 +428,16 @@ impl Surface {
         }
     }
 
+    /// The large mark for the answer to an invitation.
+    pub fn answer_style(self, answer: Answer) -> Style {
+        match (self, answer) {
+            (Self::Colour(palette), Answer::Accepted) => Style::new().fg(palette.good),
+            (Self::Colour(palette), Answer::Declined) => Style::new().fg(palette.hot),
+            (Self::Colour(palette), Answer::Tentative) => Style::new().fg(palette.open),
+            (Self::Mono(_), _) => Style::new(),
+        }
+    }
+
     /// A placeholder, or help text under something that matters more.
     pub fn muted_style(self) -> Style {
         match self {
@@ -511,6 +545,9 @@ mod tests {
             ("label", surface.label_style()),
             ("warning", surface.warning_style()),
             ("hot", surface.hot_style()),
+            ("accepted", surface.answer_style(Answer::Accepted)),
+            ("declined", surface.answer_style(Answer::Declined)),
+            ("tentative", surface.answer_style(Answer::Tentative)),
             ("muted", surface.muted_style()),
             ("select", surface.select_style()),
             ("marked", surface.marked_style()),
@@ -605,6 +642,8 @@ mod tests {
                 ("heading", palette.heading),
                 ("key", palette.key),
                 ("hot", palette.hot),
+                ("good", palette.good),
+                ("open", palette.open),
                 ("muted", palette.muted),
                 ("field_bg", palette.field_bg),
                 ("select_bg", palette.select_bg),

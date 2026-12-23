@@ -26,6 +26,8 @@
 mod app;
 #[path = "../../src/backend/mod.rs"]
 mod backend;
+#[path = "../../src/calendar.rs"]
+mod calendar;
 #[path = "../../src/clock.rs"]
 mod clock;
 #[path = "../../src/help.rs"]
