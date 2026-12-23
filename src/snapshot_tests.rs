@@ -164,13 +164,31 @@ fn message_list_sent_shows_recipients() {
 
 // -- Message view ----------------------------------------------------------
 
-/// An HTML message rendered through the FTML viewer, under its metadata block
-/// and attachment list.
+/// An HTML message rendered through the FTML viewer, under its metadata block,
+/// with the attachments listed at the end.
 #[test]
 fn message_view_formatted() {
     let mut app = message_view();
     assert_on_screen(&app, "Invoice 2026-0342");
     assert_svg("message_view_formatted", &mut app);
+}
+
+/// Every kind of formatting a message can have, with and without colour.
+#[test]
+fn message_view_rich_formatting() {
+    let mut app = message_view();
+    let source = r#"<h2>Release notes</h2>
+<p>This is <b>bold</b>, <i>italic</i>, <u>underlined</u>, <s>struck</s>,
+<mark>marked</mark> and <code>code</code>, with a
+<a href="https://example.com/notes">link</a> in it.</p>
+<blockquote><p>Quoted, and <b>bold</b> in the quote.</p></blockquote>
+<pre>fn main() {}</pre>
+<table><tr><th>Item</th><th>Price</th></tr><tr><td>Hosting</td><td>899.00</td></tr></table>"#;
+    let view = app.app_mut().message_view_mut().expect("a message is open");
+    view.content.attachments.clear();
+    view.body[0].document = Some(tdoc::html::parse(std::io::Cursor::new(source)).unwrap());
+    assert_svg("message_view_rich_formatting", &mut app);
+    assert_mono_svg("mono_message_view_rich_formatting", &mut app);
 }
 
 /// `.` toggles to the HTML the server actually sent.
@@ -225,6 +243,46 @@ fn page_keys_move_by_a_screenful() {
         app.key(up);
         assert_eq!(app.buffer_lines(), first);
     }
+}
+
+/// The headers stay where they are while the text scrolls below them, by pages
+/// of what is left of the screen.
+#[test]
+fn the_usual_headers_do_not_scroll() {
+    let mut app = message_view();
+    app.resize(WIDTH, 16);
+    let before = app.buffer_lines();
+    let headers = 1..7;
+    assert!(before[6].starts_with("Labels:"), "{before:#?}");
+    app.key(KeyCode::PageDown);
+    let after = app.buffer_lines();
+    assert_eq!(after[headers.clone()], before[headers]);
+    assert_eq!(after[7..9], before[13..15]);
+
+    // All of them do.
+    app.char('h');
+    let before = app.buffer_lines();
+    app.key(KeyCode::Down);
+    assert_eq!(app.buffer_lines()[1..14], before[2..15]);
+}
+
+/// Too low a window has the headers scroll along, or there would be no room
+/// left for the text.  Going back and forth keeps the place.
+#[test]
+fn headers_scroll_in_a_low_window() {
+    let mut app = message_view();
+    app.resize(WIDTH, 16);
+    while !app.buffer_lines()[7].starts_with("payable within 14") {
+        let before = app.buffer_lines();
+        app.key(KeyCode::Down);
+        assert_ne!(app.buffer_lines(), before, "it is in there somewhere");
+    }
+    let before = app.buffer_lines();
+    app.resize(WIDTH, 9);
+    let low = app.buffer_lines();
+    assert!(low[1].starts_with("payable within 14"), "{low:#?}");
+    app.resize(WIDTH, 16);
+    assert_eq!(app.buffer_lines(), before);
 }
 
 /// The end of the message is where scrolling ends, so the first key press up

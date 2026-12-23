@@ -822,9 +822,9 @@ impl MessageViewState {
         self.scroll_by(page.saturating_mul(pages));
     }
 
-    /// Take note of how far down the message goes in an area of `width` by
-    /// `height`, and stay within that.
-    pub(crate) fn set_extent(&mut self, rows: usize, width: u16, height: u16) {
+    /// Take note of how far down the text goes when laid out as `layout` in an
+    /// area `height` rows high, and stay within that.
+    pub(crate) fn set_extent(&mut self, rows: usize, layout: MessageLayout, height: u16) {
         self.height = height;
         let rows = rows.saturating_sub(height as usize);
         self.max_scroll = u16::try_from(rows).unwrap_or(u16::MAX);
@@ -837,16 +837,19 @@ impl MessageViewState {
             *scroll = shown;
         }
         self.scroll = shown;
-        self.width = Some(width);
+        self.layout = Some(layout);
     }
 
-    /// If the message was last drawn with another width than `width`: what
+    /// If the message was last drawn with another layout than `layout`: what
     /// part of the text belongs at the top, if that is known already, and that
-    /// other width.
+    /// other layout.
     ///
     /// `None` as well at the very beginning, which is where it stays.
-    pub(crate) fn position_before_resize(&self, width: u16) -> Option<(Option<usize>, u16)> {
-        let before = self.width.filter(|before| *before != width)?;
+    pub(crate) fn position_before_resize(
+        &self,
+        layout: MessageLayout,
+    ) -> Option<(Option<usize>, MessageLayout)> {
+        let before = self.layout.filter(|before| *before != layout)?;
         let position = self
             .position
             .filter(|(_, scroll)| *scroll == self.scroll)
@@ -861,6 +864,15 @@ impl MessageViewState {
     }
 }
 
+/// What decides which row of an open message is at which scroll position.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MessageLayout {
+    pub(crate) width: u16,
+    /// Whether the headers stay in place above the text, rather than scroll
+    /// along with it.
+    pub(crate) fixed_headers: bool,
+}
+
 /// Snapshot of the currently opened message.
 pub(crate) struct MessageViewState {
     pub(crate) message_id: MessageId,
@@ -872,9 +884,9 @@ pub(crate) struct MessageViewState {
     /// The last scroll position with a full screen of text, as of the last
     /// time it was drawn.
     max_scroll: u16,
-    /// The width it was last drawn with.
-    width: Option<u16>,
-    /// The number of rows it was last drawn in.
+    /// How it was last laid out.
+    layout: Option<MessageLayout>,
+    /// The number of rows the part that scrolls was last drawn in.
     height: u16,
     /// What part of the text belongs at the top of the screen, and the scroll
     /// position that shows it.  Kept over any number of resizes, for as long
@@ -7884,7 +7896,7 @@ impl App {
             body,
             scroll: 0,
             max_scroll: 0,
-            width: None,
+            layout: None,
             height: 0,
             position: None,
             invitation,
@@ -11627,7 +11639,7 @@ mod tests {
             body: Vec::new(),
             scroll: 0,
             max_scroll: 0,
-            width: None,
+            layout: None,
             height: 0,
             position: None,
             invitation: None,
