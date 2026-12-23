@@ -208,6 +208,30 @@ fn the_viewer_does_not_scroll_past_the_end() {
     assert_ne!(app.buffer_lines(), end);
 }
 
+/// Whatever was at the top of the screen stays there, through any number of
+/// widths, and is back where it was in the end.
+#[test]
+fn a_resize_keeps_the_reading_position() {
+    let mut app = TestApp::inbox(WIDTH, 12);
+    app.key(KeyCode::Enter);
+    let top = |app: &TestApp| app.buffer_lines()[1].trim().to_string();
+    while !top(&app).starts_with("payable within 14") {
+        let before = app.buffer_lines();
+        app.key(KeyCode::Down);
+        assert_ne!(app.buffer_lines(), before, "it is in there somewhere");
+    }
+    let before = app.buffer_lines();
+
+    for width in [60, 40, 25, 33, 70] {
+        app.resize(width, 12);
+        assert_on_screen(&app, "payable");
+        let lines = app.buffer_lines();
+        assert!(lines[1].contains("payable"), "at the top at {width}");
+    }
+    app.resize(WIDTH, 12);
+    assert_eq!(app.buffer_lines(), before);
+}
+
 /// The body has been asked for but has not arrived: the list stays up and the
 /// info bar counts the wait next to a throbber.
 #[test]
