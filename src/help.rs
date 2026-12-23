@@ -157,6 +157,14 @@ const COMPOSE: &[HelpSection] = &[
         ],
     },
     HelpSection {
+        heading: "On suggested recipients",
+        keys: &[
+            ("Up/Down", "Select a suggestion"),
+            ("Enter, Tab", "Take the selected one"),
+            ("Esc", "Hide them"),
+        ],
+    },
+    HelpSection {
         heading: "On the PGP row",
         keys: &[
             ("Space, Enter", "Switch the selected option"),

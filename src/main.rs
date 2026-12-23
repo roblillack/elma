@@ -2,6 +2,7 @@ mod app;
 mod backend;
 mod calendar;
 mod clock;
+mod contacts;
 mod help;
 mod mailto;
 mod model;
@@ -109,6 +110,9 @@ fn main() -> Result<()> {
             prompts
         });
 
+    // The demo mailbox has nobody in it worth remembering.
+    let remember_recipients = !demo_mode && config.is_some();
+
     let Accounts {
         accounts,
         first_usable,
@@ -124,6 +128,9 @@ fn main() -> Result<()> {
         app.listen_for_passphrases(prompts);
     }
     app.set_plain_text_lists(plain_text_lists);
+    if remember_recipients {
+        app.set_address_book(contacts::AddressBook::at_default_path());
+    }
     // What was printed above is out of sight while the interface is up.
     let notices: Vec<_> = problems.into_iter().chain(exposure).collect();
     if !notices.is_empty() {

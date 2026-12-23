@@ -771,6 +771,18 @@ fn account_switched() {
     assert_svg("account_switched", &mut app);
 }
 
+/// People from the loaded messages are suggested under the field.
+#[test]
+fn compose_with_suggested_recipients() {
+    let mut app = inbox();
+    app.char('c');
+    app.type_text("s");
+    app.key(KeyCode::Down);
+    app.key(KeyCode::Down);
+    assert_on_screen(&app, " security@bank.example");
+    assert_svg("compose_suggestions", &mut app);
+}
+
 /// `g f` lists every folder of the account: the standard ones first, then
 /// the account's own by name, with the open one marked.
 #[test]

@@ -822,6 +822,11 @@ fn render_compose(frame: &mut Frame<'_>, app: &mut App, theme: Theme, covered_by
         render_compose_buttons(frame, layout[3], state, busy, surface);
     }
 
+    if !covered && !busy {
+        let state = app.compose_state().expect("compose state should exist");
+        render_suggestions(frame, field_rows.as_ref(), inner, state, surface);
+    }
+
     let status = Paragraph::new(status_lines.into_iter().map(Line::from).collect::<Vec<_>>())
         .style(if busy || asking {
             surface.style().patch(surface.warning_style())
@@ -1073,6 +1078,60 @@ fn render_large_attachment_prompt(
         ))),
     ];
     frame.render_widget(Paragraph::new(lines).style(surface.style()), inner);
+}
+
+/// List the suggested recipients under the field they are for.
+fn render_suggestions(
+    frame: &mut Frame<'_>,
+    rows: &[Rect],
+    dialog: Rect,
+    state: &ComposeState,
+    surface: Surface,
+) {
+    let (suggestions, selected) = state.suggestions();
+    let field = [
+        (ComposeField::To, "To: "),
+        (ComposeField::Cc, "Cc: "),
+        (ComposeField::Bcc, "Bcc: "),
+    ]
+    .into_iter()
+    .zip(rows)
+    .find(|((field, _), _)| state.is_field_focused(*field));
+    let Some(((_, label), row)) = field else {
+        return;
+    };
+
+    let widest = suggestions.iter().map(|text| text.width()).max();
+    let indent = label.width() as u16;
+    let area = Rect {
+        x: row.x + indent,
+        y: row.y + 1,
+        width: (widest.unwrap_or(0) as u16).saturating_add(2),
+        height: suggestions.len() as u16,
+    }
+    .intersection(dialog);
+    if area.is_empty() {
+        return;
+    }
+
+    let lines: Vec<_> = suggestions
+        .iter()
+        .enumerate()
+        .map(|(index, text)| {
+            let style = if selected == Some(index) {
+                surface.select_style()
+            } else {
+                surface.field_style()
+            };
+            let width = usize::from(area.width);
+            Line::from(Span::styled(
+                format!("{:<width$}", format!(" {text}")),
+                style,
+            ))
+        })
+        .collect();
+    frame.render_widget(Clear, area);
+    frame.render_widget(Paragraph::new(lines).style(surface.field_style()), area);
 }
 
 fn render_compose_field(

@@ -349,6 +349,11 @@ When viewing a special mailbox (Archive, Spam, Trash), the primary action key fo
 
 `Ctrl`+`X` sends the message from anywhere in the compose view.
 
+While you type in _To_, _Cc_ or _Bcc_, Elma suggests people you have written to
+and people in the loaded messages: `Down` selects one, and `Enter` or `Tab`
+takes it. Whom you write to is remembered in `~/.elma/recipients.toml`, a file
+only you can read; delete it to start over.
+
 `Enter` on the body of a message in the compose view opens it in your editor:
 the one `$VISUAL` names, or else `$EDITOR`, or else `vi`. The body is Markdown,
 in a file ending in `.md`.
