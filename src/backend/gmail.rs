@@ -62,10 +62,9 @@ mod debug_logging {
         task::{Context, Poll},
     };
 
+    use super::ImapStream;
     use anyhow::Result;
     use tokio::io::ReadBuf;
-    use tokio::net::TcpStream;
-    use tokio_rustls::client::TlsStream;
 
     /// How many bytes one direction may buffer before an unterminated line is
     /// written out anyway.  Only a server that never sends a newline gets near
@@ -293,7 +292,7 @@ mod debug_logging {
 
     #[derive(Debug)]
     pub struct LoggedTlsStream {
-        inner: TlsStream<TcpStream>,
+        inner: Box<dyn ImapStream>,
         logger: Arc<DebugLog>,
         connection_id: usize,
         outgoing: LineAssembler,
@@ -302,7 +301,7 @@ mod debug_logging {
     }
 
     impl LoggedTlsStream {
-        pub fn new(inner: TlsStream<TcpStream>) -> Result<Self> {
+        pub fn new(inner: Box<dyn ImapStream>) -> Result<Self> {
             let logger = logger()?;
             let connection_id = logger.allocate_connection_id();
             logger.log_event(
@@ -456,7 +455,7 @@ mod debug_logging {
         }
     }
 
-    pub fn wrap_stream(stream: TlsStream<TcpStream>) -> Result<LoggedTlsStream> {
+    pub fn wrap_stream(stream: Box<dyn ImapStream>) -> Result<LoggedTlsStream> {
         LoggedTlsStream::new(stream)
     }
 
@@ -602,12 +601,11 @@ mod debug_logging {
 
 #[cfg(not(debug_assertions))]
 mod debug_logging {
-    use tokio::net::TcpStream;
-    use tokio_rustls::client::TlsStream;
+    use super::ImapStream;
 
-    pub type LoggedTlsStream = TlsStream<TcpStream>;
+    pub type LoggedTlsStream = Box<dyn ImapStream>;
 
-    pub fn wrap_stream(stream: TlsStream<TcpStream>) -> anyhow::Result<LoggedTlsStream> {
+    pub fn wrap_stream(stream: Box<dyn ImapStream>) -> anyhow::Result<LoggedTlsStream> {
         Ok(stream)
     }
 
@@ -617,6 +615,17 @@ mod debug_logging {
 }
 
 use debug_logging::{LoggedTlsStream, log_backend_event, register_secret, wrap_stream};
+
+/// What an IMAP session runs over: TLS to Gmail, or a scripted server in tests.
+trait ImapStream:
+    tokio::io::AsyncRead + tokio::io::AsyncWrite + std::fmt::Debug + Send + Unpin
+{
+}
+
+impl<T> ImapStream for T where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + std::fmt::Debug + Send + Unpin
+{
+}
 
 type AsyncSession = Session<LoggedTlsStream>;
 type AsyncIdleHandle = IdleHandle<LoggedTlsStream>;
@@ -738,6 +747,9 @@ struct GmailInner {
     /// [`start_idle_loop`] may re-take the IMAP session before the other
     /// task's [`apply_action_internal`] can use it.
     action_lock: AsyncMutex<()>,
+    /// Where a scripted server listens on loopback, in place of Gmail.
+    #[cfg(test)]
+    test_port: Option<u16>,
 }
 
 /// Cached view of the Gmail mailbox.
@@ -813,6 +825,8 @@ impl GmailBackend {
                 backfill_active: AtomicBool::new(false),
                 sync_trouble_reported: AtomicBool::new(false),
                 action_lock: AsyncMutex::new(()),
+                #[cfg(test)]
+                test_port: None,
             }),
         })
     }
@@ -891,61 +905,32 @@ impl MailBackend for GmailBackend {
                 return Err(anyhow!("message {message_id} is not in {open}"));
             }
 
+            // Actions pause and restart IDLE as well; one doing so halfway
+            // through would take the session away from under the fetch.
+            let _actions = self.inner.action_lock.lock().await;
             self.inner.stop_backfill_task().await;
-            self.inner.pause_idle().await?;
-            let (uid, size) = {
-                let state = self.inner.state.lock().await;
-                state
-                    .messages
-                    .get(&message_id)
-                    .map(|stored| (stored.uid, stored.message.size))
-                    .ok_or_else(|| anyhow!("message {message_id} not found in cache"))?
-            };
-
-            let mut session_guard = self.inner.session.lock().await;
-            let session = session_guard
-                .as_mut()
-                .ok_or_else(|| anyhow!("IMAP session is not available"))?;
-
-            let loaded = async {
-                // The body arrives as a single response, so its limit grows
-                // with the message instead of allowing one round trip.
-                let content = bounded_by(transfer_timeout(size), async {
-                    let mut content = None;
-                    let mut fetches = session
-                        .uid_fetch(uid.to_string(), "(BODY.PEEK[])")
-                        .await
-                        .context("fetching full message")?;
-
-                    while let Some(fetch) = fetches.try_next().await? {
-                        if let Some(body) = fetch.body() {
-                            let parsed = mailparse::parse_mail(body)
-                                .context("parsing message MIME structure")?;
-                            content = Some(build_message_content(&parsed)?);
-                        }
+            let content = async {
+                self.inner.pause_idle().await?;
+                let fetched = self.inner.fetch_content(message_id).await;
+                match &fetched {
+                    // A connection that died unnoticed, as it does while the
+                    // machine sleeps, only shows once it is used.
+                    Err(err) if is_connection_lost(err) => {
+                        log_backend_event(
+                            "BACKEND",
+                            &format!("opening a message lost the connection; retrying: {err:?}"),
+                        );
+                        self.inner.fetch_content(message_id).await
                     }
-                    Ok::<_, anyhow::Error>(content)
-                })
-                .await?;
-
-                let label_exists = self
-                    .inner
-                    .fetch_gmail_labels_command(
-                        session,
-                        &format!("UID FETCH {uid} (UID X-GM-LABELS)"),
-                    )
-                    .await?;
-                self.inner.drain_exists(session, label_exists).await?;
-                Ok::<_, anyhow::Error>(content)
+                    _ => fetched,
+                }
             }
             .await;
-            let content = retire_if_lost(&mut session_guard, loaded)?;
 
-            drop(session_guard);
+            // Whatever came of it, syncing goes on where it was interrupted.
             self.inner.start_backfill_if_needed().await?;
             self.inner.start_idle_loop().await?;
-
-            content.ok_or_else(|| anyhow!("message body not returned by server"))
+            content
         })
     }
 
@@ -988,6 +973,58 @@ impl MailBackend for GmailBackend {
 }
 
 impl GmailInner {
+    /// Fetch the body of `message_id`, connecting first if need be.
+    ///
+    /// The caller has paused IDLE and backfill.
+    async fn fetch_content(&self, message_id: MessageId) -> Result<MessageContent> {
+        self.ensure_connected().await?;
+        let (uid, size) = {
+            let state = self.state.lock().await;
+            state
+                .messages
+                .get(&message_id)
+                .map(|stored| (stored.uid, stored.message.size))
+                .ok_or_else(|| anyhow!("message {message_id} not found in cache"))?
+        };
+
+        let mut session_guard = self.session.lock().await;
+        let session = session_guard
+            .as_mut()
+            .ok_or_else(|| anyhow!("IMAP session is not available"))?;
+
+        let loaded = async {
+            // The body arrives as a single response, so its limit grows
+            // with the message instead of allowing one round trip.
+            let content = bounded_by(transfer_timeout(size), async {
+                let mut content = None;
+                let mut fetches = session
+                    .uid_fetch(uid.to_string(), "(BODY.PEEK[])")
+                    .await
+                    .context("fetching full message")?;
+
+                while let Some(fetch) = fetches.try_next().await? {
+                    if let Some(body) = fetch.body() {
+                        let parsed = mailparse::parse_mail(body)
+                            .context("parsing message MIME structure")?;
+                        content = Some(build_message_content(&parsed)?);
+                    }
+                }
+                Ok::<_, anyhow::Error>(content)
+            })
+            .await?;
+
+            let label_exists = self
+                .fetch_gmail_labels_command(session, &format!("UID FETCH {uid} (UID X-GM-LABELS)"))
+                .await?;
+            self.drain_exists(session, label_exists).await?;
+            Ok::<_, anyhow::Error>(content)
+        }
+        .await;
+
+        retire_if_lost(&mut session_guard, loaded)?
+            .ok_or_else(|| anyhow!("message body not returned by server"))
+    }
+
     /// Ensure we have an authenticated IMAP session ready to use.
     async fn ensure_connected(&self) -> Result<()> {
         let mut guard = self.session.lock().await;
@@ -1006,6 +1043,27 @@ impl GmailInner {
         Ok(())
     }
 
+    /// An encrypted connection to Gmail, with nothing said on it yet.
+    async fn dial(&self) -> Result<Box<dyn ImapStream>> {
+        #[cfg(test)]
+        if let Some(port) = self.test_port {
+            return Ok(Box::new(TcpStream::connect(("127.0.0.1", port)).await?));
+        }
+
+        let tcp = TcpStream::connect((GMAIL_HOST, GMAIL_PORT))
+            .await
+            .context("connecting to Gmail IMAP server")?;
+        let connector = TlsConnector::from(tls_config()?);
+        let server_name = rustls::pki_types::ServerName::try_from(GMAIL_HOST)
+            .context("invalid TLS server name")?
+            .to_owned();
+        let stream = connector
+            .connect(server_name, tcp)
+            .await
+            .context("starting TLS handshake with Gmail")?;
+        Ok(Box::new(stream))
+    }
+
     /// Dial Gmail, log in, and open the current mailbox: a session ready for
     /// UID commands, which nobody else has seen yet.
     async fn open_session(&self) -> Result<AsyncSession> {
@@ -1015,20 +1073,9 @@ impl GmailInner {
         register_secret(&self.password);
 
         let mut session = bounded_by(CONNECT_TIMEOUT, async {
-            let tcp = TcpStream::connect((GMAIL_HOST, GMAIL_PORT))
-                .await
-                .context("connecting to Gmail IMAP server")?;
-            let connector = TlsConnector::from(tls_config()?);
-            let server_name = rustls::pki_types::ServerName::try_from(GMAIL_HOST)
-                .context("invalid TLS server name")?
-                .to_owned();
-            let tls_stream = connector
-                .connect(server_name, tcp)
-                .await
-                .context("starting TLS handshake with Gmail")?;
-            let tls_stream =
-                wrap_stream(tls_stream).context("enabling Gmail IMAP debug logging")?;
-            let mut client = async_imap::Client::new(tls_stream);
+            let stream =
+                wrap_stream(self.dial().await?).context("enabling Gmail IMAP debug logging")?;
+            let mut client = async_imap::Client::new(stream);
             client
                 .read_response()
                 .await
@@ -3441,12 +3488,209 @@ where
     (status, starred, answered, forwarded, important, draft)
 }
 
+/// A Gmail account on loopback, scripted just far enough to run the backend
+/// against: one mailbox, whose content a test changes behind the client's back.
+#[cfg(test)]
+mod fake_server {
+    use std::{
+        io::{BufRead, BufReader, ErrorKind, Write},
+        net::{Shutdown, TcpListener, TcpStream},
+        sync::{Arc, Mutex, MutexGuard},
+        time::Duration,
+    };
+
+    #[derive(Default)]
+    pub(super) struct Account {
+        pub(super) uid_validity: u32,
+        /// The messages, in the order of their sequence numbers.
+        pub(super) uids: Vec<u32>,
+        /// UIDs of the messages that are read.
+        pub(super) seen: Vec<u32>,
+        /// Refuse to hand out message bodies.
+        pub(super) refuse_bodies: bool,
+        /// Refuse to log anyone in.
+        pub(super) refuse_logins: bool,
+        /// Every command received, without its tag.
+        pub(super) commands: Vec<String>,
+        connections: Vec<TcpStream>,
+    }
+
+    #[derive(Clone)]
+    pub(super) struct FakeServer {
+        account: Arc<Mutex<Account>>,
+        pub(super) port: u16,
+    }
+
+    impl FakeServer {
+        pub(super) fn start(uids: impl IntoIterator<Item = u32>) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("a loopback port");
+            let server = Self {
+                account: Arc::new(Mutex::new(Account {
+                    uid_validity: 1,
+                    uids: uids.into_iter().collect(),
+                    ..Account::default()
+                })),
+                port: listener.local_addr().expect("an address").port(),
+            };
+            let this = server.clone();
+            std::thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    let this = this.clone();
+                    let kept = stream.try_clone().expect("a second handle");
+                    this.account().connections.push(kept);
+                    std::thread::spawn(move || this.serve(stream));
+                }
+            });
+            server
+        }
+
+        pub(super) fn account(&self) -> MutexGuard<'_, Account> {
+            self.account.lock().expect("the account")
+        }
+
+        /// Hang up on everyone, after `change` has been made to the account.
+        pub(super) fn disconnect(&self, change: impl FnOnce(&mut Account)) {
+            let mut account = self.account();
+            change(&mut account);
+            for connection in account.connections.drain(..) {
+                let _ = connection.shutdown(Shutdown::Both);
+            }
+        }
+
+        /// Answer one connection until either side has had enough.
+        fn serve(&self, stream: TcpStream) -> Option<()> {
+            let mut reader = BufReader::new(stream.try_clone().ok()?);
+            let mut out = &stream;
+            out.write_all(b"* OK ready\r\n").ok()?;
+            // How many messages the client has been told of.
+            let mut announced = 0;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).ok()? == 0 {
+                    return None;
+                }
+                let (tag, command) = line.trim_end().split_once(' ')?;
+                self.account().commands.push(command.to_string());
+                if command == "IDLE" {
+                    self.idle(&stream, &mut reader, &mut announced)?;
+                    out.write_all(format!("{tag} OK done\r\n").as_bytes())
+                        .ok()?;
+                    continue;
+                }
+                if command.starts_with("SELECT") {
+                    announced = self.account().uids.len();
+                }
+                out.write_all(self.answer(tag, command).as_bytes()).ok()?;
+            }
+        }
+
+        /// Announce what arrives until the client says DONE.
+        fn idle(
+            &self,
+            mut stream: &TcpStream,
+            reader: &mut BufReader<TcpStream>,
+            announced: &mut usize,
+        ) -> Option<()> {
+            stream.write_all(b"+ idling\r\n").ok()?;
+            stream
+                .set_read_timeout(Some(Duration::from_millis(10)))
+                .ok()?;
+            let mut line = String::new();
+            loop {
+                match reader.read_line(&mut line) {
+                    Ok(0) => return None,
+                    Ok(_) if line.trim_end() == "DONE" => break,
+                    Ok(_) => return None,
+                    Err(err)
+                        if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+                    Err(_) => return None,
+                }
+                let count = self.account().uids.len();
+                if count > *announced {
+                    *announced = count;
+                    stream
+                        .write_all(format!("* {count} EXISTS\r\n").as_bytes())
+                        .ok()?;
+                }
+            }
+            stream.set_read_timeout(None).ok()
+        }
+
+        fn answer(&self, tag: &str, command: &str) -> String {
+            let account = self.account();
+            let count = account.uids.len();
+            let ok = format!("{tag} OK done\r\n");
+            if command.starts_with("LOGIN") && account.refuse_logins {
+                return format!("{tag} NO try again later\r\n");
+            }
+            if command.starts_with("LIST") {
+                return format!("* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n{ok}");
+            }
+            if command.starts_with("SELECT") {
+                return format!(
+                    "* FLAGS (\\Seen)\r\n* {count} EXISTS\r\n* 0 RECENT\r\n\
+                     * OK [UIDVALIDITY {}] valid\r\n{ok}",
+                    account.uid_validity
+                );
+            }
+            if command.starts_with("UID SEARCH") {
+                let uids: String = account.uids.iter().map(|uid| format!(" {uid}")).collect();
+                return format!("* SEARCH{uids}\r\n{ok}");
+            }
+            if command.contains("BODY.PEEK[]") {
+                if account.refuse_bodies {
+                    return format!("{tag} NO not now\r\n");
+                }
+                let uid: u32 = command.split(' ').nth(2).unwrap().parse().unwrap();
+                let Some(seq) = account.uids.iter().position(|known| *known == uid) else {
+                    return ok;
+                };
+                let body = format!("Content-Type: text/plain\r\n\r\nBody {uid}");
+                return format!(
+                    "* {} FETCH (UID {uid} BODY[] {{{}}}\r\n{body})\r\n{ok}",
+                    seq + 1,
+                    body.len()
+                );
+            }
+            if let Some(rest) = command.strip_prefix("FETCH ") {
+                let (range, query) = rest.split_once(' ').expect("a query");
+                let (start, end) = range.split_once(':').unwrap_or((range, range));
+                let (start, end): (usize, usize) = (start.parse().unwrap(), end.parse().unwrap());
+                let mut out = String::new();
+                for seq in start..=end.min(count) {
+                    let uid = account.uids[seq - 1];
+                    let mut items = format!("UID {uid}");
+                    if query.contains("FLAGS") {
+                        let seen = account.seen.contains(&uid);
+                        items.push_str(if seen { " FLAGS (\\Seen)" } else { " FLAGS ()" });
+                    }
+                    if query.contains("X-GM-LABELS") {
+                        items.push_str(" X-GM-LABELS ()");
+                    }
+                    if query.contains("ENVELOPE") {
+                        items.push_str(&format!(
+                            " INTERNALDATE \"01-Jan-2026 10:00:00 +0000\" RFC822.SIZE 100 \
+                             ENVELOPE (\"Thu, 1 Jan 2026 10:00:00 +0000\" \"Subject {uid}\" \
+                             ((\"Ada\" NIL \"ada\" \"example.com\")) NIL NIL NIL NIL NIL NIL \
+                             \"<{uid}@example.com>\") \
+                             BODYSTRUCTURE (\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 10 1)"
+                        ));
+                    }
+                    out.push_str(&format!("* {seq} FETCH ({items})\r\n"));
+                }
+                return out + &ok;
+            }
+            ok
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{fake_server::FakeServer, *};
     use imap_proto::{ContentDisposition, ContentEncoding, ContentType};
     use mailparse::MailHeaderMap;
-    use std::borrow::Cow;
+    use std::{borrow::Cow, sync::mpsc::Receiver};
 
     /// Nothing else in the suite opens a TLS connection, so a dependency that
     /// quietly switches on a second rustls crypto provider would otherwise get
@@ -4201,6 +4445,75 @@ mod tests {
         assert!(updated.expect("a change").draft);
         let updated = state.apply_flag_values(1, MessageStatus::New, false, false, false, false);
         assert!(!updated.expect("a change").draft);
+    }
+
+    /// An account on `server`, with its inbox open.
+    fn open_inbox(server: &FakeServer) -> (GmailBackend, MailboxSnapshot, Receiver<BackendEvent>) {
+        let mut backend = GmailBackend::new("rob@example.com", "secret").expect("a backend");
+        Arc::get_mut(&mut backend.inner)
+            .expect("nobody else has it yet")
+            .test_port = Some(server.port);
+        let (snapshot, events) = backend.load_mailbox(MailboxKind::Inbox).expect("the inbox");
+        (backend, snapshot, events)
+    }
+
+    /// The next event `pick` has a use for.
+    fn wait_for<T>(events: &Receiver<BackendEvent>, pick: impl Fn(BackendEvent) -> Option<T>) -> T {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let event = events.recv_timeout(left).expect("the event to come");
+            if let Some(found) = pick(event) {
+                return found;
+            }
+        }
+    }
+
+    fn new_uid(event: BackendEvent) -> Option<u32> {
+        match event {
+            BackendEvent::NewMessage(message) => Some(message.uid),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn opening_a_message_connects_again_if_the_connection_is_gone() {
+        let server = FakeServer::start([5, 6]);
+        let (backend, snapshot, _events) = open_inbox(&server);
+        let id = snapshot.messages[0].id;
+
+        server.disconnect(|_| {});
+        for _ in 0..2 {
+            let content = backend.load_message(id).expect("the message to open");
+            assert_eq!(content.parts[0].content, b"Body 5");
+        }
+    }
+
+    /// New mail keeps coming in after an attempt to open a message has failed,
+    /// and the next attempt works.
+    #[test]
+    fn a_failed_open_does_not_stop_syncing() {
+        let server = FakeServer::start([5, 6]);
+        let (backend, snapshot, events) = open_inbox(&server);
+        let id = snapshot.messages[0].id;
+
+        // The server says no.
+        server.account().refuse_bodies = true;
+        assert!(backend.load_message(id).is_err());
+        server.account().uids.push(7);
+        assert_eq!(wait_for(&events, new_uid), 7);
+
+        // There is no server to ask.
+        server.disconnect(|account| account.refuse_logins = true);
+        assert!(backend.load_message(id).is_err());
+        {
+            let mut account = server.account();
+            account.refuse_logins = false;
+            account.refuse_bodies = false;
+        }
+        backend.load_message(id).expect("the message to open");
+        server.account().uids.push(8);
+        assert_eq!(wait_for(&events, new_uid), 8);
     }
 
     #[test]
