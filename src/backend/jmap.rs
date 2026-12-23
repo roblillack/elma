@@ -1151,47 +1151,92 @@ impl JmapInner {
             .id_for_kind(MailboxKind::Sent)
             .cloned();
 
-        let draft_id = if let Some(drafts_id) = drafts_id {
-            let trace = debug_logging::request(
-                "Email/import",
-                format_args!(
-                    "bytes={} mailboxIds=[{drafts_id}] keywords=[$draft]",
-                    raw.len()
-                ),
-            );
-            let created = trace
-                .response(
-                    self.client()
-                        .email_import(raw.clone(), [drafts_id.clone()], Some(["$draft"]), None)
-                        .await,
-                    |email| format!("id={:?}", email.id()),
-                )
-                .context("importing draft for submission")?;
-            created
-                .id()
-                .map(|id| id.to_string())
-                .ok_or_else(|| anyhow!("email import did not return an identifier"))?
-        } else {
-            let trace = debug_logging::request("Email/import", format_args!("bytes={}", raw.len()));
-            let created = trace
-                .response(
-                    self.client()
-                        .email_import(
-                            raw.clone(),
-                            std::iter::empty::<String>(),
-                            None::<Vec<&str>>,
-                            None,
-                        )
-                        .await,
-                    |email| format!("id={:?}", email.id()),
-                )
-                .context("importing message for submission")?;
-            created
-                .id()
-                .map(|id| id.to_string())
-                .ok_or_else(|| anyhow!("email import did not return an identifier"))?
+        let trace = debug_logging::request(
+            "Email/import",
+            format_args!(
+                "bytes={} mailboxIds={drafts_id:?} keywords=[$draft]",
+                raw.len()
+            ),
+        );
+        let created = trace
+            .response(
+                self.client()
+                    .email_import(raw, drafts_id, Some(["$draft"]), None)
+                    .await,
+                |email| format!("id={:?}", email.id()),
+            )
+            .context("importing message for submission")?;
+        let draft_id = created
+            .id()
+            .map(|id| id.to_string())
+            .ok_or_else(|| anyhow!("email import did not return an identifier"))?;
+
+        let Err(error) = self
+            .submit(&draft_id, mail_from, rcpt_to, sent_id.as_deref())
+            .await
+        else {
+            return Ok(());
         };
 
+        // Compose stays open for another attempt, which imports the message
+        // again: this copy would only pile up in Drafts.
+        match self.discard_unsent(&draft_id).await {
+            Ok(true) => Err(error),
+            Ok(false) => {
+                debug_logging::log_session(format_args!(
+                    "EmailSubmission/set id={draft_id} -> sent, despite: {error:#}"
+                ));
+                Ok(())
+            }
+            Err(err) => {
+                debug_logging::log_session(format_args!(
+                    "Email/set destroy id={draft_id} -> ERROR: {err:#}"
+                ));
+                Err(error)
+            }
+        }
+    }
+
+    /// Remove the imported message `email_id` after submitting it failed.
+    ///
+    /// Answers `false`, and leaves it alone, if it has been sent after all: a
+    /// connection can break after the server took the message and before it
+    /// could say so.  The server has filed the message under Sent then, which
+    /// shows in the `$draft` keyword being gone.
+    async fn discard_unsent(&self, email_id: &str) -> Result<bool> {
+        let trace = debug_logging::request("Email/get", format_args!("id={email_id} [keywords]"));
+        let email = trace
+            .response(
+                self.client()
+                    .email_get(email_id, Some([EmailProperty::Keywords]))
+                    .await,
+                |email| format!("found={}", email.is_some()),
+            )
+            .context("checking on the unsent message")?;
+        let Some(email) = email else {
+            return Ok(true);
+        };
+        if !email.keywords().contains(&"$draft") {
+            return Ok(false);
+        }
+
+        let trace = debug_logging::request("Email/set", format_args!("destroy id={email_id}"));
+        trace
+            .response(self.client().email_destroy(email_id).await, |_| {
+                "destroyed".to_owned()
+            })
+            .context("removing the unsent message")?;
+        Ok(true)
+    }
+
+    /// Hand the imported message `draft_id` over for delivery.
+    async fn submit(
+        &self,
+        draft_id: &str,
+        mail_from: String,
+        rcpt_to: Vec<String>,
+        sent_id: Option<&str>,
+    ) -> Result<()> {
         // The submission carries the follow-up edit to the message itself:
         // `onSuccessUpdateEmail` files the copy under Sent and drops the
         // `$draft` keyword in the same request that hands the message over for
@@ -1212,7 +1257,7 @@ impl JmapInner {
             let submission = request.set_email_submission();
             let create_id = submission
                 .create()
-                .email_id(draft_id.clone())
+                .email_id(draft_id)
                 .identity_id(self.identity.id.clone())
                 .envelope(mail_from, rcpt_to.iter().cloned())
                 .create_id()
@@ -1220,7 +1265,7 @@ impl JmapInner {
 
             describe_sent_copy(
                 submission.arguments().on_success_update_email(&create_id),
-                sent_id.as_deref(),
+                sent_id,
             );
 
             create_id
@@ -1232,7 +1277,7 @@ impl JmapInner {
                 "create emailId={draft_id} identityId={} rcptTo={} onSuccessUpdateEmail mailboxIds=[{}] keywords=[{}]",
                 self.identity.id,
                 rcpt_to.len(),
-                sent_id.as_deref().unwrap_or("unchanged"),
+                sent_id.unwrap_or("unchanged"),
                 SENT_KEYWORDS.join(" "),
             ),
         );
@@ -1261,7 +1306,7 @@ impl JmapInner {
         // worth recording but not worth failing the send over: it leaves the
         // copy in Sent looking like a draft, and nothing more.
         if let Some(mut update) = update {
-            match update.updated(&draft_id) {
+            match update.updated(draft_id) {
                 Ok(_) => debug_logging::log_session(format_args!(
                     "Email/set (implicit) id={draft_id} -> updated"
                 )),
@@ -3347,6 +3392,76 @@ mod tests {
             text_body: "Text".to_string(),
             ..Default::default()
         }
+    }
+
+    /// Send a message whose submission gets the answer `submitted`, and whose
+    /// copy has `keywords` afterwards.  Also answers whether the copy was
+    /// destroyed.
+    fn send_with_failing_submission(
+        submitted: String,
+        keywords: serde_json::Value,
+    ) -> (Result<()>, bool) {
+        let destroyed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = Arc::clone(&destroyed);
+        let (port, server) = fake_jmap_server_with(8, 0, move |line, body| {
+            if body.contains("\"Mailbox/get\"") {
+                return Some(drafts_and_sent());
+            }
+            if body.contains("\"EmailSubmission/set\"") {
+                return Some(submitted.clone());
+            }
+            if body.contains("\"Email/get\"") {
+                return Some(method_responses(&[(
+                    "Email/get",
+                    serde_json::json!({
+                        "accountId": "u1", "state": "2", "notFound": [],
+                        "list": [{"id": "M1", "keywords": keywords}]
+                    }),
+                )]));
+            }
+            if body.contains("\"destroy\":[\"M1\"]") {
+                seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                return Some(method_responses(&[(
+                    "Email/set",
+                    serde_json::json!({
+                        "accountId": "u1", "newState": "3", "destroyed": ["M1"]
+                    }),
+                )]));
+            }
+            accept_import(line, body, "M1")
+        });
+        let result = backend_at(port).send_message(outgoing(&["ada@example.com"], &[], &[]));
+        // Not joined: it waits for a request that may rightly never come.
+        drop(server);
+        (result, destroyed.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    #[test]
+    fn a_message_that_was_not_sent_leaves_no_copy_behind() {
+        let refused = method_responses(&[(
+            "EmailSubmission/set",
+            serde_json::json!({
+                "accountId": "u1", "newState": "2",
+                "notCreated": {"c0": {"type": "forbiddenToSend", "description": "Not today"}}
+            }),
+        )]);
+        let (result, destroyed) =
+            send_with_failing_submission(refused, serde_json::json!({"$draft": true}));
+        let error = format!("{:#}", result.expect_err("the server refused"));
+        assert!(error.contains("Not today"), "{error}");
+        assert!(destroyed);
+    }
+
+    /// The answer got lost, the message did not: neither remove it from Sent
+    /// nor have the user send it twice.
+    #[test]
+    fn a_message_sent_despite_a_broken_answer_is_kept() {
+        let (result, destroyed) = send_with_failing_submission(
+            "the connection broke".to_string(),
+            serde_json::json!({"$seen": true}),
+        );
+        result.expect("it was sent");
+        assert!(!destroyed);
     }
 
     /// The Bcc header is gone from what is sent, so the envelope is the only
