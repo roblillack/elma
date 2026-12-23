@@ -11,7 +11,7 @@ use crate::{
         OutgoingMessage, PartRole, compose_address, list_post_address,
         mime::{
             build_compose_message, build_message_content as build_raw_message_content,
-            looks_protected,
+            looks_protected, unfinished_header,
         },
         oauth::OAuthCredential,
         retry_backoff,
@@ -50,6 +50,11 @@ use tokio::{runtime::Runtime, sync::Mutex as AsyncMutex, task::JoinHandle};
 
 const INITIAL_FETCH_LIMIT: usize = 128;
 const BACKFILL_BATCH_SIZE: usize = 128;
+/// How much text to take of each part of a message at first.
+///
+/// This asks for attached text files along with the body, as the server only
+/// tells which is which in the same answer.  The limit is for them; a body
+/// that turns out to be longer is loaded again in full.
 const MAX_BODY_VALUE_BYTES: usize = 512 * 1024;
 const EVENT_IDLE_POLL: Duration = Duration::from_secs(45);
 /// How long one JMAP request may take.
@@ -1017,10 +1022,41 @@ impl JmapInner {
                 .ok_or_else(|| anyhow!("message {message_id} not found in cache"))?
         };
 
+        let mut email = self
+            .fetch_body(&jmap_id, Some(MAX_BODY_VALUE_BYTES))
+            .await?;
+        if is_cut_off(&email) {
+            email = self.fetch_body(&jmap_id, None).await?;
+        }
+
+        // The server takes signed and encrypted mail apart like any other,
+        // which loses what OpenPGP needs: the exact bytes a signature covers,
+        // and the ciphertext as a whole.  Those are read from the raw message.
+        //
+        // So is a body the server cuts off all by itself.
+        if (is_protected(&email) || is_cut_off(&email))
+            && let Some(blob_id) = email.blob_id()
+        {
+            let trace = debug_logging::request("Blob/download", format_args!("blobId={blob_id}"));
+            let raw = trace
+                .response(self.client().download(blob_id).await, |blob| {
+                    format!("bytes={}", blob.len())
+                })
+                .with_context(|| format!("downloading the raw message {blob_id}"))?;
+            let parsed = mailparse::parse_mail(&raw).context("parsing the raw message")?;
+            return build_raw_message_content(&parsed);
+        }
+
+        build_message_content(&email)
+    }
+
+    /// Everything [`build_message_content`] needs: with `limit`, up to that
+    /// many bytes of every text in the message, without one, all of its body.
+    async fn fetch_body(&self, jmap_id: &str, limit: Option<usize>) -> Result<JmapEmail> {
         let client = self.client();
         let mut request = client.build();
         let get = request.get_email();
-        get.ids([jmap_id.as_str()]);
+        get.ids([jmap_id]);
         get.properties([
             EmailProperty::Id,
             EmailProperty::BlobId,
@@ -1041,16 +1077,23 @@ impl JmapInner {
             EmailProperty::Header(email::Header::as_text("X-Mailer", false)),
             EmailProperty::Header(mail_followup_to_header()),
             EmailProperty::Header(list_post_header()),
+            EmailProperty::Header(unfinished("To")),
+            EmailProperty::Header(unfinished("Cc")),
+            EmailProperty::Header(unfinished("Bcc")),
         ]);
         {
             let args = get.arguments();
-            args.fetch_all_body_values(true)
-                .max_body_value_bytes(MAX_BODY_VALUE_BYTES);
+            match limit {
+                Some(limit) => args.fetch_all_body_values(true).max_body_value_bytes(limit),
+                None => args
+                    .fetch_text_body_values(true)
+                    .fetch_html_body_values(true),
+            };
         }
 
         let trace = debug_logging::request(
             "Email/get",
-            format_args!("id={jmap_id} properties=body maxBodyValueBytes={MAX_BODY_VALUE_BYTES}"),
+            format_args!("id={jmap_id} properties=body maxBodyValueBytes={limit:?}"),
         );
         let mut response = trace
             .response(request.send_get_email().await, |response| {
@@ -1058,29 +1101,11 @@ impl JmapInner {
             })
             .context("fetching message body")?;
 
-        let email = response
+        response
             .take_list()
             .into_iter()
             .next()
-            .ok_or_else(|| anyhow!("message body not returned by server"))?;
-
-        // The server takes signed and encrypted mail apart like any other,
-        // which loses what OpenPGP needs: the exact bytes a signature covers,
-        // and the ciphertext as a whole.  Those are read from the raw message.
-        if is_protected(&email)
-            && let Some(blob_id) = email.blob_id()
-        {
-            let trace = debug_logging::request("Blob/download", format_args!("blobId={blob_id}"));
-            let raw = trace
-                .response(client.download(blob_id).await, |blob| {
-                    format!("bytes={}", blob.len())
-                })
-                .with_context(|| format!("downloading the raw message {blob_id}"))?;
-            let parsed = mailparse::parse_mail(&raw).context("parsing the raw message")?;
-            return build_raw_message_content(&parsed);
-        }
-
-        build_message_content(&email)
+            .ok_or_else(|| anyhow!("message body not returned by server"))
     }
 
     async fn process_action(self: &Arc<Self>, action: Action) -> Result<()> {
@@ -1110,6 +1135,13 @@ impl JmapInner {
             }
             ActionType::MarkAsUnstarred => {
                 self.set_keyword(action.message_id, "$flagged", false).await
+            }
+            ActionType::MarkAsAnswered => {
+                self.set_keyword(action.message_id, "$answered", true).await
+            }
+            ActionType::MarkAsForwarded => {
+                self.set_keyword(action.message_id, "$forwarded", true)
+                    .await
             }
             ActionType::MarkAsImportant => {
                 self.set_keyword(action.message_id, "$important", true)
@@ -1148,47 +1180,92 @@ impl JmapInner {
             .id_for_kind(MailboxKind::Sent)
             .cloned();
 
-        let draft_id = if let Some(drafts_id) = drafts_id {
-            let trace = debug_logging::request(
-                "Email/import",
-                format_args!(
-                    "bytes={} mailboxIds=[{drafts_id}] keywords=[$draft]",
-                    raw.len()
-                ),
-            );
-            let created = trace
-                .response(
-                    self.client()
-                        .email_import(raw.clone(), [drafts_id.clone()], Some(["$draft"]), None)
-                        .await,
-                    |email| format!("id={:?}", email.id()),
-                )
-                .context("importing draft for submission")?;
-            created
-                .id()
-                .map(|id| id.to_string())
-                .ok_or_else(|| anyhow!("email import did not return an identifier"))?
-        } else {
-            let trace = debug_logging::request("Email/import", format_args!("bytes={}", raw.len()));
-            let created = trace
-                .response(
-                    self.client()
-                        .email_import(
-                            raw.clone(),
-                            std::iter::empty::<String>(),
-                            None::<Vec<&str>>,
-                            None,
-                        )
-                        .await,
-                    |email| format!("id={:?}", email.id()),
-                )
-                .context("importing message for submission")?;
-            created
-                .id()
-                .map(|id| id.to_string())
-                .ok_or_else(|| anyhow!("email import did not return an identifier"))?
+        let trace = debug_logging::request(
+            "Email/import",
+            format_args!(
+                "bytes={} mailboxIds={drafts_id:?} keywords=[$draft]",
+                raw.len()
+            ),
+        );
+        let created = trace
+            .response(
+                self.client()
+                    .email_import(raw, drafts_id, Some(["$draft"]), None)
+                    .await,
+                |email| format!("id={:?}", email.id()),
+            )
+            .context("importing message for submission")?;
+        let draft_id = created
+            .id()
+            .map(|id| id.to_string())
+            .ok_or_else(|| anyhow!("email import did not return an identifier"))?;
+
+        let Err(error) = self
+            .submit(&draft_id, mail_from, rcpt_to, sent_id.as_deref())
+            .await
+        else {
+            return Ok(());
         };
 
+        // Compose stays open for another attempt, which imports the message
+        // again: this copy would only pile up in Drafts.
+        match self.discard_unsent(&draft_id).await {
+            Ok(true) => Err(error),
+            Ok(false) => {
+                debug_logging::log_session(format_args!(
+                    "EmailSubmission/set id={draft_id} -> sent, despite: {error:#}"
+                ));
+                Ok(())
+            }
+            Err(err) => {
+                debug_logging::log_session(format_args!(
+                    "Email/set destroy id={draft_id} -> ERROR: {err:#}"
+                ));
+                Err(error)
+            }
+        }
+    }
+
+    /// Remove the imported message `email_id` after submitting it failed.
+    ///
+    /// Answers `false`, and leaves it alone, if it has been sent after all: a
+    /// connection can break after the server took the message and before it
+    /// could say so.  The server has filed the message under Sent then, which
+    /// shows in the `$draft` keyword being gone.
+    async fn discard_unsent(&self, email_id: &str) -> Result<bool> {
+        let trace = debug_logging::request("Email/get", format_args!("id={email_id} [keywords]"));
+        let email = trace
+            .response(
+                self.client()
+                    .email_get(email_id, Some([EmailProperty::Keywords]))
+                    .await,
+                |email| format!("found={}", email.is_some()),
+            )
+            .context("checking on the unsent message")?;
+        let Some(email) = email else {
+            return Ok(true);
+        };
+        if !email.keywords().contains(&"$draft") {
+            return Ok(false);
+        }
+
+        let trace = debug_logging::request("Email/set", format_args!("destroy id={email_id}"));
+        trace
+            .response(self.client().email_destroy(email_id).await, |_| {
+                "destroyed".to_owned()
+            })
+            .context("removing the unsent message")?;
+        Ok(true)
+    }
+
+    /// Hand the imported message `draft_id` over for delivery.
+    async fn submit(
+        &self,
+        draft_id: &str,
+        mail_from: String,
+        rcpt_to: Vec<String>,
+        sent_id: Option<&str>,
+    ) -> Result<()> {
         // The submission carries the follow-up edit to the message itself:
         // `onSuccessUpdateEmail` files the copy under Sent and drops the
         // `$draft` keyword in the same request that hands the message over for
@@ -1209,7 +1286,7 @@ impl JmapInner {
             let submission = request.set_email_submission();
             let create_id = submission
                 .create()
-                .email_id(draft_id.clone())
+                .email_id(draft_id)
                 .identity_id(self.identity.id.clone())
                 .envelope(mail_from, rcpt_to.iter().cloned())
                 .create_id()
@@ -1217,7 +1294,7 @@ impl JmapInner {
 
             describe_sent_copy(
                 submission.arguments().on_success_update_email(&create_id),
-                sent_id.as_deref(),
+                sent_id,
             );
 
             create_id
@@ -1229,7 +1306,7 @@ impl JmapInner {
                 "create emailId={draft_id} identityId={} rcptTo={} onSuccessUpdateEmail mailboxIds=[{}] keywords=[{}]",
                 self.identity.id,
                 rcpt_to.len(),
-                sent_id.as_deref().unwrap_or("unchanged"),
+                sent_id.unwrap_or("unchanged"),
                 SENT_KEYWORDS.join(" "),
             ),
         );
@@ -1258,7 +1335,7 @@ impl JmapInner {
         // worth recording but not worth failing the send over: it leaves the
         // copy in Sent looking like a draft, and nothing more.
         if let Some(mut update) = update {
-            match update.updated(&draft_id) {
+            match update.updated(draft_id) {
                 Ok(_) => debug_logging::log_session(format_args!(
                     "Email/set (implicit) id={draft_id} -> updated"
                 )),
@@ -2017,12 +2094,8 @@ impl JmapInner {
         Ok((identity, own_addresses))
     }
 
-    /// Build the message to submit or, with `keep_bcc`, the draft to store.
-    fn build_compose_email(
-        &self,
-        outgoing: OutgoingMessage,
-        keep_bcc: bool,
-    ) -> Result<LettreEmail> {
+    /// Build the message to submit or, with `draft`, the draft to store.
+    fn build_compose_email(&self, outgoing: OutgoingMessage, draft: bool) -> Result<LettreEmail> {
         let from = LettreMailbox::new(
             self.identity.name.clone(),
             self.identity
@@ -2030,7 +2103,7 @@ impl JmapInner {
                 .parse()
                 .with_context(|| format!("invalid identity email: {}", self.identity.email))?,
         );
-        build_compose_message(from, outgoing, keep_bcc)
+        build_compose_message(from, outgoing, draft)
     }
 }
 
@@ -2569,6 +2642,10 @@ fn build_message(
     })
 }
 
+/// The status a message is listed with.
+///
+/// Being in Archive is not one: that is where the message is, and saying so
+/// would leave no room for whether it has been read.
 fn determine_status(data: &FetchedEmail, cache: &MailboxCache) -> MessageStatus {
     let contains = |kind: MailboxKind| {
         if let Some(id) = cache.id_for_kind(kind) {
@@ -2582,8 +2659,6 @@ fn determine_status(data: &FetchedEmail, cache: &MailboxCache) -> MessageStatus 
         MessageStatus::Deleted
     } else if contains(MailboxKind::Spam) {
         MessageStatus::Spam
-    } else if !contains(MailboxKind::Inbox) && contains(MailboxKind::Archive) {
-        MessageStatus::Archived
     } else if data
         .keywords
         .iter()
@@ -2729,6 +2804,16 @@ fn is_protected(email: &JmapEmail) -> bool {
     looks_protected(&content_types, &texts)
 }
 
+/// Whether some of the body is missing from what the server sent.
+fn is_cut_off(email: &JmapEmail) -> bool {
+    [email.text_body(), email.html_body()]
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|part| email.body_value(part.part_id()?))
+        .any(|value| value.is_truncated())
+}
+
 fn build_message_content(email: &JmapEmail) -> Result<MessageContent> {
     let mailer = email
         .header(&email::Header::as_text("X-Mailer", false))
@@ -2790,9 +2875,9 @@ fn build_message_content(email: &JmapEmail) -> Result<MessageContent> {
         mailer,
         parts,
         attachments,
-        to: compose_addresses(email.to()),
-        cc: compose_addresses(email.cc()),
-        bcc: compose_addresses(email.bcc()),
+        to: recipients(email, "To", email.to()),
+        cc: recipients(email, "Cc", email.cc()),
+        bcc: recipients(email, "Bcc", email.bcc()),
         from: compose_addresses(email.from()),
         reply_to: compose_addresses(email.reply_to()),
         mail_followup_to: match email.header(&mail_followup_to_header()) {
@@ -2808,6 +2893,24 @@ fn build_message_content(email: &JmapEmail) -> Result<MessageContent> {
         },
         security: None,
     })
+}
+
+/// The recipients in `field`, with those a draft of Elma's has not finished.
+fn recipients(
+    email: &JmapEmail,
+    field: &str,
+    addresses: Option<&[email::EmailAddress]>,
+) -> Vec<String> {
+    let mut recipients = compose_addresses(addresses);
+    if let Some(email::HeaderValue::AsText(text)) = email.header(&unfinished(field)) {
+        recipients.push(text.trim().to_string());
+    }
+    recipients
+}
+
+/// [`unfinished_header`] in the form it is asked for and looked up by.
+fn unfinished(field: &str) -> email::Header {
+    email::Header::as_text(unfinished_header(field), false)
 }
 
 /// `Mail-Followup-To`, which JMAP has no property of its own for.  The request
@@ -3332,6 +3435,138 @@ mod tests {
         }
     }
 
+    /// Send a message whose submission gets the answer `submitted`, and whose
+    /// copy has `keywords` afterwards.  Also answers whether the copy was
+    /// destroyed.
+    fn send_with_failing_submission(
+        submitted: String,
+        keywords: serde_json::Value,
+    ) -> (Result<()>, bool) {
+        let destroyed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = Arc::clone(&destroyed);
+        let (port, server) = fake_jmap_server_with(8, 0, move |line, body| {
+            if body.contains("\"Mailbox/get\"") {
+                return Some(drafts_and_sent());
+            }
+            if body.contains("\"EmailSubmission/set\"") {
+                return Some(submitted.clone());
+            }
+            if body.contains("\"Email/get\"") {
+                return Some(method_responses(&[(
+                    "Email/get",
+                    serde_json::json!({
+                        "accountId": "u1", "state": "2", "notFound": [],
+                        "list": [{"id": "M1", "keywords": keywords}]
+                    }),
+                )]));
+            }
+            if body.contains("\"destroy\":[\"M1\"]") {
+                seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                return Some(method_responses(&[(
+                    "Email/set",
+                    serde_json::json!({
+                        "accountId": "u1", "newState": "3", "destroyed": ["M1"]
+                    }),
+                )]));
+            }
+            accept_import(line, body, "M1")
+        });
+        let result = backend_at(port).send_message(outgoing(&["ada@example.com"], &[], &[]));
+        // Not joined: it waits for a request that may rightly never come.
+        drop(server);
+        (result, destroyed.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    /// Open a message whose body the server cuts off at first, and with
+    /// `stubborn` whatever it is asked for.
+    fn open_long_message(stubborn: bool) -> (MessageContent, Vec<SeenRequest>) {
+        let requests = if stubborn { 6 } else { 5 };
+        let (port, server) = fake_jmap_server_with(requests, 0, move |line, body| {
+            if line.contains("/download/") {
+                return Some(
+                    "From: ada@example.com\r\nContent-Type: text/plain\r\n\r\nbeginning, end"
+                        .to_string(),
+                );
+            }
+            if !body.contains("\"Email/get\"") {
+                return None;
+            }
+            let cut_off = stubborn || body.contains("\"maxBodyValueBytes\":524288");
+            let text = if cut_off {
+                "beginning"
+            } else {
+                "beginning, end"
+            };
+            Some(method_responses(&[(
+                "Email/get",
+                serde_json::json!({
+                    "accountId": "u1", "state": "1", "notFound": [],
+                    "list": [{
+                        "id": "M1", "blobId": "B1",
+                        "textBody": [{"partId": "1", "type": "text/plain"}],
+                        "htmlBody": [{"partId": "1", "type": "text/plain"}],
+                        "bodyValues": {"1": {"value": text, "isTruncated": cut_off}}
+                    }]
+                }),
+            )]))
+        });
+        let backend = backend_at(port);
+        let inner = backend.inner().expect("a session");
+        inner.runtime.block_on(async {
+            let mut state = inner.state.lock().await;
+            state.jmap_to_id.insert("M1".to_string(), 1);
+        });
+        let content = backend.load_message(1).expect("the message opens");
+        (content, server.join().expect("the server thread to finish"))
+    }
+
+    #[test]
+    fn a_long_body_is_loaded_in_full() {
+        for stubborn in [false, true] {
+            let (content, seen) = open_long_message(stubborn);
+            let texts: Vec<_> = content
+                .parts
+                .iter()
+                .map(|part| String::from_utf8_lossy(&part.content).trim().to_string())
+                .collect();
+            assert_eq!(texts, ["beginning, end"]);
+            assert_eq!(
+                seen.iter()
+                    .any(|request| request.line.contains("/download/")),
+                stubborn,
+                "the raw message is only the last resort"
+            );
+        }
+    }
+
+    #[test]
+    fn a_message_that_was_not_sent_leaves_no_copy_behind() {
+        let refused = method_responses(&[(
+            "EmailSubmission/set",
+            serde_json::json!({
+                "accountId": "u1", "newState": "2",
+                "notCreated": {"c0": {"type": "forbiddenToSend", "description": "Not today"}}
+            }),
+        )]);
+        let (result, destroyed) =
+            send_with_failing_submission(refused, serde_json::json!({"$draft": true}));
+        let error = format!("{:#}", result.expect_err("the server refused"));
+        assert!(error.contains("Not today"), "{error}");
+        assert!(destroyed);
+    }
+
+    /// The answer got lost, the message did not: neither remove it from Sent
+    /// nor have the user send it twice.
+    #[test]
+    fn a_message_sent_despite_a_broken_answer_is_kept() {
+        let (result, destroyed) = send_with_failing_submission(
+            "the connection broke".to_string(),
+            serde_json::json!({"$seen": true}),
+        );
+        result.expect("it was sent");
+        assert!(!destroyed);
+    }
+
     /// The Bcc header is gone from what is sent, so the envelope is the only
     /// place left that can name those recipients to the server.
     #[test]
@@ -3833,6 +4068,19 @@ mod tests {
     }
 
     #[test]
+    fn an_archived_message_shows_whether_it_has_been_read() {
+        let cache = cache(&[
+            ("mb-archive", "Archive", Some(MailboxKind::Archive)),
+            ("mb-trash", "Trash", Some(MailboxKind::Trash)),
+        ]);
+        let status = |mailbox, keywords| determine_status(&email(&[mailbox], keywords), &cache);
+
+        assert_eq!(status("mb-archive", &[]), MessageStatus::New);
+        assert_eq!(status("mb-archive", &["$seen"]), MessageStatus::Read);
+        assert_eq!(status("mb-trash", &["$seen"]), MessageStatus::Deleted);
+    }
+
+    #[test]
     fn open_mailbox_is_not_repeated_as_a_label() {
         let cache = standard_cache();
 
@@ -3946,6 +4194,21 @@ mod tests {
         );
         assert_eq!(content.cc, ["Bob <bob@example.com>"]);
         assert_eq!(content.bcc, ["boss@example.com"]);
+    }
+
+    #[test]
+    fn a_draft_reads_back_the_recipients_that_are_not_finished() {
+        let email: JmapEmail = serde_json::from_value(serde_json::json!({
+            "id": "M1",
+            "to": [{"name": null, "email": "ann@example.com"}],
+            "header:X-Elma-Unfinished-To:asText": "john@, bob",
+            "header:X-Elma-Unfinished-Cc:asText": null,
+        }))
+        .expect("parsing the canned email");
+
+        let content = build_message_content(&email).expect("content builds");
+        assert_eq!(content.to, ["ann@example.com", "john@, bob"]);
+        assert!(content.cc.is_empty());
     }
 
     /// The forms RFC 8621 (section 4.1.2) allows for each header.  A server

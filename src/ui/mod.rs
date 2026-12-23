@@ -22,6 +22,7 @@ use ratatui::{
 use std::time::Duration;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+mod reading;
 mod theme;
 
 use theme::Surface;
@@ -1256,8 +1257,6 @@ fn render_message(frame: &mut Frame<'_>, app: &mut App, theme: Theme) {
         theme,
     );
 
-    render_message_body(frame, view, layout[1], theme);
-
     let info_text = match (app.confirmation_prompt(), app.pending_message_load()) {
         (Some(question), _) => question.to_string(),
         (None, Some((label, elapsed))) => progress_text(label, elapsed),
@@ -1267,6 +1266,10 @@ fn render_message(frame: &mut Frame<'_>, app: &mut App, theme: Theme) {
         .style(theme.bar_style())
         .block(Block::default());
     frame.render_widget(info_bar, layout[2]);
+
+    if let Some(view) = app.message_view_mut() {
+        render_message_body(frame, view, layout[1], theme);
+    }
 }
 
 /// Build the inbox table, handling scrolling and selection.
@@ -1967,8 +1970,37 @@ fn render_save_attachment_dialog(
 }
 
 /// Render the message body pane, including metadata and FTML/HTML content.
-fn render_message_body(frame: &mut Frame<'_>, view: &MessageViewState, area: Rect, theme: Theme) {
-    let width = area.width.max(2) - 2;
+fn render_message_body(
+    frame: &mut Frame<'_>,
+    view: &mut MessageViewState,
+    area: Rect,
+    theme: Theme,
+) {
+    // Another width wraps the text differently, which puts another part of it
+    // at the same scroll position.
+    if let Some((position, before)) = view.position_before_resize(area.width) {
+        let position = position.unwrap_or_else(|| {
+            reading::position_at(&message_lines(view, before, theme), before, view.scroll)
+        });
+        let lines = message_lines(view, area.width, theme);
+        view.restore_position(position, reading::row_of(&lines, area.width, position));
+    }
+
+    let paragraph = Paragraph::new(message_lines(view, area.width, theme))
+        .wrap(Wrap { trim: false })
+        .block(Block::default().borders(Borders::NONE));
+
+    // How far there is to scroll only shows once the text is wrapped.
+    let rows = paragraph.line_count(area.width);
+    view.set_max_scroll(rows.saturating_sub(area.height as usize), area.width);
+
+    frame.render_widget(paragraph.scroll((view.scroll, 0)), area);
+}
+
+/// Everything there is to see of the open message, before it is wrapped to
+/// `area_width`.
+fn message_lines(view: &MessageViewState, area_width: u16, theme: Theme) -> Vec<Line<'static>> {
+    let width = area_width.max(2) - 2;
     let content_width = width.min(80);
     let mut lines = Vec::new();
 
@@ -2038,12 +2070,7 @@ fn render_message_body(frame: &mut Frame<'_>, view: &MessageViewState, area: Rec
         )));
     }
 
-    let paragraph = Paragraph::new(lines)
-        .wrap(Wrap { trim: false })
-        .scroll((view.scroll, 0))
-        .block(Block::default().borders(Borders::NONE));
-
-    frame.render_widget(paragraph, area);
+    lines
 }
 
 fn message_action_bar(app: &App, view: &MessageViewState) -> String {
@@ -2101,13 +2128,14 @@ fn security_line(security: &SecurityInfo, theme: Theme) -> Line<'static> {
 fn message_metadata_lines(view: &MessageViewState, width: u16) -> Vec<Line<'static>> {
     let message = &view.message;
     let date_line = {
-        let year = message.sent.year();
-        let month = message.sent.month() as u8;
-        let day = message.sent.day();
-        let hour = message.sent.hour();
-        let minute = message.sent.minute();
-        let second = message.sent.second();
-        let total_minutes = message.sent.offset().whole_minutes() as i32;
+        let sent = clock::to_local(message.sent);
+        let year = sent.year();
+        let month = sent.month() as u8;
+        let day = sent.day();
+        let hour = sent.hour();
+        let minute = sent.minute();
+        let second = sent.second();
+        let total_minutes = sent.offset().whole_minutes() as i32;
         let sign = if total_minutes < 0 { '-' } else { '+' };
         let abs_minutes = total_minutes.abs();
         let offset_hours = abs_minutes / 60;

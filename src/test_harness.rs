@@ -204,6 +204,12 @@ impl TestApp {
         self.draw_in(ui::Theme::Dark);
     }
 
+    /// Resize the terminal and render a frame in the new size.
+    pub(crate) fn resize(&mut self, width: u16, height: u16) {
+        self.terminal.backend_mut().resize(width, height);
+        self.draw();
+    }
+
     /// Render one frame as the client would on a `theme` terminal.
     pub(crate) fn draw_in(&mut self, theme: ui::Theme) {
         // ratatui hands the backend a cursor position only for a frame that

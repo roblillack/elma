@@ -18,10 +18,11 @@ use crate::{
     openpgp::{self, Crypto},
 };
 use anyhow::{Context, Result, anyhow};
+use lettre::address::Envelope;
 use lettre::message::{
     Attachment as LettreAttachment, Mailbox, Message, MessageBuilder, MultiPart, MultiPartBuilder,
     SinglePart,
-    header::{ContentDisposition, ContentTransferEncoding, ContentType},
+    header::{ContentDisposition, ContentTransferEncoding, ContentType, HeaderName, HeaderValue},
 };
 use mailparse::{DispositionType, MailAddr, MailHeaderMap, ParsedMail};
 
@@ -59,9 +60,9 @@ pub(crate) fn build_message_content_with(
         mailer,
         parts: collector.parts,
         attachments: collector.attachments,
-        to: header_addresses(mail, "To"),
-        cc: header_addresses(mail, "Cc"),
-        bcc: header_addresses(mail, "Bcc"),
+        to: recipients(mail, "To"),
+        cc: recipients(mail, "Cc"),
+        bcc: recipients(mail, "Bcc"),
         from: header_addresses(mail, "From"),
         reply_to: header_addresses(mail, "Reply-To"),
         mail_followup_to: header_addresses(mail, "Mail-Followup-To"),
@@ -96,6 +97,13 @@ fn sender_address(mail: &ParsedMail<'_>) -> Option<String> {
         MailAddr::Single(single) => Some(single.addr.clone()),
         MailAddr::Group(group) => group.addrs.first().map(|single| single.addr.clone()),
     })
+}
+
+/// The recipients in `field`, with those a draft of Elma's has not finished.
+fn recipients(mail: &ParsedMail<'_>, field: &str) -> Vec<String> {
+    let mut recipients = header_addresses(mail, field);
+    recipients.extend(mail.headers.get_first_value(&unfinished_header(field)));
+    recipients
 }
 
 /// The addresses in a message's `field` headers, written for the compose
@@ -553,17 +561,25 @@ impl ComposeBody {
     }
 }
 
+/// Where a draft keeps the recipients of `field` that are no addresses yet.
+///
+/// Not in the field itself: a server takes that apart into addresses, and what
+/// it makes of half of one is anyone's guess.
+pub(crate) fn unfinished_header(field: &str) -> String {
+    format!("X-Elma-Unfinished-{field}")
+}
+
 /// Build an outgoing message from `from`, or the draft of one.
 ///
-/// lettre leaves the `Bcc` header out by default, which is right for a message
-/// on its way out and wrong for a draft: with `keep_bcc`, the stored draft
-/// records who it is going to be blind-copied to.
+/// A draft is not going anywhere yet, so it takes recipients as they are:
+/// none at all, or half an address.  It also records who it is going to be
+/// blind-copied to, which a message on its way out must not.
 pub(crate) fn build_compose_message(
     from: Mailbox,
     outgoing: OutgoingMessage,
-    keep_bcc: bool,
+    draft: bool,
 ) -> Result<Message> {
-    let protection = outgoing.protection(from.email.as_ref(), keep_bcc);
+    let protection = outgoing.protection(from.email.as_ref(), draft);
     let OutgoingMessage {
         to,
         cc,
@@ -577,13 +593,9 @@ pub(crate) fn build_compose_message(
         ..
     } = outgoing;
 
-    if to.is_empty() && cc.is_empty() && bcc.is_empty() {
-        return Err(anyhow!("message must have at least one recipient"));
-    }
-
     let mut builder = Message::builder()
         .message_id(Some(format!("<{}>", new_message_id(from.email.domain()))))
-        .from(from)
+        .from(from.clone())
         .raw_header(mailer_header());
     if let Some(ids) = message_id_header(&in_reply_to) {
         builder = builder.in_reply_to(ids);
@@ -592,29 +604,37 @@ pub(crate) fn build_compose_message(
         builder = builder.references(ids);
     }
 
-    for addr in to {
-        let mailbox: Mailbox = addr
-            .parse()
-            .with_context(|| format!("invalid To address: {addr}"))?;
-        builder = builder.to(mailbox);
+    if draft {
+        // lettre insists on an envelope with someone in it.  Nothing is
+        // delivered by this one.
+        let nobody = Envelope::new(Some(from.email.clone()), vec![from.email])?;
+        builder = builder.keep_bcc().envelope(nobody);
+    } else if to.is_empty() && cc.is_empty() && bcc.is_empty() {
+        return Err(anyhow!("message must have at least one recipient"));
     }
 
-    for addr in cc {
-        let mailbox: Mailbox = addr
-            .parse()
-            .with_context(|| format!("invalid Cc address: {addr}"))?;
-        builder = builder.cc(mailbox);
-    }
-
-    for addr in bcc {
-        let mailbox: Mailbox = addr
-            .parse()
-            .with_context(|| format!("invalid Bcc address: {addr}"))?;
-        builder = builder.bcc(mailbox);
-    }
-
-    if keep_bcc {
-        builder = builder.keep_bcc();
+    type AddTo = fn(MessageBuilder, Mailbox) -> MessageBuilder;
+    let fields: [(&str, Vec<String>, AddTo); 3] = [
+        ("To", to, MessageBuilder::to),
+        ("Cc", cc, MessageBuilder::cc),
+        ("Bcc", bcc, MessageBuilder::bcc),
+    ];
+    for (field, addresses, add) in fields {
+        let mut unfinished = Vec::new();
+        for address in addresses {
+            match address.parse::<Mailbox>() {
+                Ok(mailbox) => builder = add(builder, mailbox),
+                Err(_) if draft => unfinished.push(address),
+                Err(err) => {
+                    return Err(err).with_context(|| format!("invalid {field} address: {address}"));
+                }
+            }
+        }
+        if !unfinished.is_empty() {
+            let name = HeaderName::new_from_ascii(unfinished_header(field))
+                .context("naming the header for unfinished recipients")?;
+            builder = builder.raw_header(HeaderValue::new(name, unfinished.join(", ")));
+        }
     }
 
     builder = builder.subject(subject);

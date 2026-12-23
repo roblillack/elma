@@ -26,7 +26,7 @@ use crossterm::{
 use shell_words::split as shell_split;
 use std::{
     cmp::{max, min},
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     env, fs,
     io::{self, Cursor, Write},
     ops::{Deref, DerefMut},
@@ -153,6 +153,50 @@ fn resequence_messages(messages: &mut [Message]) {
     }
 }
 
+/// Put `message` back into the list it was taken out of, where it was.
+///
+/// `order` is that list as it was, by id.  Messages have come and gone since,
+/// so what counts is the nearest neighbour that is still there.
+fn reinsert_message(messages: &mut Vec<Message>, order: &[MessageId], message: Message) {
+    if messages.iter().any(|existing| existing.id == message.id) {
+        return;
+    }
+    let present: HashMap<MessageId, usize> = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, message)| !message.is_placeholder())
+        .map(|(index, message)| (message.id, index))
+        .collect();
+    let index = order
+        .iter()
+        .position(|id| *id == message.id)
+        .and_then(|at| {
+            let before = (0..at)
+                .rev()
+                .find_map(|i| present.get(&order[i]).map(|index| (at - i, index + 1)));
+            let after = (at + 1..order.len())
+                .find_map(|i| present.get(&order[i]).map(|index| (i - at, *index)));
+            before
+                .into_iter()
+                .chain(after)
+                .min_by_key(|(distance, _)| *distance)
+        })
+        .map_or(0, |(_, index)| index);
+    messages.insert(index, message);
+}
+
+/// Why the actions in `failed` did, for the status line.
+fn failure_reason(failed: &[(Action, String)]) -> String {
+    let Some((_, first)) = failed.first() else {
+        return String::new();
+    };
+    if failed.iter().any(|(_, error)| error != first) {
+        format!("{first} (and other errors)")
+    } else {
+        first.clone()
+    }
+}
+
 /// Data required to bootstrap an account within the application.
 pub struct AccountDescriptor {
     pub name: String,
@@ -183,6 +227,9 @@ struct CommitBatchState {
     /// this batch was committed.  Stored so they can be re-inserted if the
     /// backend reports a failure.
     removed_messages: Vec<Message>,
+    /// The ids of the whole list, in order, from before they were removed: what
+    /// tells where they belong.
+    order: Vec<MessageId>,
     /// The mailbox the batch was committed in, and which load of it
     /// ([`AccountState::mailbox_generation`]).  A failure is only folded back
     /// into the list if that list is still the one on screen.
@@ -206,6 +253,7 @@ impl CommitBatchState {
             finished: false,
             immediate: false,
             removed_messages: Vec::new(),
+            order: Vec::new(),
             mailbox,
             mailbox_generation,
         }
@@ -383,6 +431,8 @@ struct OutgoingOperation {
     kind: OutgoingKind,
     /// Draft this submission replaces; deleted once the backend accepts it.
     draft_id: Option<MessageId>,
+    /// See [`ComposeState::when_sent`].
+    when_sent: Option<Action>,
     receiver: Receiver<Result<(), String>>,
     started: Instant,
 }
@@ -675,6 +725,53 @@ struct MailboxState {
     sync_trouble: bool,
 }
 
+impl MessageViewState {
+    /// Scroll by `delta` lines, no further than to the end of the message.
+    fn scroll_by(&mut self, delta: i16) {
+        self.scroll = self
+            .scroll
+            .saturating_add_signed(delta)
+            .min(self.max_scroll);
+        self.position = None;
+    }
+
+    /// Take note of how far down the message goes at `width`, and stay within
+    /// that.
+    pub(crate) fn set_max_scroll(&mut self, rows: usize, width: u16) {
+        self.max_scroll = u16::try_from(rows).unwrap_or(u16::MAX);
+        let shown = self.scroll.min(self.max_scroll);
+        // Stopped short by the end of the text, the same place still belongs
+        // at the top once there is room again.
+        if let Some((_, scroll)) = self.position.as_mut()
+            && *scroll == self.scroll
+        {
+            *scroll = shown;
+        }
+        self.scroll = shown;
+        self.width = Some(width);
+    }
+
+    /// If the message was last drawn with another width than `width`: what
+    /// part of the text belongs at the top, if that is known already, and that
+    /// other width.
+    ///
+    /// `None` as well at the very beginning, which is where it stays.
+    pub(crate) fn position_before_resize(&self, width: u16) -> Option<(Option<usize>, u16)> {
+        let before = self.width.filter(|before| *before != width)?;
+        let position = self
+            .position
+            .filter(|(_, scroll)| *scroll == self.scroll)
+            .map(|(position, _)| position);
+        (self.scroll > 0 || position.is_some()).then_some((position, before))
+    }
+
+    /// Show `position` at the top, which now is in `row`.
+    pub(crate) fn restore_position(&mut self, position: usize, row: usize) {
+        self.scroll = u16::try_from(row).unwrap_or(u16::MAX);
+        self.position = Some((position, self.scroll));
+    }
+}
+
 /// Snapshot of the currently opened message.
 pub(crate) struct MessageViewState {
     pub(crate) message_id: MessageId,
@@ -683,6 +780,15 @@ pub(crate) struct MessageViewState {
     pub(crate) content: MessageContent,
     pub(crate) body: Vec<BodySection>,
     pub(crate) scroll: u16,
+    /// The last scroll position with a full screen of text, as of the last
+    /// time it was drawn.
+    max_scroll: u16,
+    /// The width it was last drawn with.
+    width: Option<u16>,
+    /// What part of the text belongs at the top of the screen, and the scroll
+    /// position that shows it.  Kept over any number of resizes, for as long
+    /// as nothing scrolls: worked out anew each time, it would creep away.
+    position: Option<(usize, u16)>,
     pub(crate) unformatted: bool,
     pub(crate) info_line: Option<String>,
     pub(crate) read_at: Option<Instant>,
@@ -797,6 +903,9 @@ pub(crate) struct ComposeState {
     /// Where in a conversation the message goes, for a reply and the draft of
     /// one.
     thread: Thread,
+    /// What to do to the message this one replies to or forwards, once it has
+    /// been sent.
+    when_sent: Option<Action>,
     focus: ComposeFocus,
     status: Option<String>,
     body_scroll: usize,
@@ -950,6 +1059,7 @@ impl Default for ComposeState {
             plain_text_lists: PlainTextLists::default(),
             draft_id: None,
             thread: Thread::default(),
+            when_sent: None,
             reply: None,
             focus: ComposeFocus::Field(ComposeField::To),
             status: None,
@@ -2508,6 +2618,13 @@ impl App {
         Ok(app)
     }
 
+    /// Have the account at `index` on screen first.
+    pub fn start_with_account(&mut self, index: usize) {
+        if index < self.accounts.len() {
+            self.active_account = index;
+        }
+    }
+
     /// Say `notice` in the status line once the mailbox has loaded, until
     /// something else takes its place.
     pub fn set_startup_notice(&mut self, notice: String) {
@@ -3591,9 +3708,10 @@ impl App {
                 // they were, so saying what failed is all there is to do.
                 if !batch.failed.is_empty() {
                     self.mailbox.status_line = Some(format!(
-                        "Failed to apply {} action(s) in {}.",
+                        "Failed to apply {} action(s) in {}: {}",
                         batch.failed.len(),
-                        batch.mailbox
+                        batch.mailbox,
+                        failure_reason(&batch.failed)
                     ));
                 } else if !batch.immediate {
                     self.mailbox.status_line = Some("Actions committed.".to_string());
@@ -3603,34 +3721,20 @@ impl App {
                 // On failure, revert the local flag change.
                 if !batch.failed.is_empty() {
                     for (action, _error) in &batch.failed {
-                        if let Some(msg) = self
-                            .mailbox
-                            .messages
-                            .iter_mut()
-                            .find(|m| m.id == action.message_id)
-                        {
-                            match action.action_type {
-                                ActionType::MarkAsStarred => msg.starred = false,
-                                ActionType::MarkAsUnstarred => msg.starred = true,
-                                ActionType::MarkAsImportant => msg.important = false,
-                                ActionType::MarkAsUnimportant => msg.important = true,
-                                ActionType::MarkAsRead => {
-                                    msg.status = MessageStatus::New;
-                                }
-                                ActionType::MarkAsUnread => {
-                                    msg.status = MessageStatus::Read;
-                                }
-                                _ => {}
-                            }
-                        }
+                        self.revert_flag(action);
                     }
-                    let summary = format!("Failed to apply {} action(s).", batch.failed.len());
+                    let summary = format!(
+                        "Failed to apply {} action(s): {}",
+                        batch.failed.len(),
+                        failure_reason(&batch.failed)
+                    );
                     self.mailbox.status_line = Some(summary);
                 }
             } else {
                 // Messages were already optimistically removed in
-                // commit_actions().  On failure, re-insert them with their
-                // original status restored.
+                // commit_actions().  Those whose action failed go back to
+                // where they were, still marked with it: it stays scheduled,
+                // and the next commit tries again.
                 if batch.failed.is_empty() {
                     self.mailbox.status_line = Some("Actions committed.".to_string());
                 } else {
@@ -3640,24 +3744,28 @@ impl App {
                         .map(|(action, _)| action.message_id)
                         .collect();
 
-                    for mut msg in batch.removed_messages {
-                        if !failed_ids.contains(&msg.id) {
-                            continue;
+                    let selected_id = self.selected_message_id();
+                    for msg in batch.removed_messages {
+                        if failed_ids.contains(&msg.id) {
+                            reinsert_message(&mut self.mailbox.messages, &batch.order, msg);
                         }
-                        // Find the original_status from the failed action.
-                        if let Some((action, _)) =
-                            batch.failed.iter().find(|(a, _)| a.message_id == msg.id)
-                            && let Some(original) = action.original_status
-                        {
-                            msg.status = original;
-                        }
-                        self.mailbox.messages.push(msg);
+                    }
+                    resequence_messages(&mut self.mailbox.messages);
+                    if self.search.is_some() {
+                        self.refilter_keeping(selected_id);
+                    } else if let Some(index) = selected_id
+                        .and_then(|id| self.mailbox.messages.iter().position(|m| m.id == id))
+                    {
+                        self.mailbox.selected = Some(index);
+                    } else if self.mailbox.selected.is_none() {
+                        self.mailbox.selected = last_loaded_index(&self.mailbox.messages);
                     }
 
-                    resequence_messages(&mut self.mailbox.messages);
-
-                    let summary = format!("Failed to apply {} actions.", batch.failed.len());
-                    self.mailbox.status_line = Some(summary);
+                    self.mailbox.status_line = Some(format!(
+                        "Failed to apply {} action(s), still scheduled: {}",
+                        batch.failed.len(),
+                        failure_reason(&batch.failed)
+                    ));
                     self.scheduled_actions
                         .extend(batch.failed.into_iter().map(|(action, _error)| action));
                 }
@@ -3686,12 +3794,6 @@ impl App {
 
         if self.commit_batches.is_empty() {
             self.commit_progress = None;
-        }
-    }
-
-    pub fn on_resize(&mut self) {
-        if let Some(view) = &mut self.message_view {
-            view.scroll = 0;
         }
     }
 
@@ -3889,7 +3991,11 @@ impl App {
 
             match msg.status {
                 MessageStatus::New | MessageStatus::Read => {
-                    text.push_str(" r:Reply y:Archive d:Delete");
+                    text.push_str(if in_archive {
+                        " r:Reply y:Unarchive d:Delete"
+                    } else {
+                        " r:Reply y:Archive d:Delete"
+                    });
                 }
                 MessageStatus::Deleted => {
                     if in_trash {
@@ -4020,14 +4126,12 @@ impl App {
         self.mailbox.scroll_top = value;
     }
 
-    pub(crate) fn message_view(&self) -> Option<&MessageViewState> {
-        self.message_view.as_ref()
-    }
-
-    /// For tests that need the open message to say something no fixture does.
-    #[cfg(test)]
     pub(crate) fn message_view_mut(&mut self) -> Option<&mut MessageViewState> {
         self.message_view.as_mut()
+    }
+
+    pub(crate) fn message_view(&self) -> Option<&MessageViewState> {
+        self.message_view.as_ref()
     }
 
     pub(crate) fn compose_state(&self) -> Option<&ComposeState> {
@@ -4416,26 +4520,27 @@ impl App {
                 self.open_adjacent_message(-1)?;
             }
             KeyCode::Down => {
-                view.scroll = view.scroll.saturating_add(1);
+                view.scroll_by(1);
             }
             KeyCode::Up => {
-                view.scroll = view.scroll.saturating_sub(1);
+                view.scroll_by(-1);
             }
             KeyCode::Char(' ') => {
                 if key.modifiers.contains(KeyModifiers::SHIFT) {
-                    view.scroll = view.scroll.saturating_sub(5);
+                    view.scroll_by(-5);
                 } else {
-                    view.scroll = view.scroll.saturating_add(5);
+                    view.scroll_by(5);
                 }
             }
             KeyCode::PageDown => {
-                view.scroll = view.scroll.saturating_add(5);
+                view.scroll_by(5);
             }
             KeyCode::PageUp => {
-                view.scroll = view.scroll.saturating_sub(5);
+                view.scroll_by(-5);
             }
             KeyCode::Char('.') | KeyCode::Char('u') | KeyCode::Char('U') => {
                 view.unformatted = !view.unformatted;
+                view.position = None;
                 view.info_line = Some(if view.unformatted {
                     "Showing raw HTML".to_string()
                 } else {
@@ -4923,6 +5028,7 @@ impl App {
         kind: ReplyKind,
     ) {
         let mut compose = self.new_compose();
+        compose.when_sent = Some(Action::new(ActionType::MarkAsAnswered, message.id));
         let subject = prefix_subject(&message.subject, "Re:");
         compose.set_field_text(ComposeField::Subject, subject);
 
@@ -4966,6 +5072,7 @@ impl App {
         loaded: LoadedMessage,
     ) {
         let mut compose = self.new_compose();
+        compose.when_sent = Some(Action::new(ActionType::MarkAsForwarded, message.id));
         let subject = prefix_subject(&message.subject, "Fwd:");
         compose.set_field_text(ComposeField::Subject, subject);
         compose.set_body(build_forward_document(&document, message));
@@ -5851,6 +5958,10 @@ impl App {
         self.outgoing = Some(OutgoingOperation {
             kind,
             draft_id,
+            when_sent: self
+                .compose
+                .as_ref()
+                .and_then(|compose| compose.when_sent.clone()),
             receiver,
             started: Instant::now(),
         });
@@ -5904,6 +6015,13 @@ impl App {
                     }
                 }
 
+                if op.kind == OutgoingKind::Send
+                    && let Some(action) = op.when_sent
+                    && let Err(err) = self.mark_original(action)
+                {
+                    status = format!("Message sent but failed to mark the original: {err:#}");
+                }
+
                 self.compose = None;
                 self.mailbox.status_line = Some(status);
             }
@@ -5951,7 +6069,8 @@ impl App {
         // Re-saving replaces the old draft, so whatever is left out here is
         // gone for good.
         let content = &loaded.content;
-        let to = if content.to.is_empty() {
+        let named = !(content.to.is_empty() && content.cc.is_empty() && content.bcc.is_empty());
+        let to = if !named {
             &message.recipients
         } else {
             &content.to
@@ -6058,6 +6177,73 @@ impl App {
         ScheduleOutcome::Added
     }
 
+    /// Mark the message just replied to or forwarded as such.
+    fn mark_original(&mut self, action: Action) -> Result<()> {
+        let original = self
+            .mailbox
+            .messages
+            .iter_mut()
+            .find(|message| message.id == action.message_id);
+        if let Some(message) = original {
+            let mark = match action.action_type {
+                ActionType::MarkAsForwarded => &mut message.forwarded,
+                _ => &mut message.answered,
+            };
+            if *mark {
+                return Ok(());
+            }
+            *mark = true;
+        }
+
+        self.submit_flag(action)
+    }
+
+    /// Send off a flag change the list already shows, or take it back if that
+    /// fails.
+    fn submit_flag(&mut self, action: Action) -> Result<()> {
+        let result = self.submit_immediate_actions(vec![action.clone()]);
+        if result.is_err() {
+            self.revert_flag(&action);
+        }
+        self.sync_message_view_state();
+        result
+    }
+
+    /// The same, with the status line saying what became of it.
+    fn change_flag(&mut self, action: Action) {
+        self.mailbox.status_line = self
+            .submit_flag(action)
+            .err()
+            .map(|err| format!("Failed to apply 1 action(s): {err:#}"));
+    }
+
+    /// Show the flag `action` was to change as it was before.
+    fn revert_flag(&mut self, action: &Action) {
+        let Some(message) = self
+            .mailbox
+            .messages
+            .iter_mut()
+            .find(|message| message.id == action.message_id)
+        else {
+            return;
+        };
+        match action.action_type {
+            ActionType::MarkAsStarred => message.starred = false,
+            ActionType::MarkAsUnstarred => message.starred = true,
+            ActionType::MarkAsImportant => message.important = false,
+            ActionType::MarkAsUnimportant => message.important = true,
+            ActionType::MarkAsRead => message.status = MessageStatus::New,
+            ActionType::MarkAsUnread => message.status = MessageStatus::Read,
+            ActionType::MarkAsAnswered => message.answered = false,
+            ActionType::MarkAsForwarded => message.forwarded = false,
+            ActionType::Delete
+            | ActionType::Archive
+            | ActionType::MoveToSpam
+            | ActionType::MoveToInboxUnread
+            | ActionType::MoveToInboxRead => {}
+        }
+    }
+
     fn toggle_star(&mut self) {
         if self.message_view.is_none() && self.mailbox.selected.is_none() {
             return;
@@ -6078,12 +6264,7 @@ impl App {
         };
         let message_id = msg.id;
 
-        let action = Action::new(action_type, message_id);
-        if let Err(_err) = self.submit_immediate_actions(vec![action]) {
-            self.mailbox.status_line = Some("Failed to apply star change.".to_string());
-        }
-        self.mailbox.status_line = None;
-        self.sync_message_view_state();
+        self.change_flag(Action::new(action_type, message_id));
     }
 
     fn mark_selected_important(&mut self, important: bool) {
@@ -6110,12 +6291,7 @@ impl App {
         };
         let message_id = msg.id;
 
-        let action = Action::new(action_type, message_id);
-        if let Err(_err) = self.submit_immediate_actions(vec![action]) {
-            self.mailbox.status_line = Some("Failed to apply importance change.".to_string());
-        }
-        self.mailbox.status_line = None;
-        self.sync_message_view_state();
+        self.change_flag(Action::new(action_type, message_id));
     }
 
     fn schedule_archive(&mut self) {
@@ -6244,11 +6420,8 @@ impl App {
                     ActionType::MarkAsRead
                 };
                 let message_id = msg.id;
-                let action = Action::new(action_type, message_id);
-                if let Err(_err) = self.submit_immediate_actions(vec![action]) {
-                    self.mailbox.status_line =
-                        Some("Failed to apply read/unread change.".to_string());
-                }
+                self.change_flag(Action::new(action_type, message_id));
+                return;
             }
             MessageStatus::Deleted | MessageStatus::Archived | MessageStatus::Spam => {
                 let message_id = msg.id;
@@ -6437,6 +6610,7 @@ impl App {
         // search is active.
         let selected_id = self.selected_message_id();
 
+        let order = self.mailbox.messages.iter().map(|msg| msg.id).collect();
         let mut removed = Vec::new();
         let mut kept = Vec::new();
         for msg in self.mailbox.messages.drain(..) {
@@ -6450,6 +6624,7 @@ impl App {
 
         if let Some(batch) = self.commit_batches.back_mut() {
             batch.removed_messages = removed;
+            batch.order = order;
         }
 
         resequence_messages(&mut self.mailbox.messages);
@@ -6586,6 +6761,9 @@ impl App {
             content,
             body,
             scroll: 0,
+            max_scroll: 0,
+            width: None,
+            position: None,
             unformatted: false,
             info_line: None,
             read_at,
@@ -7306,12 +7484,15 @@ mod tests {
     struct DeferredBackend {
         /// Each `apply_actions` call pushes `(actions, sender)` here.
         pending: Mutex<Vec<(Vec<Action>, mpsc::Sender<ActionStatus>)>>,
+        /// Take no actions at all.
+        refuse: AtomicBool,
     }
 
     impl DeferredBackend {
         fn new() -> Self {
             Self {
                 pending: Mutex::new(Vec::new()),
+                refuse: AtomicBool::new(false),
             }
         }
 
@@ -7374,6 +7555,9 @@ mod tests {
             &self,
             actions: Vec<Action>,
         ) -> anyhow::Result<mpsc::Receiver<ActionStatus>> {
+            if self.refuse.load(std::sync::atomic::Ordering::SeqCst) {
+                anyhow::bail!("not connected");
+            }
             let (tx, rx) = mpsc::channel();
             self.pending.lock().unwrap().push((actions, tx));
             Ok(rx)
@@ -8061,7 +8245,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_actions_reinsert_messages_with_original_status() {
+    fn failed_actions_put_messages_back_where_they_were_and_stay_scheduled() {
         let backend = Arc::new(DeferredBackend::new());
         let messages: Vec<Message> = (1..=10)
             .map(|id| make_message(id, MessageStatus::Read))
@@ -8092,14 +8276,25 @@ mod tests {
         let fail_ids: std::collections::HashSet<MessageId> = [2, 4].iter().copied().collect();
         backend.complete_with_failures(&fail_ids);
 
+        // New mail in the meantime goes to the end.
+        app.mailbox
+            .messages
+            .push(make_message(11, MessageStatus::New));
+        app.mailbox.selected = Some(1);
+
         // Poll and finalize.
         app.poll_commit_updates();
 
-        // Messages 2 and 4 should be re-inserted with original status (Read).
+        let ids: Vec<_> = app.mailbox.messages.iter().map(|m| m.id).collect();
+        assert_eq!(ids, [2, 4, 6, 7, 8, 9, 10, 11], "back in their places");
         assert_eq!(
-            app.mailbox.messages.len(),
-            7,
-            "5 remaining + 2 re-inserted = 7"
+            app.selected_message_id(),
+            Some(7),
+            "the cursor stays where it was"
+        );
+        assert_eq!(
+            app.mailbox.status_line.as_deref(),
+            Some("Failed to apply 2 action(s), still scheduled: simulated failure")
         );
 
         for id in [2, 4] {
@@ -8111,8 +8306,8 @@ mod tests {
                 .unwrap_or_else(|| panic!("message {id} should have been re-inserted"));
             assert_eq!(
                 msg.status,
-                MessageStatus::Read,
-                "message {id} should have original status restored"
+                MessageStatus::Deleted,
+                "message {id} should show what is still scheduled for it"
             );
         }
 
@@ -8130,6 +8325,30 @@ mod tests {
             app.scheduled_actions.iter().map(|a| a.message_id).collect();
         assert!(requeued_ids.contains(&2));
         assert!(requeued_ids.contains(&4));
+
+        // Undoing one of them brings its own status back.
+        app.mailbox.selected = Some(0);
+        app.toggle_unread();
+        assert_eq!(app.mailbox.messages[0].status, MessageStatus::Read);
+        assert_eq!(app.scheduled_actions.len(), 1);
+    }
+
+    #[test]
+    fn a_message_goes_back_next_to_its_nearest_neighbour() {
+        let put_back = |present: &[MessageId], order: &[MessageId], id| {
+            let mut messages: Vec<_> = present
+                .iter()
+                .map(|id| make_message(*id, MessageStatus::Read))
+                .collect();
+            reinsert_message(&mut messages, order, make_message(id, MessageStatus::Read));
+            messages.iter().map(|m| m.id).collect::<Vec<_>>()
+        };
+        assert_eq!(put_back(&[1, 2, 4], &[1, 2, 3, 4], 3), [1, 2, 3, 4]);
+        assert_eq!(put_back(&[1, 5], &[1, 2, 3, 4, 5], 4), [1, 4, 5]);
+        assert_eq!(put_back(&[2, 9], &[1, 2], 1), [1, 2, 9]);
+        assert_eq!(put_back(&[1, 9], &[1, 2], 2), [1, 2, 9]);
+        assert_eq!(put_back(&[9], &[1, 2], 2), [2, 9]);
+        assert_eq!(put_back(&[1, 2], &[1, 2], 2), [1, 2], "already back");
     }
 
     // -- Commits settle where they were made -----------------------------------
@@ -8168,7 +8387,7 @@ mod tests {
         assert!(app.scheduled_actions.is_empty());
         assert_eq!(
             app.mailbox.status_line.as_deref(),
-            Some("Failed to apply 1 action(s) in Inbox.")
+            Some("Failed to apply 1 action(s) in Inbox: simulated failure")
         );
     }
 
@@ -8918,6 +9137,131 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Char('!'), KeyModifiers::SHIFT))
             .unwrap();
         assert_eq!(app.scheduled_actions.len(), 1);
+    }
+
+    /// A backend that does not even take the action, let alone carry it out.
+    #[test]
+    fn a_flag_change_that_cannot_be_submitted_is_reported_and_taken_back() {
+        let backend = Arc::new(DeferredBackend::new());
+        let mut app = test_app_with_backend(
+            vec![make_message(1, MessageStatus::Read)],
+            Arc::clone(&backend) as Arc<dyn MailBackend>,
+        );
+        backend
+            .refuse
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let flags = |app: &App| {
+            let message = &app.mailbox.messages[0];
+            (message.starred, message.important, message.status)
+        };
+        let before = flags(&app);
+
+        for key in ['s', '+', 'u'] {
+            app.mailbox.status_line = None;
+            press(&mut app, KeyCode::Char(key));
+            assert_eq!(
+                app.mailbox.status_line.as_deref(),
+                Some("Failed to apply 1 action(s): not connected"),
+                "after {key}"
+            );
+            assert_eq!(flags(&app), before, "after {key}");
+        }
+
+        backend
+            .refuse
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        press(&mut app, KeyCode::Char('s'));
+        assert_eq!(app.mailbox.status_line, None);
+        assert!(app.mailbox.messages[0].starred);
+    }
+
+    #[test]
+    fn sending_a_reply_or_forward_marks_the_original() {
+        let send = |app: &mut App, kind| {
+            app.compose
+                .as_mut()
+                .expect("compose is open")
+                .set_field_text(ComposeField::To, "bob@example.com");
+            app.submit_outgoing(kind).unwrap();
+            pump_until(app, "the message to go out", |app| app.outgoing.is_none());
+            assert!(app.compose.is_none());
+        };
+        let marks = |app: &App| {
+            let message = &app.mailbox.messages[0];
+            (message.answered, message.forwarded)
+        };
+        let backend = Arc::new(DeferredBackend::new());
+        let mut app = test_app_with_backend(
+            vec![make_message(1, MessageStatus::Read)],
+            Arc::clone(&backend) as Arc<dyn MailBackend>,
+        );
+        let open = |app: &mut App, key| {
+            press(app, KeyCode::Char(key));
+            pump_until(app, "compose to open", |app| app.compose.is_some());
+        };
+
+        open(&mut app, 'r');
+        send(&mut app, OutgoingKind::Draft);
+        assert_eq!(marks(&app), (false, false), "nothing has been sent yet");
+
+        open(&mut app, 'r');
+        send(&mut app, OutgoingKind::Send);
+        assert_eq!(marks(&app), (true, false));
+        assert_eq!(app.mailbox.status_line.as_deref(), Some("Message sent."));
+
+        open(&mut app, 'f');
+        send(&mut app, OutgoingKind::Send);
+        assert_eq!(marks(&app), (true, true));
+
+        let submitted: Vec<_> = backend
+            .pending
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(|(actions, _)| actions)
+            .map(|action| (action.action_type, action.message_id))
+            .collect();
+        assert_eq!(
+            submitted,
+            [
+                (ActionType::MarkAsAnswered, 1),
+                (ActionType::MarkAsForwarded, 1)
+            ]
+        );
+
+        backend.complete_with_failures(&[1].into_iter().collect());
+        app.poll_commit_updates();
+        assert_eq!(marks(&app), (false, false), "the server has neither");
+    }
+
+    #[test]
+    fn u_toggles_unread_in_the_archive() {
+        let backend = Arc::new(DeferredBackend::new());
+        let mut app = test_app_with_backend(
+            vec![make_message(1, MessageStatus::New)],
+            Arc::clone(&backend) as Arc<dyn MailBackend>,
+        );
+        app.current_mailbox = MailboxKind::Archive;
+        assert!(app.inbox_action_bar().contains("y:Unarchive"));
+
+        for (status, action) in [
+            (MessageStatus::Read, ActionType::MarkAsRead),
+            (MessageStatus::New, ActionType::MarkAsUnread),
+        ] {
+            press(&mut app, KeyCode::Char('u'));
+            assert_eq!(app.mailbox.messages[0].status, status);
+            assert!(app.scheduled_actions.is_empty());
+            let pending = backend.pending.lock().unwrap();
+            let (actions, _) = pending.last().expect("a submitted action");
+            assert_eq!(actions[0].action_type, action);
+        }
+
+        // Unread mail returns to the Inbox unread.
+        press(&mut app, KeyCode::Char('y'));
+        assert_eq!(
+            app.scheduled_actions[0].action_type,
+            ActionType::MoveToInboxUnread
+        );
     }
 
     #[test]
@@ -9772,6 +10116,9 @@ mod tests {
             },
             body: Vec::new(),
             scroll: 0,
+            max_scroll: 0,
+            width: None,
+            position: None,
             unformatted: false,
             info_line: None,
             read_at: None,
@@ -10507,6 +10854,7 @@ mod tests {
         app.outgoing = Some(OutgoingOperation {
             kind: OutgoingKind::Send,
             draft_id: None,
+            when_sent: None,
             receiver,
             started: Instant::now(),
         });

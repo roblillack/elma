@@ -474,6 +474,8 @@ impl MockBackend {
                     .labels
                     .retain(|label| !label.eq_ignore_ascii_case("Starred"));
             }
+            ActionType::MarkAsAnswered => mock.message.answered = true,
+            ActionType::MarkAsForwarded => mock.message.forwarded = true,
             ActionType::MarkAsImportant => {
                 mock.message.important = true;
                 if !mock

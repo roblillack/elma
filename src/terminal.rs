@@ -16,10 +16,17 @@
 //! to a client that is not going to paint anything over it.
 
 use std::io::{self, IsTerminal, Read, Stdout, Write};
+use std::ops::{Deref, DerefMut};
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::{Duration, Instant};
+use std::{panic, thread};
 
 use anyhow::{Context, Result};
 use crossterm::{
+    cursor::Show,
     event::{DisableBracketedPaste, EnableBracketedPaste},
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
@@ -115,8 +122,12 @@ pub fn no_colour_in_env() -> bool {
 /// before the alternate screen is up, so a terminal that answers with something
 /// unparseable leaves its debris on the shell's screen rather than in the middle
 /// of the mailbox.
-pub fn init(preference: ThemePreference) -> Result<(Terminal<CrosstermBackend<Stdout>>, Theme)> {
-    enable_raw_mode().context("failed to enable raw mode")?;
+///
+/// The terminal is back to normal once the [`Screen`] is gone, however that
+/// comes about, and before a panic is reported.
+pub fn init(preference: ThemePreference) -> Result<(Screen, Theme)> {
+    install_panic_hook();
+    let modes = Modes::enter()?;
 
     let theme = match preference {
         ThemePreference::Fixed(theme) => theme,
@@ -128,18 +139,104 @@ pub fn init(preference: ThemePreference) -> Result<(Terminal<CrosstermBackend<St
         .context("failed to enter alternate screen")?;
     let backend = CrosstermBackend::new(stdout);
     let terminal = Terminal::new(backend).context("failed to create terminal instance")?;
-    Ok((terminal, theme))
+    Ok((
+        Screen {
+            terminal,
+            _modes: modes,
+        },
+        theme,
+    ))
 }
 
-pub fn restore(mut terminal: Terminal<CrosstermBackend<Stdout>>) -> Result<()> {
-    disable_raw_mode().context("failed to disable raw mode")?;
-    execute!(
-        terminal.backend_mut(),
-        DisableBracketedPaste,
-        LeaveAlternateScreen
-    )
-    .context("failed to leave alternate screen")?;
-    terminal.show_cursor().context("failed to show cursor")
+/// The terminal while the interface has it.
+pub struct Screen {
+    terminal: Terminal<CrosstermBackend<Stdout>>,
+    /// Dropped after `terminal`, which has a last word about the cursor.
+    _modes: Modes,
+}
+
+impl Deref for Screen {
+    type Target = Terminal<CrosstermBackend<Stdout>>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.terminal
+    }
+}
+
+impl DerefMut for Screen {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.terminal
+    }
+}
+
+/// Whether the terminal is in the modes the interface needs, and has to be
+/// taken out of them before anything else can use it.
+static TAKEN: AtomicBool = AtomicBool::new(false);
+
+/// What threads other than the one drawing had to say when they panicked.
+/// Printed right away it would end up in the middle of the interface, and be
+/// gone with it.
+static HELD_BACK: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Raw mode, the alternate screen and bracketed paste, until dropped.
+struct Modes;
+
+impl Modes {
+    fn enter() -> Result<Self> {
+        enable_raw_mode().context("failed to enable raw mode")?;
+        TAKEN.store(true, Ordering::SeqCst);
+        Ok(Self)
+    }
+}
+
+impl Drop for Modes {
+    fn drop(&mut self) {
+        restore();
+    }
+}
+
+/// Give the terminal back in the state it was found in.  Does nothing if that
+/// has happened already.
+///
+/// Failing to goes unreported: the terminal it would be reported on is the one
+/// that just failed.
+fn restore() {
+    if !TAKEN.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    let _ = disable_raw_mode();
+    let _ = leave_screen(&mut io::stdout());
+
+    let held_back = std::mem::take(&mut *HELD_BACK.lock().unwrap_or_else(|err| err.into_inner()));
+    for message in held_back {
+        eprintln!("{message}");
+    }
+}
+
+fn leave_screen(out: &mut impl Write) -> io::Result<()> {
+    execute!(out, DisableBracketedPaste, LeaveAlternateScreen, Show)
+}
+
+/// Have a panic reported on a terminal that is fit for it.
+///
+/// Only one on the calling thread, which is the one drawing, ends the program.
+/// A worker that panics leaves the interface running, so the terminal stays as
+/// it is and the report waits.
+fn install_panic_hook() {
+    let drawing = thread::current().id();
+    let report = panic::take_hook();
+    panic::set_hook(Box::new(move |info| {
+        if thread::current().id() == drawing {
+            restore();
+        } else if TAKEN.load(Ordering::SeqCst) {
+            HELD_BACK
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .push(format!("A background thread {info}"));
+            return;
+        }
+        report(info);
+    }));
 }
 
 /// Work out the terminal's background: ask it, then believe `COLORFGBG`, then
@@ -301,6 +398,15 @@ fn theme_from_colorfgbg(value: &str) -> Option<Theme> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Unix only, as a Windows console may be driven without escape sequences.
+    #[cfg(unix)]
+    #[test]
+    fn leaving_undoes_every_mode_and_shows_the_cursor() {
+        let mut out = Vec::new();
+        leave_screen(&mut out).expect("writing to memory");
+        assert_eq!(out, b"\x1b[?2004l\x1b[?1049l\x1b[?25h");
+    }
 
     #[test]
     fn a_configured_theme_is_taken_literally() {

@@ -1974,17 +1974,13 @@ impl GmailInner {
         Ok(())
     }
 
-    /// Build the message to send or, with `keep_bcc`, the draft to store.
-    fn build_compose_email(
-        &self,
-        outgoing: OutgoingMessage,
-        keep_bcc: bool,
-    ) -> Result<LettreEmail> {
+    /// Build the message to send or, with `draft`, the draft to store.
+    fn build_compose_email(&self, outgoing: OutgoingMessage, draft: bool) -> Result<LettreEmail> {
         let from: LettreMailbox = self
             .email
             .parse()
             .with_context(|| format!("invalid Gmail address: {}", self.email))?;
-        build_compose_message(from, outgoing, keep_bcc)
+        build_compose_message(from, outgoing, draft)
     }
 
     async fn append_raw_message(
@@ -3175,6 +3171,8 @@ impl ActionCommand {
             ActionType::MarkAsUnread => vec![Self::Flags("-FLAGS.SILENT (\\Seen)")],
             ActionType::MarkAsStarred => vec![Self::Flags("+FLAGS.SILENT (\\Flagged)")],
             ActionType::MarkAsUnstarred => vec![Self::Flags("-FLAGS.SILENT (\\Flagged)")],
+            ActionType::MarkAsAnswered => vec![Self::Flags("+FLAGS.SILENT (\\Answered)")],
+            ActionType::MarkAsForwarded => vec![Self::Flags("+FLAGS.SILENT ($Forwarded)")],
             ActionType::MarkAsImportant => vec![Self::Labels("+X-GM-LABELS (\\Important)")],
             ActionType::MarkAsUnimportant => vec![Self::Labels("-X-GM-LABELS (\\Important)")],
         }
@@ -4696,6 +4694,51 @@ mod tests {
         let first = id();
         assert!(first.ends_with("@example.com"), "{first}");
         assert_ne!(first, id());
+    }
+
+    /// A draft takes whatever is in the recipient fields and gives it back; to
+    /// be sent, a message needs addresses.
+    #[test]
+    fn a_draft_needs_no_finished_recipients() {
+        let backend = GmailBackend::new("rob@example.com", "secret").expect("a backend");
+        let build = |outgoing: &OutgoingMessage, draft| {
+            backend
+                .inner
+                .build_compose_email(outgoing.clone(), draft)
+                .map(|email| email.formatted())
+        };
+        let list = |entries: &[&str]| entries.iter().map(|e| e.to_string()).collect::<Vec<_>>();
+        let nobody = OutgoingMessage {
+            text_body: "To be continued".to_string(),
+            ..Default::default()
+        };
+        let unfinished = OutgoingMessage {
+            to: list(&["Ann <ann@example.com>", "john@", "Jörg"]),
+            cc: list(&["bob"]),
+            bcc: list(&["boss@example.com", "\"Doe, J"]),
+            ..nobody.clone()
+        };
+
+        for (outgoing, to, cc, bcc) in [
+            (&nobody, vec![], vec![], vec![]),
+            (
+                &unfinished,
+                vec!["Ann <ann@example.com>", "john@, Jörg"],
+                vec!["bob"],
+                vec!["boss@example.com", "\"Doe, J"],
+            ),
+        ] {
+            assert!(build(outgoing, false).is_err(), "that cannot be sent");
+            let raw = build(outgoing, true).expect("the draft builds");
+            let parsed = mailparse::parse_mail(&raw).expect("parsing the draft");
+            let content = build_message_content(&parsed).expect("building content");
+            assert_eq!(content.to, to);
+            assert_eq!(content.cc, cc);
+            assert_eq!(content.bcc, bcc);
+        }
+
+        let error = build(&unfinished, false).unwrap_err();
+        assert_eq!(format!("{error}"), "invalid To address: john@");
     }
 
     /// Written into a draft and read back from it, a thread is the same -- one

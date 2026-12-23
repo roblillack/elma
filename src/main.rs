@@ -16,6 +16,7 @@ use crate::backend::{
     jmap::{JmapAuth, JmapBackend, JmapConfig},
     mock::MockBackend,
     oauth::{self, OAuthCredential},
+    unavailable::UnavailableBackend,
 };
 use crate::terminal::ThemePreference;
 use anyhow::{Context, Result, anyhow};
@@ -104,16 +105,25 @@ fn main() -> Result<()> {
             prompts
         });
 
-    let accounts = load_accounts(demo_mode, config, &config_file)?;
+    let Accounts {
+        accounts,
+        first_usable,
+        problems,
+    } = load_accounts(demo_mode, config, &config_file)?;
+    for problem in &problems {
+        eprintln!("Warning: {problem}");
+    }
 
     let mut app = App::new(accounts).context("failed to initialize application state")?;
+    app.start_with_account(first_usable);
     if let Some(prompts) = prompts {
         app.listen_for_passphrases(prompts);
     }
     app.set_plain_text_lists(plain_text_lists);
     // What was printed above is out of sight while the interface is up.
-    if let Some(warning) = exposure {
-        app.set_startup_notice(warning);
+    let notices: Vec<_> = problems.into_iter().chain(exposure).collect();
+    if !notices.is_empty() {
+        app.set_startup_notice(notices.join("  "));
     }
     run(&mut app, theme).context("failed while running application loop")
 }
@@ -169,7 +179,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Invocation> {
 fn run(app: &mut App, theme_preference: ThemePreference) -> Result<()> {
     let (mut terminal, theme) =
         terminal::init(theme_preference).context("failed to set up terminal")?;
-    let result = loop {
+    loop {
         app.poll_backend_events();
 
         // Something -- the editor -- had the screen and wiped what the renderer
@@ -185,13 +195,14 @@ fn run(app: &mut App, theme_preference: ThemePreference) -> Result<()> {
             .context("failed to render frame")?;
 
         if app.should_quit() {
-            break Ok(());
+            return Ok(());
         }
 
         if event::poll(TICK_RATE).context("failed to poll for events")? {
             match event::read().context("failed to read event")? {
                 Event::Key(key) => app.handle_key(key).context("failed to handle key event")?,
-                Event::Resize(_, _) => app.on_resize(),
+                // Drawing the next frame is all it takes.
+                Event::Resize(_, _) => {}
                 Event::Mouse(_) => {}
                 Event::Paste(text) => app
                     .handle_paste_text(&text)
@@ -199,10 +210,7 @@ fn run(app: &mut App, theme_preference: ThemePreference) -> Result<()> {
                 Event::FocusGained | Event::FocusLost => {}
             }
         }
-    };
-
-    terminal::restore(terminal)?;
-    result
+    }
 }
 
 const USAGE: &str = "\
@@ -226,37 +234,50 @@ fn print_usage() {
     println!("{USAGE}");
 }
 
+/// The accounts to open, usable or not.
+struct Accounts {
+    accounts: Vec<AccountDescriptor>,
+    /// The one to start with.
+    first_usable: usize,
+    /// What is wrong with those that are not usable.
+    problems: Vec<String>,
+}
+
+impl Accounts {
+    fn demo() -> Self {
+        Self {
+            accounts: vec![AccountDescriptor::new(
+                "Demo",
+                Arc::new(MockBackend::demo()),
+            )],
+            first_usable: 0,
+            problems: Vec::new(),
+        }
+    }
+}
+
 fn load_accounts(
     demo_mode: bool,
     config: Option<Config>,
     config_file: &ConfigFile,
-) -> Result<Vec<AccountDescriptor>> {
+) -> Result<Accounts> {
     if demo_mode {
-        return Ok(vec![AccountDescriptor::new(
-            "Demo",
-            Arc::new(MockBackend::demo()),
-        )]);
+        return Ok(Accounts::demo());
     }
 
     match accounts_from_config(config)? {
-        Some(accounts) if !accounts.is_empty() => Ok(accounts),
+        Some(accounts) if !accounts.accounts.is_empty() => Ok(accounts),
         Some(_) => {
             eprintln!(
                 "No accounts configured; falling back to demo backend (use --demo to hide this message)."
             );
-            Ok(vec![AccountDescriptor::new(
-                "Demo",
-                Arc::new(MockBackend::demo()),
-            )])
+            Ok(Accounts::demo())
         }
         None => {
             eprintln!(
                 "No configuration file at {config_file}; using demo backend (use --demo to hide this message)."
             );
-            Ok(vec![AccountDescriptor::new(
-                "Demo",
-                Arc::new(MockBackend::demo()),
-            )])
+            Ok(Accounts::demo())
         }
     }
 }
@@ -354,20 +375,51 @@ impl std::fmt::Display for ConfigFile {
     }
 }
 
-fn accounts_from_config(config: Option<Config>) -> Result<Option<Vec<AccountDescriptor>>> {
+/// Set up every configured account.
+///
+/// One that is not configured properly keeps none of the others from being
+/// used: it is listed with them and says what is wrong when opened.  Only when
+/// there is no other is that an error.
+fn accounts_from_config(config: Option<Config>) -> Result<Option<Accounts>> {
     let Some(config) = config else {
         return Ok(None);
     };
 
-    if let Some(entries) = config.accounts {
-        let mut accounts = Vec::new();
-        for (idx, entry) in entries.into_iter().enumerate() {
-            accounts.push(build_account_from_config(entry, idx)?);
+    let mut accounts = Vec::new();
+    let mut first_usable = None;
+    let mut errors = Vec::new();
+    let mut problems = Vec::new();
+    for (idx, entry) in config.accounts.into_iter().flatten().enumerate() {
+        let label = account_label(&entry, idx);
+        match build_account_from_config(entry, idx) {
+            Ok(account) => {
+                first_usable.get_or_insert(idx);
+                accounts.push(account);
+            }
+            Err(err) => {
+                let reason = format!("{err:#}");
+                problems.push(format!("Account '{label}' cannot be used: {reason}."));
+                errors.push(err);
+                accounts.push(AccountDescriptor::new(
+                    label,
+                    Arc::new(UnavailableBackend::new(reason)),
+                ));
+            }
         }
-        return Ok(Some(accounts));
     }
 
-    Ok(Some(Vec::new()))
+    if first_usable.is_none() && !errors.is_empty() {
+        return Err(if errors.len() == 1 {
+            errors.remove(0)
+        } else {
+            anyhow!("no account can be used:\n{}", problems.join("\n"))
+        });
+    }
+    Ok(Some(Accounts {
+        accounts,
+        first_usable: first_usable.unwrap_or(0),
+        problems,
+    }))
 }
 
 fn build_account_from_config(mut config: AccountConfig, index: usize) -> Result<AccountDescriptor> {
@@ -405,6 +457,7 @@ fn build_account_from_config(mut config: AccountConfig, index: usize) -> Result<
             let name = config.name.unwrap_or(username);
             Ok(AccountDescriptor::new(name, Arc::new(backend)))
         }
+        "" => Err(anyhow!("accounts[{index}].backend missing")),
         other => Err(anyhow!("accounts[{index}]: unsupported backend '{other}'")),
     }
 }
@@ -938,7 +991,9 @@ struct AccountConfig {
     /// Which backend serves the account.  `type` is accepted as well: both
     /// spellings have been documented, and a configuration that names the older
     /// one would otherwise fail to parse at all.
-    #[serde(alias = "type")]
+    ///
+    /// Empty if missing, which is a problem of this account alone.
+    #[serde(alias = "type", default)]
     backend: String,
     email: Option<String>,
     password: Option<String>,
@@ -1053,6 +1108,7 @@ fn normalize_fastmail_url(url: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::MailboxKind;
 
     fn account(toml_source: &str) -> AccountConfig {
         let config: Config = toml::from_str(toml_source).expect("configuration should parse");
@@ -1074,6 +1130,64 @@ mod tests {
 
     fn parse(args: &[&str]) -> Result<Invocation> {
         parse_args(args.iter().map(|arg| arg.to_string()))
+    }
+
+    fn accounts(toml_source: &str) -> Result<Accounts> {
+        let config: Config = toml::from_str(toml_source).expect("configuration should parse");
+        accounts_from_config(Some(config)).map(|accounts| accounts.expect("a configuration"))
+    }
+
+    #[test]
+    fn an_invalid_account_leaves_the_others_usable() {
+        let loaded = accounts(
+            r#"
+            [[accounts]]
+            name = "Work"
+            backend = "gmail"
+            email = "rob@example.com"
+
+            [[accounts]]
+            backend = "demo"
+
+            [[accounts]]
+            name = "Nothing"
+            "#,
+        )
+        .expect("there is a valid account");
+
+        let names: Vec<_> = loaded.accounts.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["Work", "Demo", "Nothing"]);
+        assert_eq!(loaded.first_usable, 1);
+        assert_eq!(
+            loaded.problems,
+            [
+                "Account 'Work' cannot be used: accounts[0].password missing for Gmail backend.",
+                "Account 'Nothing' cannot be used: accounts[2].backend missing.",
+            ]
+        );
+        let Err(error) = loaded.accounts[0].backend.load_mailbox(MailboxKind::Inbox) else {
+            panic!("it cannot be opened");
+        };
+        assert_eq!(
+            error.to_string(),
+            "accounts[0].password missing for Gmail backend"
+        );
+    }
+
+    #[test]
+    fn it_takes_one_usable_account_to_start() {
+        let error = |source: &str| match accounts(source) {
+            Ok(_) => panic!("there is nothing to open"),
+            Err(err) => err.to_string(),
+        };
+        let gmail = "[[accounts]]\nbackend = \"gmail\"\nemail = \"rob@example.com\"\n";
+        assert_eq!(
+            error(gmail),
+            "accounts[0].password missing for Gmail backend"
+        );
+        let both = error(&format!("{gmail}{gmail}"));
+        assert!(both.contains("accounts[0].password"), "{both}");
+        assert!(both.contains("accounts[1].password"), "{both}");
     }
 
     #[test]

@@ -1,3 +1,4 @@
+use crate::clock;
 use std::{fmt, sync::Mutex};
 use time::{Month, OffsetDateTime};
 
@@ -171,15 +172,18 @@ impl Message {
         flags.into_iter().collect()
     }
 
+    /// When the message was sent, in local time and without what goes without
+    /// saying `now`.
     pub fn formatted_received(&self, now: OffsetDateTime) -> String {
-        let month = short_month(self.sent.month());
-        let day = self.sent.day();
-        if self.sent.year() == now.year() {
-            let hour = self.sent.hour();
-            let minute = self.sent.minute();
+        let sent = clock::to_local(self.sent);
+        let month = short_month(sent.month());
+        let day = sent.day();
+        if sent.year() == clock::to_local(now).year() {
+            let hour = sent.hour();
+            let minute = sent.minute();
             format!("[{month} {day:02} {hour:02}:{minute:02}]")
         } else {
-            let year = self.sent.year();
+            let year = sent.year();
             format!("[{month} {day:02}, {year}]")
         }
     }
@@ -422,6 +426,8 @@ pub enum ActionType {
     MarkAsRead,
     MarkAsUnread,
     MarkAsUnimportant,
+    MarkAsAnswered,
+    MarkAsForwarded,
     MoveToSpam,
 }
 
