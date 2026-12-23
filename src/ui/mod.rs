@@ -2047,11 +2047,16 @@ fn render_message_body(frame: &mut Frame<'_>, view: &MessageViewState, area: Rec
 }
 
 fn message_action_bar(app: &App, view: &MessageViewState) -> String {
-    let mut text = String::from("q:Close s:Star");
+    let mut text = String::from("q:Close");
+    if app.has_scheduled_actions() {
+        text.push_str(" $:Commit");
+    }
+    text.push_str(" s:Star");
     if !view.content.attachments.is_empty() {
         text.push_str(" S:SaveAttachment");
     }
-    text.push_str(" +/=:Important -:NotImportant r:Reply f:Forward y:Archive d:Delete");
+    text.push_str(" +/=:Important -:NotImportant r:Reply f:Forward ");
+    text.push_str(&app.viewer_schedule_actions(&view.message));
     text.push_str(" Up/Down/Space:Scroll");
 
     let total = app.inbox_messages().len();
