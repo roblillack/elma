@@ -44,7 +44,7 @@ async-imap = { version = "0.12", default-features = false, features = ["runtime-
 # Both crates default to the `aws-lc-rs` provider, which needs a C compiler and
 # cmake to build. `ring` has to be selected on its own: rustls refuses to pick a
 # provider when the features name two of them, and panics on the first
-# handshake. See `tls_config` in src/backend/gmail.rs.
+# handshake. See `tls_config` in src/backend/imap.rs.
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 # Certificates are checked against the operating system's trust store, the way
@@ -71,7 +71,11 @@ unicode-width = "0.2"
 # features are copied from what jmap-client asks for so both share one stack --
 # in particular *not* reqwest's `rustls` feature, which would force the
 # `aws-lc-rs` provider back into the build. See the note on jmap-client above.
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots"] }
+#
+# The native roots are what is added to that. jmap-client has no setting for
+# certificates, but reqwest trusts every root it is built with unless told
+# otherwise, so the feature makes the system's authorities count there as well.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "rustls-tls-native-roots"] }
 serde_json = "1"
 base64 = "0.22"
 # SHA-256 and the CSPRNG behind PKCE, taken from the provider rustls is already
