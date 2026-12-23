@@ -158,8 +158,7 @@ impl Entry {
 /// Arranged for the way the demo works through it: three messages worth
 /// keeping at the top, then the five it deals with, then the invoice it
 /// answers.  Every action moves the selection on by one, so the triage runs
-/// downwards from a single `PageUp` -- five messages up, which is exactly
-/// [`PAGE_JUMP`](../../src/app.rs) -- and comes to rest on the invoice.
+/// downwards from the first of the five and comes to rest on the invoice.
 fn inbox() -> Vec<Message> {
     [
         Entry {

@@ -49,7 +49,10 @@ use tempfile::NamedTempFile;
 use time::{OffsetDateTime, format_description::well_known::Rfc2822};
 use zeroize::Zeroizing;
 
-const PAGE_JUMP: isize = 5;
+/// How far `Page Up` and `Page Down` move in the [`FolderPicker`].
+const PICKER_PAGE: isize = 5;
+/// How many rows of the page before stay in view when moving by a page.
+const PAGE_OVERLAP: usize = 2;
 const PROGRESS_SEGMENTS: usize = 5;
 
 /// A file this size or larger is worth asking about before it is attached.
@@ -151,6 +154,11 @@ fn resequence_messages(messages: &mut [Message]) {
             message.id = placeholder_id(new_seq);
         }
     }
+}
+
+/// How many rows to move by for a page in a view `height` rows high.
+fn page_rows(height: usize) -> usize {
+    height.saturating_sub(PAGE_OVERLAP).max(1)
 }
 
 /// Put `message` back into the list it was taken out of, where it was.
@@ -587,6 +595,8 @@ pub struct App {
     passphrase_queue: Option<PassphraseQueue>,
     /// Where mail goes as plain text alone unless the user says otherwise.
     plain_text_lists: PlainTextLists,
+    /// The number of rows the message list was last drawn in.
+    list_height: usize,
 }
 
 /// The passphrase being typed for a worker that is waiting on it.
@@ -735,9 +745,16 @@ impl MessageViewState {
         self.position = None;
     }
 
-    /// Take note of how far down the message goes at `width`, and stay within
-    /// that.
-    pub(crate) fn set_max_scroll(&mut self, rows: usize, width: u16) {
+    fn scroll_pages(&mut self, pages: i16) {
+        let page = i16::try_from(page_rows(self.height as usize)).unwrap_or(i16::MAX);
+        self.scroll_by(page.saturating_mul(pages));
+    }
+
+    /// Take note of how far down the message goes in an area of `width` by
+    /// `height`, and stay within that.
+    pub(crate) fn set_extent(&mut self, rows: usize, width: u16, height: u16) {
+        self.height = height;
+        let rows = rows.saturating_sub(height as usize);
         self.max_scroll = u16::try_from(rows).unwrap_or(u16::MAX);
         let shown = self.scroll.min(self.max_scroll);
         // Stopped short by the end of the text, the same place still belongs
@@ -785,6 +802,8 @@ pub(crate) struct MessageViewState {
     max_scroll: u16,
     /// The width it was last drawn with.
     width: Option<u16>,
+    /// The number of rows it was last drawn in.
+    height: u16,
     /// What part of the text belongs at the top of the screen, and the scroll
     /// position that shows it.  Kept over any number of resizes, for as long
     /// as nothing scrolls: worked out anew each time, it would creep away.
@@ -2609,6 +2628,7 @@ impl App {
             passphrase: None,
             passphrase_queue: None,
             plain_text_lists: PlainTextLists::default(),
+            list_height: 0,
         };
 
         for index in 0..app.accounts.len() {
@@ -2889,8 +2909,8 @@ impl App {
             KeyCode::Down => picker.move_selection(1),
             KeyCode::Char('p') if control => picker.move_selection(-1),
             KeyCode::Char('n') if control => picker.move_selection(1),
-            KeyCode::PageUp => picker.move_selection(-PAGE_JUMP),
-            KeyCode::PageDown => picker.move_selection(PAGE_JUMP),
+            KeyCode::PageUp => picker.move_selection(-PICKER_PAGE),
+            KeyCode::PageDown => picker.move_selection(PICKER_PAGE),
             KeyCode::Left => {
                 picker.query.move_left();
             }
@@ -4122,8 +4142,14 @@ impl App {
         self.mailbox.scroll_top
     }
 
-    pub(crate) fn set_inbox_scroll_top(&mut self, value: usize) {
-        self.mailbox.scroll_top = value;
+    /// Take note of what the message list shows: `height` rows, from `top` on.
+    pub(crate) fn set_inbox_viewport(&mut self, top: usize, height: usize) {
+        self.mailbox.scroll_top = top;
+        self.list_height = height;
+    }
+
+    fn list_page(&self) -> isize {
+        page_rows(self.list_height) as isize
     }
 
     pub(crate) fn message_view_mut(&mut self) -> Option<&mut MessageViewState> {
@@ -4359,8 +4385,8 @@ impl App {
         match key.code {
             KeyCode::Up | KeyCode::Char('k' | 'K') => self.move_selection(-1),
             KeyCode::Down | KeyCode::Char('j' | 'J') => self.move_selection(1),
-            KeyCode::PageUp => self.move_selection(-PAGE_JUMP),
-            KeyCode::PageDown => self.move_selection(PAGE_JUMP),
+            KeyCode::PageUp => self.move_selection(-self.list_page()),
+            KeyCode::PageDown => self.move_selection(self.list_page()),
             KeyCode::Home => self.select_first(),
             KeyCode::End => self.select_last(),
             KeyCode::Char('s') | KeyCode::Char('S') => self.toggle_star(),
@@ -4527,16 +4553,16 @@ impl App {
             }
             KeyCode::Char(' ') => {
                 if key.modifiers.contains(KeyModifiers::SHIFT) {
-                    view.scroll_by(-5);
+                    view.scroll_pages(-1);
                 } else {
-                    view.scroll_by(5);
+                    view.scroll_pages(1);
                 }
             }
             KeyCode::PageDown => {
-                view.scroll_by(5);
+                view.scroll_pages(1);
             }
             KeyCode::PageUp => {
-                view.scroll_by(-5);
+                view.scroll_pages(-1);
             }
             KeyCode::Char('.') | KeyCode::Char('u') | KeyCode::Char('U') => {
                 view.unformatted = !view.unformatted;
@@ -6763,6 +6789,7 @@ impl App {
             scroll: 0,
             max_scroll: 0,
             width: None,
+            height: 0,
             position: None,
             unformatted: false,
             info_line: None,
@@ -7620,6 +7647,7 @@ mod tests {
             passphrase: None,
             passphrase_queue: None,
             plain_text_lists: PlainTextLists::default(),
+            list_height: 0,
         }
     }
 
@@ -10131,6 +10159,7 @@ mod tests {
             scroll: 0,
             max_scroll: 0,
             width: None,
+            height: 0,
             position: None,
             unformatted: false,
             info_line: None,
@@ -11616,7 +11645,7 @@ mod tests {
 
         picker.move_selection(-1);
         assert_eq!(picker.chosen(), Some(MailboxKind::Inbox));
-        picker.move_selection(PAGE_JUMP);
+        picker.move_selection(PICKER_PAGE);
         assert_eq!(picker.chosen(), Some(MailboxKind::Sent));
     }
 

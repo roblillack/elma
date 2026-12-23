@@ -320,6 +320,7 @@ Message status is indicated by a four symbol character prefix in the message lis
 - `F5` or `Ctrl+R` refreshes the open mailbox. Going to a mailbox that is already open does so too, if loading it had failed.
 - `$` commits scheduled actions (removing archived/deleted messages from the list).
 - Arrow keys, `j`/`k`, `PageUp`/`PageDown`, `Home`, `End` move the cursor in the inbox.
+  `PageUp`/`PageDown` move by a screenful, there and in an open message.
 - While a message is open, `j` / `k` jump to the next/previous message and `.` toggles raw HTML.
   `d`, `y`, `!` and `$` work as in the list: scheduling an action opens the next message.
 - `g` go to mailbox:

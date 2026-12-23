@@ -1299,7 +1299,7 @@ fn render_message_table(frame: &mut Frame<'_>, app: &mut App, area: Rect, theme:
         top = 0;
     }
 
-    app.set_inbox_scroll_top(top);
+    app.set_inbox_viewport(top, height);
 
     let now = clock::now_utc();
     let widths = [
@@ -1992,7 +1992,7 @@ fn render_message_body(
 
     // How far there is to scroll only shows once the text is wrapped.
     let rows = paragraph.line_count(area.width);
-    view.set_max_scroll(rows.saturating_sub(area.height as usize), area.width);
+    view.set_extent(rows, area.width, area.height);
 
     frame.render_widget(paragraph.scroll((view.scroll, 0)), area);
 }
