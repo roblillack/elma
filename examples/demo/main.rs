@@ -32,6 +32,8 @@ mod calendar;
 mod clock;
 #[path = "../../src/help.rs"]
 mod help;
+#[path = "../../src/mailto.rs"]
+mod mailto;
 #[path = "../../src/model.rs"]
 mod model;
 #[path = "../../src/openpgp/mod.rs"]
@@ -40,6 +42,8 @@ mod openpgp;
 mod test_harness;
 #[path = "../../src/ui/mod.rs"]
 mod ui;
+#[path = "../../src/unsubscribe.rs"]
+mod unsubscribe;
 #[path = "../../src/viewer.rs"]
 mod viewer;
 

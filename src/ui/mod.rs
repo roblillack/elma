@@ -1341,7 +1341,10 @@ fn render_message(frame: &mut Frame<'_>, app: &mut App, theme: Theme) {
     let info_text = match (question, app.pending_message_load()) {
         (Some(question), _) => question.to_string(),
         (None, Some((label, elapsed))) => progress_text(label, elapsed),
-        (None, None) => view.info_line.clone().unwrap_or_default(),
+        (None, None) => match app.pending_unsubscribe() {
+            Some(elapsed) => progress_text("Unsubscribing", elapsed),
+            None => view.info_line.clone().unwrap_or_default(),
+        },
     };
     let info_bar = Paragraph::new(info_text)
         .style(theme.bar_style())
@@ -2393,6 +2396,9 @@ fn message_action_bar(app: &App, view: &MessageViewState) -> String {
     text.push_str(" s:Star");
     if !view.content.attachments.is_empty() {
         text.push_str(" S:SaveAttachment");
+    }
+    if view.unsubscribe.is_some() {
+        text.push_str(" U:Unsubscribe");
     }
     text.push_str(" +/=:Important -:NotImportant r:Reply f:Forward ");
     text.push_str(&app.viewer_schedule_actions(&view.message));

@@ -325,6 +325,7 @@ Message status is indicated by a four symbol character prefix in the message lis
 - While a message is open, `j` / `k` jump to the next/previous message and `.` toggles raw HTML.
 - `h` in an open message shows all of its headers.
   `d`, `y`, `!` and `$` work as in the list: scheduling an action opens the next message.
+- `U` in an open message unsubscribes from the mailing list it came over, if its `List-Unsubscribe` header says how: with a single request (RFC 8058), by mail, or on a page in the browser. Elma asks first, naming where the request goes.
 - An invitation (`text/calendar`) is shown in a box with its time, in your time zone, its place and its participants.
   A large green check mark, red cross or yellow question mark says that it was accepted, declined or tentatively
   accepted: by you, or in a reply by its sender.
