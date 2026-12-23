@@ -373,6 +373,66 @@ fn message_view_with_an_invitation() {
     assert_on_screen(&app, "BEGIN:VCALENDAR");
 }
 
+/// The message view with a reply to an invitation.
+fn invitation_reply(width: u16, status: &str) -> TestApp {
+    let source = format!(
+        "BEGIN:VCALENDAR\nMETHOD:REPLY\nBEGIN:VEVENT\nUID:1\n\
+        SUMMARY:Quarterly planning\nDTSTART:20260316T090000Z\nDTEND:20260316T103000Z\n\
+        ORGANIZER;CN=Rob:mailto:rob@example.com\n\
+        ATTENDEE;CN=Anna;PARTSTAT={status}:mailto:anna@example.com\n\
+        END:VEVENT\nEND:VCALENDAR\n"
+    );
+    let mut app = TestApp::inbox(width, HEIGHT);
+    app.key(KeyCode::Enter);
+    app.app_mut().show_loaded_message(
+        1,
+        MessageContent {
+            parts: vec![MessageContentPart {
+                content_type: "text/calendar".to_string(),
+                content: source.into_bytes(),
+                superseded: false,
+            }],
+            ..Default::default()
+        },
+    );
+    app.draw();
+    app
+}
+
+/// Each answer to an invitation has a mark of its own.
+#[test]
+fn message_view_with_an_answer_to_an_invitation() {
+    for status in ["accepted", "declined", "tentative"] {
+        let mut app = invitation_reply(WIDTH, status);
+        assert_on_screen(&app, "Reply to an invitation");
+        assert_svg(&format!("message_view_invitation_{status}"), &mut app);
+    }
+
+    let mut app = invitation_reply(WIDTH, "accepted");
+    assert_mono_svg("mono_message_view_invitation_accepted", &mut app);
+    assert_colourless(&mut app, "an answered invitation");
+}
+
+/// Without the room for it next to the text, the mark is above it, and the
+/// frame stays whole.
+#[test]
+fn an_invitation_fits_a_narrow_window() {
+    for width in [20, 30, 44, 60] {
+        let app = invitation_reply(width, "accepted");
+        let lines = app.buffer_lines();
+        let framed: Vec<_> = lines
+            .iter()
+            .map(|line| line.trim_end())
+            .filter(|line| line.starts_with(['┌', '│', '└']))
+            .collect();
+        assert!(framed.len() > 6, "{width}:\n{}", lines.join("\n"));
+        for line in framed {
+            assert!(line.ends_with(['┐', '│', '┘']), "{width}: {line}");
+            assert_eq!(line.chars().count(), usize::from(width) - 2, "{line}");
+        }
+    }
+}
+
 /// What opening a program asks is asked in the dialog, where the eyes are.
 #[test]
 fn save_attachment_dialog_asking_about_a_program() {

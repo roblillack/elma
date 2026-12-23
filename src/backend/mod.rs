@@ -388,7 +388,7 @@ pub trait MailBackend: Send + Sync {
     /// The addresses this account sends as, so a reply can recognise the
     /// account's own mail and leave it out of the recipients.
     ///
-    /// Called on the UI thread when a reply opens: answer from what is already
+    /// Called on the UI thread when a message or a reply opens: answer from what is already
     /// known, without blocking or touching the network.
     fn own_addresses(&self) -> Vec<String> {
         Vec::new()

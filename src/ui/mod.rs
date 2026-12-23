@@ -9,7 +9,7 @@ use crate::app::{
     FolderListState, FolderPicker, LoadPhase, LoadingState, MessageViewState, ProgressMode,
     SaveAttachmentDialog, SaveAttachmentFocus, SecurityToggle, ShortcutMenu, byte_index_for,
 };
-use crate::calendar::Invitation;
+use crate::calendar::{Answer, Invitation};
 use crate::clock;
 use crate::help::HelpTopic;
 use crate::model::{MailboxKind, MessageAttachment, SecurityInfo, SecurityLevel, format_size};
@@ -2091,14 +2091,130 @@ fn render_message_body(
     frame.render_widget(paragraph.scroll((view.scroll, 0)), area);
 }
 
-/// Everything there is to see of the open message, before it is wrapped to
-/// `area_width`.
-/// The event a message is about, with its description if there is no other
-/// text to read.
+/// The rows of the mark for an answer, all of the same width.
+fn answer_mark(answer: Answer) -> [&'static str; 4] {
+    match answer {
+        Answer::Accepted => ["       ▄██", "▄▄   ▄██▀ ", "▀██▄██▀   ", "  ▀█▀     "],
+        Answer::Declined => ["██▄  ▄██", " ▀████▀ ", " ▄████▄ ", "██▀  ▀██"],
+        Answer::Tentative => ["▄█▀▀█▄", "   ▄█▀", "  ██  ", "  ▄▄  "],
+    }
+}
+
+/// The event a message is about in a box `width` columns wide, next to a mark
+/// for the answer to it.
 fn invitation_lines(
     invitation: &Invitation,
     with_description: bool,
     width: u16,
+    theme: Theme,
+) -> Vec<Line<'static>> {
+    /// The frame and a space inside of it, on both sides.
+    const FRAME_WIDTH: usize = 4;
+    const MARK_GAP: usize = 3;
+    /// With less room than this for the text, the mark goes above it.
+    const MIN_TEXT_WIDTH: usize = 40;
+
+    let surface = theme.card();
+    let inner = usize::from(width).saturating_sub(FRAME_WIDTH).max(1);
+    let mark = invitation.answer.map(answer_mark);
+    let mark_style = invitation
+        .answer
+        .map(|answer| surface.answer_style(answer))
+        .unwrap_or_default();
+    let indent = mark.map_or(0, |mark| mark[0].width() + MARK_GAP);
+    let beside = inner >= indent + MIN_TEXT_WIDTH;
+
+    let mut rows: Vec<Line<'static>> = Vec::new();
+    match mark {
+        Some(mark) if beside => {
+            let mut text =
+                invitation_text(invitation, with_description, inner - indent, surface).into_iter();
+            let mut mark = mark.into_iter();
+            loop {
+                let (mark, text) = (mark.next(), text.next());
+                if mark.is_none() && text.is_none() {
+                    break;
+                }
+                let mark = format!("{:<indent$}", mark.unwrap_or_default());
+                let mut spans = vec![Span::styled(mark, mark_style)];
+                spans.extend(text.unwrap_or_default().spans);
+                rows.push(Line::from(spans));
+            }
+        }
+        _ => {
+            if let Some(mark) = mark.filter(|mark| mark[0].width() <= inner) {
+                rows.extend(mark.map(|row| Line::from(Span::styled(row, mark_style))));
+                rows.push(Line::raw(""));
+            }
+            rows.extend(invitation_text(
+                invitation,
+                with_description,
+                inner,
+                surface,
+            ));
+        }
+    }
+
+    let border = surface.border_type().to_border_set();
+    let border_style = surface.border_style();
+    let rule = |length: usize| border.horizontal_top.repeat(length);
+    let mut title = surface.title(invitation.kind.label());
+    if title.width() > inner {
+        title = Line::raw("");
+    }
+    let rest = rule(inner + 1 - title.width());
+    let mut top = vec![Span::styled(
+        format!("{}{}", border.top_left, rule(1)),
+        border_style,
+    )];
+    let title_style = title.style;
+    top.extend(
+        title
+            .spans
+            .into_iter()
+            .map(|span| span.patch_style(title_style)),
+    );
+    top.push(Span::styled(
+        format!("{rest}{}", border.top_right),
+        border_style,
+    ));
+
+    let mut lines = vec![Line::from(top)];
+    for row in rows {
+        let padding = " ".repeat(inner.saturating_sub(row.width()));
+        let mut spans = vec![Span::styled(
+            format!("{} ", border.vertical_left),
+            border_style,
+        )];
+        spans.extend(row.spans);
+        spans.push(Span::styled(
+            format!("{padding} {}", border.vertical_right),
+            border_style,
+        ));
+        lines.push(Line::from(spans));
+    }
+    lines.push(Line::from(Span::styled(
+        format!(
+            "{}{}{}",
+            border.bottom_left,
+            rule(inner + 2),
+            border.bottom_right
+        ),
+        border_style,
+    )));
+    lines
+        .into_iter()
+        .map(|line| line.style(surface.style()))
+        .collect()
+}
+
+/// What there is to say about an event, in lines of at most `width` columns,
+/// with its description if there is no other text to read.
+fn invitation_text(
+    invitation: &Invitation,
+    with_description: bool,
+    width: usize,
+    surface: theme::Surface,
 ) -> Vec<Line<'static>> {
     /// As much room as a long list of participants gets.
     const MAX_FIELD_LINES: usize = 6;
@@ -2109,15 +2225,10 @@ fn invitation_lines(
         title => title,
     };
     let bold = Style::default().add_modifier(Modifier::BOLD);
-    let width = usize::from(width).max(LABEL_WIDTH + 1);
-    let mut lines: Vec<_> = wrap_words(
-        &format!("{}: {title}", invitation.kind.label()),
-        width,
-        MAX_FIELD_LINES,
-    )
-    .into_iter()
-    .map(|line| Line::from(Span::styled(line, bold)))
-    .collect();
+    let mut lines: Vec<_> = wrap_words(title, width, MAX_FIELD_LINES)
+        .into_iter()
+        .map(|line| Line::from(Span::styled(line, bold)))
+        .collect();
 
     let participants = invitation.participants.join(", ");
     for (label, value) in [
@@ -2128,25 +2239,44 @@ fn invitation_lines(
         ),
         ("Where:", &invitation.place),
         (
-            "Organiser:",
-            invitation.organiser.as_deref().unwrap_or_default(),
+            "Organizer:",
+            invitation.organizer.as_deref().unwrap_or_default(),
         ),
         ("Participants:", &participants),
     ] {
         if value.is_empty() {
             continue;
         }
+        if width < 2 * LABEL_WIDTH {
+            // Too narrow for two columns.
+            lines.extend(
+                wrap_words(label, width, 1)
+                    .into_iter()
+                    .map(|label| Line::from(Span::styled(label, surface.label_style()))),
+            );
+            lines.extend(
+                wrap_words(value, width, MAX_FIELD_LINES)
+                    .into_iter()
+                    .map(Line::raw),
+            );
+            continue;
+        }
         let wrapped = wrap_words(value, width - LABEL_WIDTH, MAX_FIELD_LINES);
         for (index, text) in wrapped.into_iter().enumerate() {
             let label = if index == 0 { label } else { "" };
-            lines.push(Line::raw(format!("{label:<LABEL_WIDTH$}{text}")));
+            lines.push(Line::from(vec![
+                Span::styled(format!("{label:<LABEL_WIDTH$}"), surface.label_style()),
+                Span::raw(text),
+            ]));
         }
     }
     if invitation.others > 0 {
-        lines.push(Line::raw(format!(
-            "And {} more event(s) in this message.",
-            invitation.others
-        )));
+        let others = format!("And {} more event(s) in this message.", invitation.others);
+        lines.extend(
+            wrap_words(&others, width, usize::MAX)
+                .into_iter()
+                .map(Line::raw),
+        );
     }
 
     if with_description && !invitation.description.is_empty() {
@@ -2162,6 +2292,8 @@ fn invitation_lines(
     lines
 }
 
+/// Everything there is to see of the open message, before it is wrapped to
+/// `area_width`.
 fn message_lines(view: &MessageViewState, area_width: u16, theme: Theme) -> Vec<Line<'static>> {
     let width = area_width.max(2) - 2;
     let content_width = width.min(80);
@@ -2207,6 +2339,7 @@ fn message_lines(view: &MessageViewState, area_width: u16, theme: Theme) -> Vec<
             invitation,
             sections.is_empty(),
             content_width,
+            theme,
         ));
         if !sections.is_empty() {
             lines.push(Line::raw(""));

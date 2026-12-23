@@ -7,17 +7,71 @@
 <text x="0" y="75" fill="#d3d7cf" textLength="800" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-style="italic">To:      rob@example.com, accounts@example.com                                  </text>
 <text x="0" y="95" fill="#d3d7cf" textLength="800" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-style="italic">Subject: Invoice 2026-0342 for February                                         </text>
 <text x="0" y="115" fill="#d3d7cf" textLength="800" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-style="italic">Labels:  Work, Invoices                                                         </text>
-<text x="0" y="155" fill="#d3d7cf" textLength="300" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">Invitation: Quarterly planning</text>
-<text x="0" y="175" fill="#d3d7cf" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">When:         Mon, 16 Mar 2026, 09:00 – 10:30                                                       </text>
-<text x="0" y="195" fill="#d3d7cf" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Repeats:      Every 3 months on the 3rd Mon                                                         </text>
-<text x="0" y="215" fill="#d3d7cf" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Where:        Room 3, first floor                                                                   </text>
-<text x="0" y="235" fill="#d3d7cf" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Organiser:    Mira &lt;mira@example.com&gt;                                                               </text>
-<text x="0" y="255" fill="#d3d7cf" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Participants: Rob &lt;rob@example.com&gt;, Anna &lt;anna@example.com&gt; (accepted), Jo                         </text>
-<text x="0" y="275" fill="#d3d7cf" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">              &lt;jo@example.com&gt; (declined)                                                           </text>
-<text x="0" y="315" fill="#d3d7cf" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Can we meet on Monday?                                                                              </text>
-<text x="0" y="355" fill="#d3d7cf" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">---                                                                                                 </text>
-<text x="0" y="375" fill="#d3d7cf" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Message parts:                                                                                      </text>
-<text x="0" y="395" fill="#d3d7cf" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">- text/plain: 22 bytes                                                                              </text>
-<text x="0" y="415" fill="#d3d7cf" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">- text/calendar: 469 bytes                                                                          </text>
+<rect x="0" y="140" width="20" height="20" fill="#484848"/>
+<text x="0" y="155" fill="#888a85" textLength="20" lengthAdjust="spacingAndGlyphs" xml:space="preserve">┌─</text>
+<rect x="20" y="140" width="120" height="20" fill="#484848"/>
+<text x="20" y="155" fill="#729fcf" textLength="120" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold"> Invitation </text>
+<rect x="140" y="140" width="660" height="20" fill="#484848"/>
+<text x="140" y="155" fill="#888a85" textLength="660" lengthAdjust="spacingAndGlyphs" xml:space="preserve">─────────────────────────────────────────────────────────────────┐</text>
+<rect x="0" y="160" width="20" height="20" fill="#484848"/>
+<text x="0" y="175" fill="#888a85" textLength="20" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│ </text>
+<rect x="20" y="160" width="180" height="20" fill="#484848"/>
+<text x="20" y="175" fill="#eeeeec" textLength="180" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">Quarterly planning</text>
+<rect x="200" y="160" width="600" height="20" fill="#484848"/>
+<text x="200" y="175" fill="#888a85" textLength="600" lengthAdjust="spacingAndGlyphs" xml:space="preserve">                                                           │</text>
+<rect x="0" y="180" width="20" height="20" fill="#484848"/>
+<text x="0" y="195" fill="#888a85" textLength="20" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│ </text>
+<rect x="20" y="180" width="140" height="20" fill="#484848"/>
+<text x="20" y="195" fill="#34e2e2" textLength="140" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">When:         </text>
+<rect x="160" y="180" width="310" height="20" fill="#484848"/>
+<text x="160" y="195" fill="#eeeeec" textLength="310" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Mon, 16 Mar 2026, 09:00 – 10:30</text>
+<rect x="470" y="180" width="330" height="20" fill="#484848"/>
+<text x="470" y="195" fill="#888a85" textLength="330" lengthAdjust="spacingAndGlyphs" xml:space="preserve">                                │</text>
+<rect x="0" y="200" width="20" height="20" fill="#484848"/>
+<text x="0" y="215" fill="#888a85" textLength="20" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│ </text>
+<rect x="20" y="200" width="140" height="20" fill="#484848"/>
+<text x="20" y="215" fill="#34e2e2" textLength="140" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">Repeats:      </text>
+<rect x="160" y="200" width="290" height="20" fill="#484848"/>
+<text x="160" y="215" fill="#eeeeec" textLength="290" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Every 3 months on the 3rd Mon</text>
+<rect x="450" y="200" width="350" height="20" fill="#484848"/>
+<text x="450" y="215" fill="#888a85" textLength="350" lengthAdjust="spacingAndGlyphs" xml:space="preserve">                                  │</text>
+<rect x="0" y="220" width="20" height="20" fill="#484848"/>
+<text x="0" y="235" fill="#888a85" textLength="20" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│ </text>
+<rect x="20" y="220" width="140" height="20" fill="#484848"/>
+<text x="20" y="235" fill="#34e2e2" textLength="140" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">Where:        </text>
+<rect x="160" y="220" width="190" height="20" fill="#484848"/>
+<text x="160" y="235" fill="#eeeeec" textLength="190" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Room 3, first floor</text>
+<rect x="350" y="220" width="450" height="20" fill="#484848"/>
+<text x="350" y="235" fill="#888a85" textLength="450" lengthAdjust="spacingAndGlyphs" xml:space="preserve">                                            │</text>
+<rect x="0" y="240" width="20" height="20" fill="#484848"/>
+<text x="0" y="255" fill="#888a85" textLength="20" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│ </text>
+<rect x="20" y="240" width="140" height="20" fill="#484848"/>
+<text x="20" y="255" fill="#34e2e2" textLength="140" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">Organizer:    </text>
+<rect x="160" y="240" width="230" height="20" fill="#484848"/>
+<text x="160" y="255" fill="#eeeeec" textLength="230" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Mira &lt;mira@example.com&gt;</text>
+<rect x="390" y="240" width="410" height="20" fill="#484848"/>
+<text x="390" y="255" fill="#888a85" textLength="410" lengthAdjust="spacingAndGlyphs" xml:space="preserve">                                        │</text>
+<rect x="0" y="260" width="20" height="20" fill="#484848"/>
+<text x="0" y="275" fill="#888a85" textLength="20" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│ </text>
+<rect x="20" y="260" width="140" height="20" fill="#484848"/>
+<text x="20" y="275" fill="#34e2e2" textLength="140" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">Participants: </text>
+<rect x="160" y="260" width="610" height="20" fill="#484848"/>
+<text x="160" y="275" fill="#eeeeec" textLength="610" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Rob &lt;rob@example.com&gt;, Anna &lt;anna@example.com&gt; (accepted), Jo</text>
+<rect x="770" y="260" width="30" height="20" fill="#484848"/>
+<text x="770" y="275" fill="#888a85" textLength="30" lengthAdjust="spacingAndGlyphs" xml:space="preserve">  │</text>
+<rect x="0" y="280" width="20" height="20" fill="#484848"/>
+<text x="0" y="295" fill="#888a85" textLength="20" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│ </text>
+<rect x="20" y="280" width="140" height="20" fill="#484848"/>
+<rect x="160" y="280" width="270" height="20" fill="#484848"/>
+<text x="160" y="295" fill="#eeeeec" textLength="270" lengthAdjust="spacingAndGlyphs" xml:space="preserve">&lt;jo@example.com&gt; (declined)</text>
+<rect x="430" y="280" width="370" height="20" fill="#484848"/>
+<text x="430" y="295" fill="#888a85" textLength="370" lengthAdjust="spacingAndGlyphs" xml:space="preserve">                                    │</text>
+<rect x="0" y="300" width="800" height="20" fill="#484848"/>
+<text x="0" y="315" fill="#888a85" textLength="800" lengthAdjust="spacingAndGlyphs" xml:space="preserve">└──────────────────────────────────────────────────────────────────────────────┘</text>
+<text x="0" y="355" fill="#d3d7cf" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Can we meet on Monday?                                                                              </text>
+<text x="0" y="395" fill="#d3d7cf" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">---                                                                                                 </text>
+<text x="0" y="415" fill="#d3d7cf" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Message parts:                                                                                      </text>
+<text x="0" y="435" fill="#d3d7cf" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">- text/plain: 22 bytes                                                                              </text>
+<text x="0" y="455" fill="#d3d7cf" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">- text/calendar: 469 bytes                                                                          </text>
 <rect x="0" y="620" width="1000" height="20" fill="#d3d3d3"/>
 </svg>

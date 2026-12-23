@@ -6959,9 +6959,12 @@ impl App {
         self.sync_attachment_indicator(message_id, has_attachments);
 
         let body = body_sections(&content);
-        let invitation = content
-            .calendar()
-            .and_then(|source| calendar::parse(&String::from_utf8_lossy(source)));
+        let invitation = content.calendar().and_then(|source| {
+            calendar::parse(
+                &String::from_utf8_lossy(source),
+                &self.backend.own_addresses(),
+            )
+        });
 
         // Schedule mark-as-read after 3 seconds if the message is unread.
         let read_at = if message.status == MessageStatus::New {

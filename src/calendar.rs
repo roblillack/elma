@@ -17,8 +17,11 @@ pub(crate) struct Invitation {
     pub(crate) when: String,
     pub(crate) repeats: Option<String>,
     pub(crate) place: String,
-    pub(crate) organiser: Option<String>,
+    pub(crate) organizer: Option<String>,
     pub(crate) participants: Vec<String>,
+    /// The answer the message is about: that of the sender in a reply, and
+    /// otherwise the user's own.
+    pub(crate) answer: Option<Answer>,
     pub(crate) description: String,
     /// How many more events the message has.
     pub(crate) others: usize,
@@ -30,11 +33,19 @@ pub(crate) enum InvitationKind {
     #[default]
     Event,
     Invitation,
-    Cancelled,
+    Canceled,
     /// A participant's answer.
     Reply,
     /// A participant's proposal for another time.
     Counter,
+}
+
+/// What a participant said to an invitation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Answer {
+    Accepted,
+    Declined,
+    Tentative,
 }
 
 impl InvitationKind {
@@ -42,15 +53,16 @@ impl InvitationKind {
         match self {
             Self::Event => "Event",
             Self::Invitation => "Invitation",
-            Self::Cancelled => "Cancelled event",
+            Self::Canceled => "Canceled event",
             Self::Reply => "Reply to an invitation",
             Self::Counter => "Proposal for another time",
         }
     }
 }
 
-/// The first event in `source`, or `None` if there is none.
-pub(crate) fn parse(source: &str) -> Option<Invitation> {
+/// The first event in `source`, or `None` if there is none.  The user is the
+/// participant with one of `own_addresses`.
+pub(crate) fn parse(source: &str, own_addresses: &[String]) -> Option<Invitation> {
     let calendar = Component::parse(source);
     let calendars: Vec<_> = calendar.all("VCALENDAR").collect();
     let zones: Vec<_> = calendars
@@ -72,12 +84,12 @@ pub(crate) fn parse(source: &str) -> Option<Invitation> {
         .iter()
         .find_map(|calendar| calendar.property("METHOD"))
         .map(|method| method.value.to_ascii_uppercase());
-    let cancelled = event
+    let canceled = event
         .property("STATUS")
         .is_some_and(|status| status.value.eq_ignore_ascii_case("CANCELLED"));
     let kind = match method.as_deref() {
-        Some("CANCEL") => InvitationKind::Cancelled,
-        _ if cancelled => InvitationKind::Cancelled,
+        Some("CANCEL") => InvitationKind::Canceled,
+        _ if canceled => InvitationKind::Canceled,
         Some("REQUEST") => InvitationKind::Invitation,
         Some("REPLY") => InvitationKind::Reply,
         Some("COUNTER") => InvitationKind::Counter,
@@ -95,6 +107,22 @@ pub(crate) fn parse(source: &str) -> Option<Invitation> {
             start.as_ref()?.plus(duration)
         });
 
+    let mut attendees = event
+        .properties
+        .iter()
+        .filter(|property| property.name == "ATTENDEE");
+    let answer = match kind {
+        // Whatever was said to it no longer matters.
+        InvitationKind::Canceled => None,
+        InvitationKind::Reply | InvitationKind::Counter => attendees.next(),
+        InvitationKind::Event | InvitationKind::Invitation => attendees.find(|attendee| {
+            own_addresses
+                .iter()
+                .any(|own| own.trim().eq_ignore_ascii_case(attendee.address()))
+        }),
+    }
+    .and_then(Property::answer);
+
     Some(Invitation {
         kind,
         title: event.text("SUMMARY"),
@@ -105,13 +133,14 @@ pub(crate) fn parse(source: &str) -> Option<Invitation> {
             .property("RRULE")
             .and_then(|rule| describe_rule(&rule.value)),
         place: event.text("LOCATION"),
-        organiser: event.property("ORGANIZER").map(Property::person),
+        organizer: event.property("ORGANIZER").map(Property::person),
         participants: event
             .properties
             .iter()
             .filter(|property| property.name == "ATTENDEE")
             .map(Property::participant)
             .collect(),
+        answer,
         description: event
             .property("DESCRIPTION")
             .map(|property| unescape(&property.value))
@@ -235,18 +264,32 @@ impl Property {
             .map(|(_, value)| value.as_str())
     }
 
+    /// The address of the person this names.
+    fn address(&self) -> &str {
+        let value = self.value.trim();
+        match value.get(..7) {
+            Some(scheme) if scheme.eq_ignore_ascii_case("mailto:") => value[7..].trim(),
+            _ => value,
+        }
+    }
+
     /// The person this names, as `Name <address>`.
     fn person(&self) -> String {
-        let value = self.value.trim();
-        let address = match value.get(..7) {
-            Some(scheme) if scheme.eq_ignore_ascii_case("mailto:") => &value[7..],
-            _ => value,
-        };
+        let address = self.address();
         match self.parameter("CN").map(str::trim) {
             Some(name) if !name.is_empty() && name != address => {
                 single_line(&format!("{name} <{address}>"))
             }
             _ => single_line(address),
+        }
+    }
+
+    fn answer(&self) -> Option<Answer> {
+        match self.parameter("PARTSTAT")?.to_ascii_uppercase().as_str() {
+            "ACCEPTED" => Some(Answer::Accepted),
+            "DECLINED" => Some(Answer::Declined),
+            "TENTATIVE" => Some(Answer::Tentative),
+            _ => None,
         }
     }
 
@@ -693,15 +736,21 @@ mod tests {
         )
     }
 
+    fn parse_for_rob(source: &str) -> Option<Invitation> {
+        parse(source, &["rob@example.com".to_string()])
+    }
+
     /// When an event is, for someone whose clock shows UTC.
     fn when(times: &str) -> String {
         clock::freeze(datetime!(2026-03-14 09:00 UTC), std::time::Duration::ZERO);
-        parse(&calendar("REQUEST", times)).expect("an event").when
+        parse_for_rob(&calendar("REQUEST", times))
+            .expect("an event")
+            .when
     }
 
     #[test]
     fn an_invitation_is_read_with_its_people() {
-        let invitation = parse(&calendar(
+        let invitation = parse_for_rob(&calendar(
             "REQUEST",
             "SUMMARY:Planning\\, part 2\r\n\
              LOCATION:Room 3\\nBuilding B\r\n\
@@ -717,7 +766,7 @@ mod tests {
         assert_eq!(invitation.place, "Room 3, Building B");
         assert_eq!(invitation.description, "Bring notes.\n\nSee you; soon");
         assert_eq!(
-            invitation.organiser.as_deref(),
+            invitation.organizer.as_deref(),
             Some("Lovelace, Ada: CTO <ada@example.com>")
         );
         assert_eq!(
@@ -820,13 +869,36 @@ mod tests {
     #[test]
     fn cancellations_and_replies_are_told_apart() {
         for (method, status, kind) in [
-            ("CANCEL", "CONFIRMED", InvitationKind::Cancelled),
-            ("REQUEST", "CANCELLED", InvitationKind::Cancelled),
+            ("CANCEL", "CONFIRMED", InvitationKind::Canceled),
+            ("REQUEST", "CANCELLED", InvitationKind::Canceled),
             ("REPLY", "CONFIRMED", InvitationKind::Reply),
             ("PUBLISH", "CONFIRMED", InvitationKind::Event),
         ] {
             let source = calendar(method, &format!("SUMMARY:x\r\nSTATUS:{status}"));
-            assert_eq!(parse(&source).expect("an event").kind, kind);
+            assert_eq!(parse_for_rob(&source).expect("an event").kind, kind);
+        }
+    }
+
+    #[test]
+    fn the_answer_is_the_senders_in_a_reply_and_otherwise_the_users() {
+        let ada = "ATTENDEE;PARTSTAT=DECLINED:mailto:ada@example.com";
+        let rob = |status: &str| format!("ATTENDEE;PARTSTAT={status}:MAILTO:Rob@Example.com");
+        for (method, attendees, answer) in [
+            ("REQUEST", rob("ACCEPTED"), Some(Answer::Accepted)),
+            ("REQUEST", rob("tentative"), Some(Answer::Tentative)),
+            ("REQUEST", rob("NEEDS-ACTION"), None),
+            (
+                "REQUEST",
+                format!("{ada}\r\n{}", rob("ACCEPTED")),
+                Some(Answer::Accepted),
+            ),
+            ("REQUEST", ada.to_string(), None),
+            ("REPLY", ada.to_string(), Some(Answer::Declined)),
+            ("CANCEL", rob("ACCEPTED"), None),
+        ] {
+            let source = calendar(method, &attendees);
+            let invitation = parse_for_rob(&source).expect("an event");
+            assert_eq!(invitation.answer, answer, "{method} {attendees}");
         }
     }
 
@@ -839,10 +911,10 @@ mod tests {
             "END:VEVENT\nEND:VEVENT",
             "BEGIN:VCALENDAR\nBEGIN:VTODO\nEND:VTODO\nEND:VCALENDAR",
         ] {
-            assert_eq!(parse(source), None, "{source}");
+            assert_eq!(parse_for_rob(source), None, "{source}");
         }
         let nested = "BEGIN:VCALENDAR\n".repeat(100_000);
-        assert_eq!(parse(&nested), None);
+        assert_eq!(parse_for_rob(&nested), None);
         for value in [
             "DTSTART:2026",
             "DTSTART:20261399T999999",
@@ -854,13 +926,13 @@ mod tests {
             "ATTENDEE;CN=:",
         ] {
             let source = format!("BEGIN:VCALENDAR\nBEGIN:VEVENT\nSUMMARY:x\n{value}");
-            assert!(parse(&source).is_some(), "{value}");
+            assert!(parse_for_rob(&source).is_some(), "{value}");
         }
     }
 
     #[test]
     fn control_characters_never_reach_the_terminal() {
-        let invitation = parse(&calendar(
+        let invitation = parse_for_rob(&calendar(
             "REQUEST",
             "SUMMARY:a\u{1b}[31mb\r\nLOCATION:c\u{7}d\r\nORGANIZER;CN=e\u{1b}f:mailto:g@example.com",
         ))
@@ -869,7 +941,7 @@ mod tests {
             "{}{}{}",
             invitation.title,
             invitation.place,
-            invitation.organiser.expect("an organiser")
+            invitation.organizer.expect("an organizer")
         );
         assert!(!shown.chars().any(char::is_control), "{shown:?}");
     }
