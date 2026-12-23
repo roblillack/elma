@@ -4078,6 +4078,30 @@ mod tests {
     }
 
     #[test]
+    fn headers_are_decoded_onto_one_line_without_control_characters() {
+        let raw = b"Received: from a.example.com\r\n\tby b.example.com\r\n\
+            Subject: =?utf-8?q?Gr=C3=BC=C3=9Fe?=\r\n\
+            X-Odd: a\x1b[31mb\r\n\
+            Subject: again\r\n\r\nHello";
+        let parsed = mailparse::parse_mail(raw).expect("the message parses");
+        let content = build_message_content(&parsed).expect("building content");
+        let headers: Vec<_> = content
+            .headers
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
+        assert_eq!(
+            headers,
+            [
+                ("Received", "from a.example.com by b.example.com"),
+                ("Subject", "Grüße"),
+                ("X-Odd", "a [31mb"),
+                ("Subject", "again"),
+            ]
+        );
+    }
+
+    #[test]
     fn a_logo_the_html_body_references_is_savable_but_earns_no_marker() {
         // The signature logo of an HTML mail: `multipart/related` with a
         // Content-ID the body points at as `cid:…`.  Marking it as an

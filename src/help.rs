@@ -95,6 +95,7 @@ const MESSAGE_VIEW: &[HelpSection] = &[
             ("Page Up/Page Down", "Scroll by a page"),
             ("Space, Shift+Space", "Scroll by a page"),
             ("j/k", "Open the next or previous message"),
+            ("h", "Show all headers, or just the usual ones"),
             ("., u", "Show the raw HTML, or the formatted text"),
             ("S", "Save an attachment"),
             ("Esc, q, Left", "Close the message"),

@@ -24,7 +24,7 @@ use lettre::message::{
     SinglePart,
     header::{ContentDisposition, ContentTransferEncoding, ContentType, HeaderName, HeaderValue},
 };
-use mailparse::{DispositionType, MailAddr, MailHeaderMap, ParsedMail};
+use mailparse::{DispositionType, MailAddr, MailHeader, MailHeaderMap, ParsedMail};
 
 /// How deep into nested multiparts to look.  Encryption and signatures each
 /// add a level, so this is generous.
@@ -73,8 +73,21 @@ pub(crate) fn build_message_content_with(
             .headers
             .get_first_value("List-Post")
             .and_then(|value| list_post_address(&value)),
+        headers: mail.headers.iter().map(header_line).collect(),
         security: (!collector.security.is_empty()).then_some(collector.security),
     })
+}
+
+/// A header's name and its value, decoded and on a single line, with nothing
+/// left in it that a terminal would act on.
+pub(crate) fn header_line(header: &MailHeader<'_>) -> (String, String) {
+    let printable = |text: String| -> String {
+        text.trim()
+            .chars()
+            .map(|ch| if ch.is_control() { ' ' } else { ch })
+            .collect()
+    };
+    (printable(header.get_key()), printable(header.get_value()))
 }
 
 /// Whether a message needs its raw form to be read properly: it is signed or

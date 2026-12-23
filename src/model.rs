@@ -233,6 +233,9 @@ pub struct MessageContent {
     pub references: Vec<String>,
     /// The list's posting address, from `List-Post: <mailto:...>`.
     pub list_post: Option<String>,
+    /// Every header as name and value, in the order of the message.  Values
+    /// are decoded and on a single line.  Empty where they are not known.
+    pub headers: Vec<(String, String)>,
     /// What OpenPGP had to say about the message, if it was signed or
     /// encrypted.  `None` for ordinary mail.
     pub security: Option<SecurityInfo>,

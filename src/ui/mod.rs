@@ -2160,7 +2160,7 @@ fn message_action_bar(app: &App, view: &MessageViewState) -> String {
     }
     text.push_str(" +/=:Important -:NotImportant r:Reply f:Forward ");
     text.push_str(&app.viewer_schedule_actions(&view.message));
-    text.push_str(" Up/Down/Space:Scroll");
+    text.push_str(" h:Headers Up/Down/Space:Scroll");
 
     let total = app.inbox_messages().len();
     let mut entries = Vec::new();
@@ -2201,6 +2201,26 @@ fn security_line(security: &SecurityInfo, theme: Theme) -> Line<'static> {
     ])
 }
 
+/// Every header in full, with what does not fit on a line below it, indented.
+fn header_lines(headers: &[(String, String)], width: u16) -> Vec<Line<'static>> {
+    const INDENT: &str = "    ";
+    let italic = Style::default().add_modifier(Modifier::ITALIC);
+    let width = (width as usize).saturating_sub(INDENT.len()).max(1);
+    headers
+        .iter()
+        .flat_map(|(name, value)| {
+            wrap_words(&format!("{name}: {value}"), width, usize::MAX)
+                .into_iter()
+                .enumerate()
+                .map(|(index, line)| match index {
+                    0 => line,
+                    _ => format!("{INDENT}{line}"),
+                })
+        })
+        .map(|line| Line::from(Span::styled(line, italic)))
+        .collect()
+}
+
 fn message_metadata_lines(view: &MessageViewState, width: u16) -> Vec<Line<'static>> {
     let message = &view.message;
     let date_line = {
@@ -2220,6 +2240,10 @@ fn message_metadata_lines(view: &MessageViewState, width: u16) -> Vec<Line<'stat
             "Date:    {year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02} {sign}{offset_hours:02}{offset_minutes:02}"
         )
     };
+
+    if view.all_headers {
+        return header_lines(&view.content.headers, width);
+    }
 
     let mut meta = vec![date_line, format!("From:    {}", message.sender)];
 

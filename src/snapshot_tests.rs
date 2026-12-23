@@ -191,6 +191,17 @@ fn message_view_scrolled() {
     assert_svg("message_view_scrolled", &mut app);
 }
 
+#[test]
+fn message_view_with_all_headers() {
+    let mut app = message_view();
+    let before = app.buffer_lines();
+    app.char('h');
+    assert_on_screen(&app, "Message-ID: <invoice-2026-0342@vendor.example.com>");
+    assert_svg("message_view_all_headers", &mut app);
+    app.char('h');
+    assert_eq!(app.buffer_lines()[1..20], before[1..20]);
+}
+
 /// A page is what is on screen, less two rows to keep one's bearings by.
 #[test]
 fn page_keys_move_by_a_screenful() {

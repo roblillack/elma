@@ -10,7 +10,7 @@ use crate::{
         ActionStatus, BackendEvent, FAILURES_BEFORE_REPORT, LeafPart, MailBackend, MailboxSnapshot,
         OutgoingMessage, PartRole, compose_address, list_post_address,
         mime::{
-            build_compose_message, build_message_content as build_raw_message_content,
+            build_compose_message, build_message_content as build_raw_message_content, header_line,
             looks_protected, unfinished_header,
         },
         oauth::OAuthCredential,
@@ -1022,12 +1022,13 @@ impl JmapInner {
                 .ok_or_else(|| anyhow!("message {message_id} not found in cache"))?
         };
 
-        let mut email = self
+        let mut loaded = self
             .fetch_body(&jmap_id, Some(MAX_BODY_VALUE_BYTES))
             .await?;
-        if is_cut_off(&email) {
-            email = self.fetch_body(&jmap_id, None).await?;
+        if is_cut_off(&loaded.email) {
+            loaded = self.fetch_body(&jmap_id, None).await?;
         }
+        let LoadedEmail { email, headers } = loaded;
 
         // The server takes signed and encrypted mail apart like any other,
         // which loses what OpenPGP needs: the exact bytes a signature covers,
@@ -1047,12 +1048,14 @@ impl JmapInner {
             return build_raw_message_content(&parsed);
         }
 
-        build_message_content(&email)
+        let mut content = build_message_content(&email)?;
+        content.headers = headers.iter().filter_map(RawHeader::decode).collect();
+        Ok(content)
     }
 
     /// Everything [`build_message_content`] needs: with `limit`, up to that
     /// many bytes of every text in the message, without one, all of its body.
-    async fn fetch_body(&self, jmap_id: &str, limit: Option<usize>) -> Result<JmapEmail> {
+    async fn fetch_body(&self, jmap_id: &str, limit: Option<usize>) -> Result<LoadedEmail> {
         let client = self.client();
         let mut request = client.build();
         let get = request.get_email();
@@ -1080,6 +1083,7 @@ impl JmapInner {
             EmailProperty::Header(unfinished("To")),
             EmailProperty::Header(unfinished("Cc")),
             EmailProperty::Header(unfinished("Bcc")),
+            EmailProperty::Other("headers".to_string()),
         ]);
         {
             let args = get.arguments();
@@ -1095,14 +1099,14 @@ impl JmapInner {
             "Email/get",
             format_args!("id={jmap_id} properties=body maxBodyValueBytes={limit:?}"),
         );
-        let mut response = trace
-            .response(request.send_get_email().await, |response| {
-                format!("emails={}", response.list().len())
+        let response: LoadedEmails = trace
+            .response(request.send_single().await, |response: &LoadedEmails| {
+                format!("emails={}", response.list.len())
             })
             .context("fetching message body")?;
 
         response
-            .take_list()
+            .list
             .into_iter()
             .next()
             .ok_or_else(|| anyhow!("message body not returned by server"))
@@ -2814,6 +2818,55 @@ fn is_cut_off(email: &JmapEmail) -> bool {
         .any(|value| value.is_truncated())
 }
 
+/// The answer to the `Email/get` that opens a message.
+#[derive(serde::Deserialize)]
+struct LoadedEmails {
+    list: Vec<LoadedEmail>,
+}
+
+/// An email with all of its headers.
+///
+/// `jmap-client` has no field for the `headers` property, and takes it for a
+/// malformed `header:...` one if it finds it in an email, so it is taken out
+/// before the rest is read.
+#[derive(serde::Deserialize)]
+#[serde(try_from = "serde_json::Value")]
+struct LoadedEmail {
+    email: JmapEmail,
+    headers: Vec<RawHeader>,
+}
+
+/// A header the way it is written in the message, encoded and folded.
+#[derive(serde::Deserialize)]
+struct RawHeader {
+    name: String,
+    value: String,
+}
+
+impl TryFrom<serde_json::Value> for LoadedEmail {
+    type Error = serde_json::Error;
+
+    fn try_from(mut value: serde_json::Value) -> Result<Self, Self::Error> {
+        let headers = value
+            .as_object_mut()
+            .and_then(|email| email.remove("headers"))
+            .and_then(|headers| serde_json::from_value(headers).ok())
+            .unwrap_or_default();
+        Ok(Self {
+            email: serde_json::from_value(value)?,
+            headers,
+        })
+    }
+}
+
+impl RawHeader {
+    fn decode(&self) -> Option<(String, String)> {
+        let line = format!("{}:{}", self.name, self.value);
+        let (header, _) = mailparse::parse_header(line.as_bytes()).ok()?;
+        Some(header_line(&header))
+    }
+}
+
 fn build_message_content(email: &JmapEmail) -> Result<MessageContent> {
     let mailer = email
         .header(&email::Header::as_text("X-Mailer", false))
@@ -2891,6 +2944,7 @@ fn build_message_content(email: &JmapEmail) -> Result<MessageContent> {
             Some(email::HeaderValue::AsText(text)) => list_post_address(text),
             _ => None,
         },
+        headers: Vec::new(),
         security: None,
     })
 }
@@ -3503,6 +3557,10 @@ mod tests {
                     "accountId": "u1", "state": "1", "notFound": [],
                     "list": [{
                         "id": "M1", "blobId": "B1",
+                        "headers": [
+                            {"name": "Received", "value": " from a.example.com\r\n\tby b.example.com"},
+                            {"name": "Subject", "value": " =?utf-8?q?Gr=C3=BC=C3=9Fe?="},
+                        ],
                         "textBody": [{"partId": "1", "type": "text/plain"}],
                         "htmlBody": [{"partId": "1", "type": "text/plain"}],
                         "bodyValues": {"1": {"value": text, "isTruncated": cut_off}}
@@ -3537,6 +3595,25 @@ mod tests {
                 "the raw message is only the last resort"
             );
         }
+    }
+
+    #[test]
+    fn a_loaded_message_carries_all_its_headers() {
+        let (content, seen) = open_long_message(false);
+        assert_eq!(
+            content.headers,
+            [
+                (
+                    "Received".to_string(),
+                    "from a.example.com by b.example.com".to_string()
+                ),
+                ("Subject".to_string(), "Grüße".to_string()),
+            ]
+        );
+        assert!(
+            seen.iter()
+                .any(|request| request.body.contains("\"headers\""))
+        );
     }
 
     #[test]

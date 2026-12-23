@@ -62,9 +62,9 @@
 <text x="160" y="155" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="170" y="140" width="10" height="20" fill="#d3d3d3"/>
 <rect x="180" y="140" width="220" height="20" fill="#d3d3d3"/>
-<text x="180" y="155" fill="#a40000" textLength="220" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">  ., u                </text>
+<text x="180" y="155" fill="#a40000" textLength="220" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">  h                   </text>
 <rect x="400" y="140" width="430" height="20" fill="#d3d3d3"/>
-<text x="400" y="155" fill="#2e3436" textLength="430" lengthAdjust="spacingAndGlyphs" xml:space="preserve">  Show the raw HTML, or the formatted text </text>
+<text x="400" y="155" fill="#2e3436" textLength="430" lengthAdjust="spacingAndGlyphs" xml:space="preserve">  Show all headers, or just the usual ones </text>
 <rect x="830" y="140" width="10" height="20" fill="#d3d3d3"/>
 <text x="830" y="155" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <text x="0" y="175" fill="#d3d7cf" textLength="160" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Attachments:    </text>
@@ -72,9 +72,9 @@
 <text x="160" y="175" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="170" y="160" width="10" height="20" fill="#d3d3d3"/>
 <rect x="180" y="160" width="220" height="20" fill="#d3d3d3"/>
-<text x="180" y="175" fill="#a40000" textLength="220" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">  S                   </text>
+<text x="180" y="175" fill="#a40000" textLength="220" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">  ., u                </text>
 <rect x="400" y="160" width="430" height="20" fill="#d3d3d3"/>
-<text x="400" y="175" fill="#2e3436" textLength="430" lengthAdjust="spacingAndGlyphs" xml:space="preserve">  Save an attachment                       </text>
+<text x="400" y="175" fill="#2e3436" textLength="430" lengthAdjust="spacingAndGlyphs" xml:space="preserve">  Show the raw HTML, or the formatted text </text>
 <rect x="830" y="160" width="10" height="20" fill="#d3d3d3"/>
 <text x="830" y="175" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <text x="0" y="195" fill="#d3d7cf" textLength="160" lengthAdjust="spacingAndGlyphs" xml:space="preserve">- invoice-2026-0</text>
@@ -82,91 +82,91 @@
 <text x="160" y="195" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="170" y="180" width="10" height="20" fill="#d3d3d3"/>
 <rect x="180" y="180" width="220" height="20" fill="#d3d3d3"/>
-<text x="180" y="195" fill="#a40000" textLength="220" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">  Esc, q, Left        </text>
+<text x="180" y="195" fill="#a40000" textLength="220" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">  S                   </text>
 <rect x="400" y="180" width="430" height="20" fill="#d3d3d3"/>
-<text x="400" y="195" fill="#2e3436" textLength="430" lengthAdjust="spacingAndGlyphs" xml:space="preserve">  Close the message                        </text>
+<text x="400" y="195" fill="#2e3436" textLength="430" lengthAdjust="spacingAndGlyphs" xml:space="preserve">  Save an attachment                       </text>
 <rect x="830" y="180" width="10" height="20" fill="#d3d3d3"/>
 <text x="830" y="195" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <text x="0" y="215" fill="#d3d7cf" textLength="160" lengthAdjust="spacingAndGlyphs" xml:space="preserve">- terms.txt (tex</text>
 <rect x="160" y="200" width="10" height="20" fill="#d3d3d3"/>
 <text x="160" y="215" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<rect x="170" y="200" width="660" height="20" fill="#d3d3d3"/>
+<rect x="170" y="200" width="10" height="20" fill="#d3d3d3"/>
+<rect x="180" y="200" width="220" height="20" fill="#d3d3d3"/>
+<text x="180" y="215" fill="#a40000" textLength="220" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">  Esc, q, Left        </text>
+<rect x="400" y="200" width="430" height="20" fill="#d3d3d3"/>
+<text x="400" y="215" fill="#2e3436" textLength="430" lengthAdjust="spacingAndGlyphs" xml:space="preserve">  Close the message                        </text>
 <rect x="830" y="200" width="10" height="20" fill="#d3d3d3"/>
 <text x="830" y="215" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <text x="0" y="235" fill="#d3d7cf" textLength="160" lengthAdjust="spacingAndGlyphs" xml:space="preserve">- logo.png (imag</text>
 <rect x="160" y="220" width="10" height="20" fill="#d3d3d3"/>
 <text x="160" y="235" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<rect x="170" y="220" width="10" height="20" fill="#d3d3d3"/>
-<rect x="180" y="220" width="260" height="20" fill="#d3d3d3"/>
-<text x="180" y="235" fill="#005c5e" textLength="260" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">Scheduled until you commit</text>
-<rect x="440" y="220" width="390" height="20" fill="#d3d3d3"/>
+<rect x="170" y="220" width="660" height="20" fill="#d3d3d3"/>
 <rect x="830" y="220" width="10" height="20" fill="#d3d3d3"/>
 <text x="830" y="235" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="160" y="240" width="10" height="20" fill="#d3d3d3"/>
 <text x="160" y="255" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="170" y="240" width="10" height="20" fill="#d3d3d3"/>
-<rect x="180" y="240" width="220" height="20" fill="#d3d3d3"/>
-<text x="180" y="255" fill="#a40000" textLength="220" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">  y                   </text>
-<rect x="400" y="240" width="430" height="20" fill="#d3d3d3"/>
-<text x="400" y="255" fill="#2e3436" textLength="430" lengthAdjust="spacingAndGlyphs" xml:space="preserve">  Archive, or move back out of Archive     </text>
+<rect x="180" y="240" width="260" height="20" fill="#d3d3d3"/>
+<text x="180" y="255" fill="#005c5e" textLength="260" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">Scheduled until you commit</text>
+<rect x="440" y="240" width="390" height="20" fill="#d3d3d3"/>
 <rect x="830" y="240" width="10" height="20" fill="#d3d3d3"/>
 <text x="830" y="255" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="160" y="260" width="10" height="20" fill="#d3d3d3"/>
 <text x="160" y="275" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="170" y="260" width="10" height="20" fill="#d3d3d3"/>
 <rect x="180" y="260" width="220" height="20" fill="#d3d3d3"/>
-<text x="180" y="275" fill="#a40000" textLength="220" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">  d, #, Del, Backspace</text>
+<text x="180" y="275" fill="#a40000" textLength="220" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">  y                   </text>
 <rect x="400" y="260" width="430" height="20" fill="#d3d3d3"/>
-<text x="400" y="275" fill="#2e3436" textLength="430" lengthAdjust="spacingAndGlyphs" xml:space="preserve">  Delete, or move back out of Trash        </text>
+<text x="400" y="275" fill="#2e3436" textLength="430" lengthAdjust="spacingAndGlyphs" xml:space="preserve">  Archive, or move back out of Archive     </text>
 <rect x="830" y="260" width="10" height="20" fill="#d3d3d3"/>
 <text x="830" y="275" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="160" y="280" width="10" height="20" fill="#d3d3d3"/>
 <text x="160" y="295" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="170" y="280" width="10" height="20" fill="#d3d3d3"/>
 <rect x="180" y="280" width="220" height="20" fill="#d3d3d3"/>
-<text x="180" y="295" fill="#a40000" textLength="220" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">  !                   </text>
+<text x="180" y="295" fill="#a40000" textLength="220" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">  d, #, Del, Backspace</text>
 <rect x="400" y="280" width="430" height="20" fill="#d3d3d3"/>
-<text x="400" y="295" fill="#2e3436" textLength="430" lengthAdjust="spacingAndGlyphs" xml:space="preserve">  Move to Spam, or back out of it          </text>
+<text x="400" y="295" fill="#2e3436" textLength="430" lengthAdjust="spacingAndGlyphs" xml:space="preserve">  Delete, or move back out of Trash        </text>
 <rect x="830" y="280" width="10" height="20" fill="#d3d3d3"/>
 <text x="830" y="295" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="160" y="300" width="10" height="20" fill="#d3d3d3"/>
 <text x="160" y="315" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="170" y="300" width="10" height="20" fill="#d3d3d3"/>
 <rect x="180" y="300" width="220" height="20" fill="#d3d3d3"/>
-<text x="180" y="315" fill="#a40000" textLength="220" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">  $                   </text>
+<text x="180" y="315" fill="#a40000" textLength="220" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">  !                   </text>
 <rect x="400" y="300" width="430" height="20" fill="#d3d3d3"/>
-<text x="400" y="315" fill="#2e3436" textLength="430" lengthAdjust="spacingAndGlyphs" xml:space="preserve">  Commit everything that is scheduled      </text>
+<text x="400" y="315" fill="#2e3436" textLength="430" lengthAdjust="spacingAndGlyphs" xml:space="preserve">  Move to Spam, or back out of it          </text>
 <rect x="830" y="300" width="10" height="20" fill="#d3d3d3"/>
 <text x="830" y="315" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="160" y="320" width="10" height="20" fill="#d3d3d3"/>
 <text x="160" y="335" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<rect x="170" y="320" width="660" height="20" fill="#d3d3d3"/>
+<rect x="170" y="320" width="10" height="20" fill="#d3d3d3"/>
+<rect x="180" y="320" width="220" height="20" fill="#d3d3d3"/>
+<text x="180" y="335" fill="#a40000" textLength="220" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">  $                   </text>
+<rect x="400" y="320" width="430" height="20" fill="#d3d3d3"/>
+<text x="400" y="335" fill="#2e3436" textLength="430" lengthAdjust="spacingAndGlyphs" xml:space="preserve">  Commit everything that is scheduled      </text>
 <rect x="830" y="320" width="10" height="20" fill="#d3d3d3"/>
 <text x="830" y="335" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="160" y="340" width="10" height="20" fill="#d3d3d3"/>
 <text x="160" y="355" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<rect x="170" y="340" width="10" height="20" fill="#d3d3d3"/>
-<rect x="180" y="340" width="180" height="20" fill="#d3d3d3"/>
-<text x="180" y="355" fill="#005c5e" textLength="180" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">Applied right away</text>
-<rect x="360" y="340" width="470" height="20" fill="#d3d3d3"/>
+<rect x="170" y="340" width="660" height="20" fill="#d3d3d3"/>
 <rect x="830" y="340" width="10" height="20" fill="#d3d3d3"/>
 <text x="830" y="355" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="160" y="360" width="10" height="20" fill="#d3d3d3"/>
 <text x="160" y="375" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="170" y="360" width="10" height="20" fill="#d3d3d3"/>
-<rect x="180" y="360" width="220" height="20" fill="#d3d3d3"/>
-<text x="180" y="375" fill="#a40000" textLength="220" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">  s                   </text>
-<rect x="400" y="360" width="430" height="20" fill="#d3d3d3"/>
-<text x="400" y="375" fill="#2e3436" textLength="430" lengthAdjust="spacingAndGlyphs" xml:space="preserve">  Star or unstar                           </text>
+<rect x="180" y="360" width="180" height="20" fill="#d3d3d3"/>
+<text x="180" y="375" fill="#005c5e" textLength="180" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">Applied right away</text>
+<rect x="360" y="360" width="470" height="20" fill="#d3d3d3"/>
 <rect x="830" y="360" width="10" height="20" fill="#d3d3d3"/>
 <text x="830" y="375" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="160" y="380" width="10" height="20" fill="#d3d3d3"/>
 <text x="160" y="395" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="170" y="380" width="10" height="20" fill="#d3d3d3"/>
 <rect x="180" y="380" width="220" height="20" fill="#d3d3d3"/>
-<text x="180" y="395" fill="#a40000" textLength="220" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">  +, =                </text>
+<text x="180" y="395" fill="#a40000" textLength="220" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">  s                   </text>
 <rect x="400" y="380" width="430" height="20" fill="#d3d3d3"/>
-<text x="400" y="395" fill="#2e3436" textLength="430" lengthAdjust="spacingAndGlyphs" xml:space="preserve">  Mark as important                        </text>
+<text x="400" y="395" fill="#2e3436" textLength="430" lengthAdjust="spacingAndGlyphs" xml:space="preserve">  Star or unstar                           </text>
 <rect x="830" y="380" width="10" height="20" fill="#d3d3d3"/>
 <text x="830" y="395" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <text x="0" y="415" fill="#d3d7cf" textLength="160" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Dear customer,  </text>
@@ -174,42 +174,42 @@
 <text x="160" y="415" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="170" y="400" width="10" height="20" fill="#d3d3d3"/>
 <rect x="180" y="400" width="220" height="20" fill="#d3d3d3"/>
-<text x="180" y="415" fill="#a40000" textLength="220" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">  -                   </text>
+<text x="180" y="415" fill="#a40000" textLength="220" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">  +, =                </text>
 <rect x="400" y="400" width="430" height="20" fill="#d3d3d3"/>
-<text x="400" y="415" fill="#2e3436" textLength="430" lengthAdjust="spacingAndGlyphs" xml:space="preserve">  Mark as not important                    </text>
+<text x="400" y="415" fill="#2e3436" textLength="430" lengthAdjust="spacingAndGlyphs" xml:space="preserve">  Mark as important                        </text>
 <rect x="830" y="400" width="10" height="20" fill="#d3d3d3"/>
 <text x="830" y="415" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="160" y="420" width="10" height="20" fill="#d3d3d3"/>
 <text x="160" y="435" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<rect x="170" y="420" width="660" height="20" fill="#d3d3d3"/>
+<rect x="170" y="420" width="10" height="20" fill="#d3d3d3"/>
+<rect x="180" y="420" width="220" height="20" fill="#d3d3d3"/>
+<text x="180" y="435" fill="#a40000" textLength="220" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">  -                   </text>
+<rect x="400" y="420" width="430" height="20" fill="#d3d3d3"/>
+<text x="400" y="435" fill="#2e3436" textLength="430" lengthAdjust="spacingAndGlyphs" xml:space="preserve">  Mark as not important                    </text>
 <rect x="830" y="420" width="10" height="20" fill="#d3d3d3"/>
 <text x="830" y="435" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <text x="0" y="455" fill="#d3d7cf" textLength="160" lengthAdjust="spacingAndGlyphs" xml:space="preserve">your invoice for</text>
 <rect x="160" y="440" width="10" height="20" fill="#d3d3d3"/>
 <text x="160" y="455" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<rect x="170" y="440" width="10" height="20" fill="#d3d3d3"/>
-<rect x="180" y="440" width="70" height="20" fill="#d3d3d3"/>
-<text x="180" y="455" fill="#005c5e" textLength="70" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">Writing</text>
-<rect x="250" y="440" width="580" height="20" fill="#d3d3d3"/>
+<rect x="170" y="440" width="660" height="20" fill="#d3d3d3"/>
 <rect x="830" y="440" width="10" height="20" fill="#d3d3d3"/>
 <text x="830" y="455" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <text x="0" y="475" fill="#d3d7cf" textLength="160" lengthAdjust="spacingAndGlyphs" xml:space="preserve">payable within 1</text>
 <rect x="160" y="460" width="10" height="20" fill="#d3d3d3"/>
 <text x="160" y="475" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="170" y="460" width="10" height="20" fill="#d3d3d3"/>
-<rect x="180" y="460" width="220" height="20" fill="#d3d3d3"/>
-<text x="180" y="475" fill="#a40000" textLength="220" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">  c                   </text>
-<rect x="400" y="460" width="430" height="20" fill="#d3d3d3"/>
-<text x="400" y="475" fill="#2e3436" textLength="430" lengthAdjust="spacingAndGlyphs" xml:space="preserve">  Compose a new message                    </text>
+<rect x="180" y="460" width="70" height="20" fill="#d3d3d3"/>
+<text x="180" y="475" fill="#005c5e" textLength="70" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">Writing</text>
+<rect x="250" y="460" width="580" height="20" fill="#d3d3d3"/>
 <rect x="830" y="460" width="10" height="20" fill="#d3d3d3"/>
 <text x="830" y="475" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="160" y="480" width="10" height="20" fill="#d3d3d3"/>
 <text x="160" y="495" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="170" y="480" width="10" height="20" fill="#d3d3d3"/>
 <rect x="180" y="480" width="220" height="20" fill="#d3d3d3"/>
-<text x="180" y="495" fill="#a40000" textLength="220" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">  r                   </text>
+<text x="180" y="495" fill="#a40000" textLength="220" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">  c                   </text>
 <rect x="400" y="480" width="430" height="20" fill="#d3d3d3"/>
-<text x="400" y="495" fill="#2e3436" textLength="430" lengthAdjust="spacingAndGlyphs" xml:space="preserve">  Reply                                    </text>
+<text x="400" y="495" fill="#2e3436" textLength="430" lengthAdjust="spacingAndGlyphs" xml:space="preserve">  Compose a new message                    </text>
 <rect x="830" y="480" width="10" height="20" fill="#d3d3d3"/>
 <text x="830" y="495" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <text x="0" y="515" fill="#d3d7cf" textLength="160" lengthAdjust="spacingAndGlyphs" xml:space="preserve"> • Hosting, Febr</text>
@@ -217,32 +217,33 @@
 <text x="160" y="515" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="170" y="500" width="10" height="20" fill="#d3d3d3"/>
 <rect x="180" y="500" width="220" height="20" fill="#d3d3d3"/>
-<text x="180" y="515" fill="#a40000" textLength="220" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">  a                   </text>
+<text x="180" y="515" fill="#a40000" textLength="220" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">  r                   </text>
 <rect x="400" y="500" width="430" height="20" fill="#d3d3d3"/>
-<text x="400" y="515" fill="#2e3436" textLength="430" lengthAdjust="spacingAndGlyphs" xml:space="preserve">  Reply to all                             </text>
+<text x="400" y="515" fill="#2e3436" textLength="430" lengthAdjust="spacingAndGlyphs" xml:space="preserve">  Reply                                    </text>
 <rect x="830" y="500" width="10" height="20" fill="#d3d3d3"/>
 <text x="830" y="515" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="160" y="520" width="10" height="20" fill="#d3d3d3"/>
 <text x="160" y="535" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="170" y="520" width="10" height="20" fill="#d3d3d3"/>
 <rect x="180" y="520" width="220" height="20" fill="#d3d3d3"/>
-<text x="180" y="535" fill="#a40000" textLength="220" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">  f                   </text>
+<text x="180" y="535" fill="#a40000" textLength="220" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">  a                   </text>
 <rect x="400" y="520" width="430" height="20" fill="#d3d3d3"/>
-<text x="400" y="535" fill="#2e3436" textLength="430" lengthAdjust="spacingAndGlyphs" xml:space="preserve">  Forward                                  </text>
+<text x="400" y="535" fill="#2e3436" textLength="430" lengthAdjust="spacingAndGlyphs" xml:space="preserve">  Reply to all                             </text>
 <rect x="830" y="520" width="10" height="20" fill="#d3d3d3"/>
 <text x="830" y="535" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <text x="0" y="555" fill="#d3d7cf" textLength="160" lengthAdjust="spacingAndGlyphs" xml:space="preserve"> • Support plan </text>
 <rect x="160" y="540" width="10" height="20" fill="#d3d3d3"/>
 <text x="160" y="555" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<rect x="170" y="540" width="660" height="20" fill="#d3d3d3"/>
+<rect x="170" y="540" width="10" height="20" fill="#d3d3d3"/>
+<rect x="180" y="540" width="220" height="20" fill="#d3d3d3"/>
+<text x="180" y="555" fill="#a40000" textLength="220" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">  f                   </text>
+<rect x="400" y="540" width="430" height="20" fill="#d3d3d3"/>
+<text x="400" y="555" fill="#2e3436" textLength="430" lengthAdjust="spacingAndGlyphs" xml:space="preserve">  Forward                                  </text>
 <rect x="830" y="540" width="10" height="20" fill="#d3d3d3"/>
 <text x="830" y="555" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="160" y="560" width="10" height="20" fill="#d3d3d3"/>
 <text x="160" y="575" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<rect x="170" y="560" width="10" height="20" fill="#d3d3d3"/>
-<rect x="180" y="560" width="220" height="20" fill="#d3d3d3"/>
-<text x="180" y="575" fill="#005c5e" textLength="220" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">Mailboxes and accounts</text>
-<rect x="400" y="560" width="430" height="20" fill="#d3d3d3"/>
+<rect x="170" y="560" width="660" height="20" fill="#d3d3d3"/>
 <rect x="830" y="560" width="10" height="20" fill="#d3d3d3"/>
 <text x="830" y="575" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <text x="0" y="595" fill="#d3d7cf" textLength="160" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Kind regards,   </text>
@@ -250,9 +251,8 @@
 <text x="160" y="595" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="170" y="580" width="10" height="20" fill="#d3d3d3"/>
 <rect x="180" y="580" width="220" height="20" fill="#d3d3d3"/>
-<text x="180" y="595" fill="#a40000" textLength="220" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">  g                   </text>
+<text x="180" y="595" fill="#005c5e" textLength="220" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">Mailboxes and accounts</text>
 <rect x="400" y="580" width="430" height="20" fill="#d3d3d3"/>
-<text x="400" y="595" fill="#2e3436" textLength="430" lengthAdjust="spacingAndGlyphs" xml:space="preserve">  Go to a mailbox                          </text>
 <rect x="830" y="580" width="10" height="20" fill="#d3d3d3"/>
 <text x="830" y="595" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <text x="0" y="615" fill="#d3d7cf" textLength="160" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Vendor Billing  </text>

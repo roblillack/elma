@@ -747,6 +747,23 @@ impl MessageViewState {
         self.position = None;
     }
 
+    /// Switch between all headers and the usual few, which are at the top.
+    fn toggle_headers(&mut self) {
+        let info = if self.content.headers.is_empty() {
+            "The headers of this message are not known"
+        } else {
+            self.all_headers = !self.all_headers;
+            self.scroll = 0;
+            self.position = None;
+            if self.all_headers {
+                "Showing all headers"
+            } else {
+                "Showing the usual headers"
+            }
+        };
+        self.info_line = Some(info.to_string());
+    }
+
     fn scroll_pages(&mut self, pages: i16) {
         let page = i16::try_from(page_rows(self.height as usize)).unwrap_or(i16::MAX);
         self.scroll_by(page.saturating_mul(pages));
@@ -811,6 +828,8 @@ pub(crate) struct MessageViewState {
     /// as nothing scrolls: worked out anew each time, it would creep away.
     position: Option<(usize, u16)>,
     pub(crate) unformatted: bool,
+    /// Whether all headers are shown, rather than the usual few.
+    pub(crate) all_headers: bool,
     pub(crate) info_line: Option<String>,
     pub(crate) read_at: Option<Instant>,
 }
@@ -4626,6 +4645,7 @@ impl App {
             KeyCode::PageUp => {
                 view.scroll_pages(-1);
             }
+            KeyCode::Char('h' | 'H') => view.toggle_headers(),
             KeyCode::Char('.') | KeyCode::Char('u') | KeyCode::Char('U') => {
                 view.unformatted = !view.unformatted;
                 view.position = None;
@@ -6866,6 +6886,7 @@ impl App {
             height: 0,
             position: None,
             unformatted: false,
+            all_headers: false,
             info_line: None,
             read_at,
         });
@@ -10237,6 +10258,7 @@ mod tests {
             height: 0,
             position: None,
             unformatted: false,
+            all_headers: false,
             info_line: None,
             read_at: None,
         });
