@@ -28,6 +28,8 @@ mod app;
 mod backend;
 #[path = "../../src/clock.rs"]
 mod clock;
+#[path = "../../src/help.rs"]
+mod help;
 #[path = "../../src/model.rs"]
 mod model;
 #[path = "../../src/openpgp/mod.rs"]
