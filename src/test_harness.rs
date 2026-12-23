@@ -187,7 +187,8 @@ impl TestApp {
     /// on its own -- [`FixtureBackend::blocking`] -- or the frame is a race.
     pub(crate) fn starting(width: u16, height: u16, accounts: Vec<AccountDescriptor>) -> Self {
         clock::freeze(NOW, OPERATION_AGE);
-        let app = App::new(accounts).expect("build the application");
+        let mut app = App::new(accounts).expect("build the application");
+        app.set_opener(Box::new(|_| Ok(())));
         let terminal = Terminal::new(TestBackend::new(width, height)).expect("test terminal");
         let mut test_app = Self { app, terminal };
         test_app.draw();

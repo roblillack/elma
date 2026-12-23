@@ -14,7 +14,7 @@ use crossterm::event::{KeyCode, KeyModifiers};
 
 use super::{FixtureBackend, TerminalTheme, TestApp, account};
 use crate::app::{LoadPhase, PlainTextLists};
-use crate::model::MailboxKind;
+use crate::model::{MailboxKind, MessageAttachment, MessageContent};
 use crate::ui;
 
 /// Terminal geometry every snapshot is taken at: wide enough for the message
@@ -321,6 +321,37 @@ fn save_attachment_dialog() {
 
     app.key(KeyCode::Tab); // back onto the list, where the dialog opens
     assert_svg("save_attachment_dialog", &mut app);
+}
+
+/// What opening a program asks is asked in the dialog, where the eyes are.
+#[test]
+fn save_attachment_dialog_asking_about_a_program() {
+    let mut content = MessageContent::default();
+    content.attachments.push(MessageAttachment {
+        filename: Some("setup.exe".to_string()),
+        mime_type: "application/octet-stream".to_string(),
+        size: 2,
+        data: Some(b"MZ".to_vec()),
+        blob_id: None,
+        inline: false,
+    });
+    let mut app = message_view();
+    app.app_mut().show_loaded_message(1, content);
+    app.char('S');
+    app.char('o');
+    app.settle();
+    let question = "'setup.exe' is a program. Open it anyway? (y/n)";
+    let lines = app.buffer_lines();
+    assert_eq!(
+        lines.iter().filter(|line| line.contains(question)).count(),
+        1
+    );
+    app.char('n');
+    assert!(
+        !app.buffer_lines()
+            .iter()
+            .any(|line| line.contains(question))
+    );
 }
 
 // -- Composer --------------------------------------------------------------

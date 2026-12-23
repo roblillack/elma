@@ -41,9 +41,12 @@
 <text x="430" y="415" fill="#d3d7cf" textLength="50" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">Enter</text>
 <text x="480" y="415" fill="#d3d7cf" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve" opacity="0.6">:</text>
 <text x="490" y="415" fill="#d3d7cf" textLength="60" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Save  </text>
-<text x="550" y="415" fill="#d3d7cf" textLength="30" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">Esc</text>
-<text x="580" y="415" fill="#d3d7cf" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve" opacity="0.6">:</text>
-<text x="590" y="415" fill="#d3d7cf" textLength="410" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Cancel━━━━━━━━━━━━━━━━━━━━━━━━┛          </text>
+<text x="550" y="415" fill="#d3d7cf" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">o</text>
+<text x="560" y="415" fill="#d3d7cf" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve" opacity="0.6">:</text>
+<text x="570" y="415" fill="#d3d7cf" textLength="60" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Open  </text>
+<text x="630" y="415" fill="#d3d7cf" textLength="30" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">Esc</text>
+<text x="660" y="415" fill="#d3d7cf" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve" opacity="0.6">:</text>
+<text x="670" y="415" fill="#d3d7cf" textLength="330" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Close━━━━━━━━━━━━━━━━━┛          </text>
 <text x="0" y="455" fill="#d3d7cf" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">your invoice for February 2026 is attached as a PDF. The total is 1,248.00 EUR,                     </text>
 <text x="0" y="475" fill="#d3d7cf" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">payable within 14 days.                                                                             </text>
 <text x="0" y="515" fill="#d3d7cf" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve"> • Hosting, February 2026 — 899.00 EUR                                                              </text>
