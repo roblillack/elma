@@ -22,6 +22,8 @@
 // them in instead, which is also why most of them end up unused here.
 #![allow(dead_code)]
 
+#[path = "../../src/action_menu.rs"]
+mod action_menu;
 #[path = "../../src/app.rs"]
 mod app;
 #[path = "../../src/backend/mod.rs"]

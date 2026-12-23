@@ -365,6 +365,7 @@ Message status is indicated by a four symbol character prefix in the message lis
 ### Key bindings
 
 - `?` or `F1` lists the keys of the current view. While composing, `?` is text in a field, and `F1` works everywhere.
+- `.` opens a menu of everything that can be done with the selected or open message, each with its key. Pick with `Up`/`Down` and `Enter`, or press the key.
 - `Ctrl+Q` quits to the shell.
 - `Enter`/`Right` opens the selected message; `Esc`/`Left` closes the viewer.
 - `d`, `Delete`, or `Backspace` schedule the message for deletion.
@@ -381,7 +382,7 @@ Message status is indicated by a four symbol character prefix in the message lis
 - `$` commits scheduled actions (removing archived/deleted messages from the list).
 - Arrow keys, `j`/`k`, `PageUp`/`PageDown`, `Home`, `End` move the cursor in the inbox.
   `PageUp`/`PageDown` move by a screenful, there and in an open message.
-- While a message is open, `j` / `k` jump to the next/previous message and `.` toggles raw HTML.
+- While a message is open, `j` / `k` jump to the next/previous message and `u` toggles raw HTML.
   `d`, `y`, `!`, `m` and `$` work as in the list: scheduling an action opens the next message.
 - `h` in an open message shows all of its headers.
 - `U` in an open message unsubscribes from the mailing list it came over, if its `List-Unsubscribe` header says how: with a single request (RFC 8058), by mail, or on a page in the browser. Elma asks first, naming where the request goes.
