@@ -145,6 +145,7 @@ const COMPOSE: &[HelpSection] = &[
         keys: &[
             ("Tab, Shift+Tab", "Go to the next or previous field"),
             ("Up/Down", "The same"),
+            ("Ctrl+X", "Send"),
             ("Ctrl+T", "Send plain text alone, or HTML with it"),
             ("Ctrl+R", "Switch between reply, reply all and list"),
             ("Esc", "Discard the message"),

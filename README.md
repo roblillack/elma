@@ -341,6 +341,8 @@ When viewing a special mailbox (Archive, Spam, Trash), the primary action key fo
 
 ### Writing messages
 
+`Ctrl`+`X` sends the message from anywhere in the compose view.
+
 `Enter` on the body of a message in the compose view opens it in your editor:
 the one `$VISUAL` names, or else `$EDITOR`, or else `vi`. The body is Markdown,
 in a file ending in `.md`.
