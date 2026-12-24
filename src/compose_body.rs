@@ -475,7 +475,7 @@ impl Body {
             Some(first) => first.is_leaf() && first.content().is_empty(),
             None => true,
         };
-        Ok(match has_room {
+        Ok(match has_room && !page.starts_with(EMPTY_PARAGRAPH) {
             true => format!("{EMPTY_PARAGRAPH}{page}"),
             false => page,
         })
