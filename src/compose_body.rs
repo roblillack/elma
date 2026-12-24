@@ -17,6 +17,9 @@ const SIGNATURE_COMMENT: &str = "<!-- signature -->";
 /// Stands for it while Markdown is read or written.
 const SIGNATURE_TOKEN: &str = "ElmaSignature7f3a91c05be24d68";
 
+/// The line above a signature, which mail programs recognize it by.
+const SEPARATOR: &str = "-- ";
+
 /// Where a signature that is plain text starts and ends in HTML.  It may be
 /// laid out with spaces, so all characters need to have the same width.
 const TEXT_START: &str = "<div style=\"font-family: monospace\">";
@@ -30,22 +33,29 @@ const EMPTY_PARAGRAPH: &str = "<p></p>\n";
 pub struct Signature {
     /// The element with the signature.
     html: String,
-    /// What it is in plain text, if that isn't up to the HTML.  It is sent
-    /// exactly like this, since it may be laid out with spaces.
-    text: Option<String>,
+    /// What it is in plain text.  It is sent exactly like this, since it may be
+    /// laid out with spaces.
+    text: String,
     /// The element as a part of a document.
     paragraph: Paragraph,
 }
 
 impl Signature {
-    /// `None` if there is nothing in it.
+    /// `None` if there is nothing in it.  The separator is added if it is missing.
     pub fn from_html(source: &str) -> Option<Self> {
         let attributes = format!(
             " {}=\"signature\" {}=\"false\"",
             mail_html::MARKER,
             mail_html::LOCK
         );
-        Self::from_element(&embed(source, "elma-signature", &attributes, false)?)
+        let read = |source: &str| {
+            Self::from_element(&embed(source, "elma-signature", &attributes, false)?)
+        };
+        let signature = read(source)?;
+        if is_separator(signature.text.lines().next().unwrap_or_default()) {
+            return Some(signature);
+        }
+        read(&format!("<div>{SEPARATOR}</div>\n{source}"))
     }
 
     /// `None` if there is nothing in it.
@@ -56,7 +66,9 @@ impl Signature {
 
     /// Use `text` for the plain text of a message, unless it is empty.
     pub fn with_text(mut self, text: &str) -> Self {
-        self.text = clean_text(text).or(self.text);
+        if let Some(text) = clean_text(text) {
+            self.text = text;
+        }
         self
     }
 
@@ -71,20 +83,39 @@ impl Signature {
     fn from_paragraph(paragraph: &Paragraph) -> Self {
         let html = locked_source(paragraph).unwrap_or_default().to_string();
         Self {
-            text: text_from_html(&html),
+            text: text_from_html(&html).unwrap_or_else(|| derived_text(paragraph)),
             html,
             paragraph: paragraph.clone(),
         }
     }
 }
 
-/// The text of a signature with its layout, but without empty lines around it.
-/// `None` if there is nothing in it.
+fn is_separator(line: &str) -> bool {
+    line.trim_end() == SEPARATOR.trim_end()
+}
+
+/// The text of a signature that only has HTML.
+fn derived_text(paragraph: &Paragraph) -> String {
+    let text = &paragraph.content()[0].children[0].text;
+    let lines = text.lines().map(|line| match is_separator(line) {
+        true => SEPARATOR,
+        false => line,
+    });
+    lines.collect::<Vec<_>>().join("\n")
+}
+
+/// The text of a signature with its layout, below a separator, but without
+/// empty lines around it.  `None` if there is nothing in it.
 fn clean_text(text: &str) -> Option<String> {
     let text = text.trim_start_matches('\u{feff}').replace("\r\n", "\n");
     let lines: Vec<_> = text.trim_end().lines().map(expand_tabs).collect();
-    let start = lines.iter().position(|line| !line.trim().is_empty())?;
-    Some(lines[start..].join("\n"))
+    let first = |lines: &[String]| lines.iter().position(|line| !line.trim().is_empty());
+    let mut lines = &lines[first(&lines)?..];
+    if is_separator(&lines[0]) {
+        lines = &lines[1..];
+        lines = &lines[first(lines)?..];
+    }
+    Some(format!("{SEPARATOR}\n{}", lines.join("\n")))
 }
 
 /// Not everybody has their tabs at the same places.
@@ -292,7 +323,7 @@ impl Body {
     ) -> Self {
         let found = signature.as_ref().and_then(|signature| {
             let lines: Vec<_> = text.lines().collect();
-            let wanted: Vec<_> = signature.text.as_deref()?.lines().collect();
+            let wanted: Vec<_> = signature.text.lines().collect();
             let start = lines.windows(wanted.len()).position(|part| {
                 let mut pairs = part.iter().zip(&wanted);
                 // Spaces at the end of a line may get lost on the way.
@@ -375,7 +406,7 @@ impl Body {
         let text = |paragraph: &Paragraph| {
             let signature = self.signature.as_ref()?;
             let is_same = is_same_html(locked_source(paragraph)?, &signature.html);
-            signature.text.as_deref().filter(|_| is_same)
+            is_same.then_some(signature.text.as_str())
         };
         let document = self
             .with_signature_as(|paragraph| text(paragraph).map(|_| SIGNATURE_TOKEN.to_string()));
@@ -1120,7 +1151,7 @@ mod tests {
         assert!(!body.is_blank());
         assert_eq!(
             body.to_html().unwrap(),
-            "<p>Hello</p>\n\n<div class=\"elma-signature\"><table><tr><td>\
+            "<p>Hello</p>\n\n<div class=\"elma-signature\"><div>-- </div>\n<table><tr><td>\
              <b style=\"color:#c00\">Rob</b><br>Example</td></tr></table></div>\n"
         );
     }
@@ -1133,20 +1164,43 @@ mod tests {
             let text = plain_text(&body);
             text.trim_matches('\n').to_string()
         };
-        assert_eq!(text_of(signature()), "Rob\nExample");
-        assert_eq!(text_of(signature().with_text(ART)), ART);
+        assert_eq!(text_of(signature()), "-- \nRob\nExample");
+        assert_eq!(text_of(signature().with_text(ART)), below_separator(ART));
         assert_eq!(
             text_of(signature().with_text("\r\n-- \r\na\tb\r\n")),
             "-- \na       b"
         );
-        assert_eq!(text_of(signature().with_text(" \n")), "Rob\nExample");
-        assert_eq!(text_of(Signature::from_text(ART).unwrap()), ART);
+        assert_eq!(text_of(signature().with_text(" \n")), "-- \nRob\nExample");
+        assert_eq!(
+            text_of(Signature::from_text(ART).unwrap()),
+            below_separator(ART)
+        );
         assert_eq!(Signature::from_text(" \n"), None);
+        assert_eq!(Signature::from_text("-- \n"), None);
         assert_eq!(Signature::from_html("<p></p>"), None);
     }
 
     /// Its layout is lost if anything reads it as text to be wrapped.
     const ART: &str = "  /\\_/\\    Rob <r@example.com>\n ( o.o )   *Example* & Sons\n\n    ------------------------------------------------------------------------------------ end";
+
+    fn below_separator(text: &str) -> String {
+        format!("-- \n{text}")
+    }
+
+    #[test]
+    fn a_signature_has_one_separator() {
+        let text = Signature::from_text("Rob");
+        for with_separator in ["-- \nRob", "--\nRob", "\n-- \r\n\r\nRob\r\n"] {
+            assert_eq!(Signature::from_text(with_separator), text);
+        }
+        let html = |source: &str| Signature::from_html(source).unwrap().html;
+        assert!(
+            html("<html><body><b>Rob</b></body></html>").contains("><div>-- </div>\n<b>Rob</b><")
+        );
+        for source in ["-- <br><b>Rob</b>", "<div>--</div><p>Rob</p>"] {
+            assert!(html(source).contains(&format!(">{source}<")));
+        }
+    }
 
     fn plain_text(body: &Body) -> String {
         body.to_plain_text(|document| {
@@ -1162,7 +1216,7 @@ mod tests {
         let mut body = Body::default();
         body.offer_signature(Signature::from_text(ART));
         let html = body.to_html().unwrap();
-        let expected = "<div style=\"font-family: monospace\">\
+        let expected = "<div style=\"font-family: monospace\">-- <br>\n\
              &nbsp; /\\_/\\&nbsp;&nbsp;&nbsp; Rob &lt;r@example.com&gt;<br>\n\
              &nbsp;( o.o )&nbsp;&nbsp; *Example* &amp; Sons<br>\n<br>\n&nbsp;";
         assert!(html.contains(expected), "{html}");
@@ -1175,7 +1229,7 @@ mod tests {
         assert!(!format!("{read:?}").contains("\\r"), "{read:?}");
         assert_eq!(
             body.to_text_document().paragraphs.last(),
-            Some(&text_paragraph(ART))
+            Some(&text_paragraph(below_separator(ART)))
         );
     }
 
@@ -1190,26 +1244,29 @@ mod tests {
         // Even if the account has another one by now.
         let mut draft = stored(&Signature::from_text(ART).unwrap());
         draft.allow_signature(Some(signature()));
-        assert_eq!(plain_text(&draft).trim_matches('\n'), ART);
+        assert_eq!(plain_text(&draft).trim_matches('\n'), below_separator(ART));
 
         let both = signature().with_text(ART);
         let mut draft = stored(&both);
-        assert_eq!(plain_text(&draft).trim_matches('\n'), "Rob\nExample");
+        assert_eq!(plain_text(&draft).trim_matches('\n'), "-- \nRob\nExample");
         draft.allow_signature(Some(both));
-        assert_eq!(plain_text(&draft).trim_matches('\n'), ART);
+        assert_eq!(plain_text(&draft).trim_matches('\n'), below_separator(ART));
     }
 
     #[test]
     fn the_signature_is_found_in_a_draft_that_is_only_text() {
         let parse = |text: &str| markdown::parse(Cursor::new(text)).unwrap().paragraphs;
         let read = |text: &str| Body::from_draft_text(text, Signature::from_text(ART), parse);
-        let text = format!("Hello\n\n{ART}\n\nBelow\n");
+        let text = format!("Hello\n\n{}\n\nBelow\n", below_separator(ART));
         let body = read(&text);
         assert_eq!(plain_text(&body), text);
         let markdown = body.to_markdown().unwrap();
         assert_eq!(markdown, "Hello\n\n<!-- signature -->\n\nBelow\n");
 
-        let quoted = format!("Hello\n\n{}\n", ART.replace("  /", ">   /"));
+        let quoted = format!(
+            "Hello\n\n{}\n",
+            below_separator(ART).replace("  /", ">   /")
+        );
         assert!(!read(&quoted).document.paragraphs.iter().any(is_signature));
     }
 

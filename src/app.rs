@@ -642,6 +642,8 @@ pub struct App {
     /// Where mail goes as plain text alone unless the user says otherwise.
     plain_text_lists: PlainTextLists,
     editor: EditorSettings,
+    /// For accounts that have no signature of their own.
+    default_signature: Option<Signature>,
     /// The people the user has written to.
     address_book: AddressBook,
     /// The number of rows the message list was last drawn in.
@@ -2947,6 +2949,7 @@ impl App {
             passphrase_queue: None,
             plain_text_lists: PlainTextLists::default(),
             editor: EditorSettings::default(),
+            default_signature: None,
             address_book: AddressBook::default(),
             list_height: 0,
             opener: Box::new(|target| open::that_detached(target)),
@@ -2984,11 +2987,18 @@ impl App {
         self.editor = editor;
     }
 
+    /// Use `signature` for accounts that don't have one.
+    pub fn set_default_signature(&mut self, signature: Option<Signature>) {
+        self.default_signature = signature;
+    }
+
     /// The signature of the account on screen, if there is one.  The server may
     /// only be able to say so once it is connected.
     fn signature(&self) -> Option<Signature> {
         let configured = self.current_account().signature.clone();
-        configured.or_else(|| self.backend.signature())
+        configured
+            .or_else(|| self.backend.signature())
+            .or_else(|| self.default_signature.clone())
     }
 
     /// Suggest the people in `book` as recipients, and add to it whoever the
@@ -9050,6 +9060,7 @@ mod tests {
             passphrase_queue: None,
             plain_text_lists: PlainTextLists::default(),
             editor: EditorSettings::default(),
+            default_signature: None,
             address_book: AddressBook::default(),
             list_height: 0,
             opener: Box::new(|_| Ok(())),
@@ -13399,7 +13410,7 @@ mod tests {
         assert!(html.contains("<p class=\"a\">Shall <u class=b>we</u> meet?</p>"));
         assert!(!html.contains("data-elma") && !html.contains("contenteditable"));
         assert!(
-            sent.text_body.starts_with("Yes.\n\nRob\n\nOn "),
+            sent.text_body.starts_with("Yes.\n\n-- \nRob\n\nOn "),
             "{}",
             sent.text_body
         );
@@ -13422,12 +13433,23 @@ mod tests {
     }
 
     #[test]
+    fn the_default_signature_is_for_accounts_without_one() {
+        let mut app = test_app(Vec::new());
+        let default = Signature::from_text("Default");
+        app.set_default_signature(default.clone());
+        assert_eq!(app.signature(), default);
+        let own = Signature::from_text("Own");
+        app.current_account_mut().signature = own.clone();
+        assert_eq!(app.signature(), own);
+    }
+
+    #[test]
     fn a_new_message_with_only_the_signature_closes_without_asking() {
         let mut app = test_app(Vec::new());
         app.current_account_mut().signature = Signature::from_text("Rob");
         app.open_compose();
         let compose = app.compose.as_ref().unwrap();
-        assert_eq!(compose.body_plain().unwrap().trim(), "Rob");
+        assert_eq!(compose.body_plain().unwrap().trim(), "-- \nRob");
         assert!(!compose.has_content());
 
         let mail = Mailto {
@@ -13436,7 +13458,7 @@ mod tests {
         };
         app.compose_message(mail, Vec::new()).unwrap();
         let compose = app.compose.as_ref().unwrap();
-        assert_eq!(compose.body_plain().unwrap(), "Hello\n\nRob\n");
+        assert_eq!(compose.body_plain().unwrap(), "Hello\n\n-- \nRob\n");
         assert!(compose.has_content());
     }
 

@@ -459,14 +459,18 @@ signature = "~/.elma/signature.html"
 signature_text = "~/.elma/signature.txt"
 ```
 
+Elma puts the usual separator, a line with `-- `, above the signature, so the
+files don't need one.
+
 The plain text version of a message gets the text exactly as it is in the file,
 spaces and long lines included. Without a `signature_text`, it is derived from
 the HTML. With only a text, the HTML version of the message shows that text in a
 monospaced font. `signature` can also name a text file, which is any that doesn't
 end in `.html` or `.htm`.
 
-If neither is set, a JMAP account uses the signature stored on the server. In the
-editor, the line
+If neither is set, a JMAP account uses the signature stored on the server. An
+account that has no signature at all uses the text in `~/.signature`, if that file
+exists. In the editor, the line
 
 ```markdown
 <!-- signature -->

@@ -41,7 +41,7 @@ use mailto::Mailto;
 use serde::Deserialize;
 use std::{
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::Arc,
     time::Duration,
@@ -153,7 +153,7 @@ fn main() -> Result<()> {
     let Accounts {
         accounts,
         first_usable,
-        problems,
+        mut problems,
     } = match configured {
         Some(accounts) => accounts,
         None => {
@@ -171,6 +171,14 @@ fn main() -> Result<()> {
             Accounts::demo()
         }
     };
+    let default_signature = match std::env::home_dir() {
+        Some(home) if !demo_mode => read_default_signature(&home.join(".signature"))
+            .unwrap_or_else(|err| {
+                problems.push(format!("The default signature cannot be used: {err:#}."));
+                None
+            }),
+        _ => None,
+    };
     for problem in &problems {
         eprintln!("Warning: {problem}");
     }
@@ -182,6 +190,7 @@ fn main() -> Result<()> {
     }
     app.set_plain_text_lists(plain_text_lists);
     app.set_editor(editor);
+    app.set_default_signature(default_signature);
     app.set_mouse(mouse);
     if remember_recipients {
         app.set_address_book(contacts::AddressBook::at_default_path());
@@ -579,8 +588,19 @@ fn read_signature(path: &str) -> Result<String> {
     fs::read_to_string(&path).with_context(|| format!("unable to read {}", path.display()))
 }
 
+/// The signature in `~/.signature`, which is what other programs use as well.
+fn read_default_signature(path: &Path) -> Result<Option<Signature>> {
+    // It may also be a pipe, and reading from that could take forever.
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let text =
+        fs::read_to_string(path).with_context(|| format!("unable to read {}", path.display()))?;
+    Ok(Signature::from_text(&text))
+}
+
 fn is_html_file(path: &str) -> bool {
-    let extension = std::path::Path::new(path).extension();
+    let extension = Path::new(path).extension();
     extension.is_some_and(|extension| {
         extension.eq_ignore_ascii_case("html") || extension.eq_ignore_ascii_case("htm")
     })
@@ -1513,6 +1533,21 @@ mod tests {
             Signature::from_html("<b>Rob</b>")
         );
         assert!(accounts.problems.is_empty());
+    }
+
+    #[test]
+    fn the_default_signature_is_optional() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join(".signature");
+        assert_eq!(read_default_signature(&path).unwrap(), None);
+        assert_eq!(read_default_signature(folder.path()).unwrap(), None);
+        fs::write(&path, "Rob\n").unwrap();
+        assert_eq!(
+            read_default_signature(&path).unwrap(),
+            Signature::from_text("Rob")
+        );
+        fs::write(&path, b"\xff").unwrap();
+        assert!(read_default_signature(&path).is_err());
     }
 
     #[test]
