@@ -17,9 +17,10 @@ const SIGNATURE_COMMENT: &str = "<!-- signature -->";
 /// Stands for it while Markdown is read or written.
 const SIGNATURE_TOKEN: &str = "ElmaSignature7f3a91c05be24d68";
 
-/// How a signature that is plain text looks in HTML.  It may be laid out with
-/// spaces, so it needs a font in which all characters have the same width.
-const TEXT_STYLE: &str = "margin: 0; font-family: monospace; white-space: pre-wrap";
+/// Where a signature that is plain text starts and ends in HTML.  It may be
+/// laid out with spaces, so all characters need to have the same width.
+const TEXT_START: &str = "<div style=\"font-family: monospace\">";
+const TEXT_END: &str = "</div>";
 
 /// Where the text goes in a page that is about to be edited.
 const EMPTY_PARAGRAPH: &str = "<p></p>\n";
@@ -50,8 +51,7 @@ impl Signature {
     /// `None` if there is nothing in it.
     pub fn from_text(text: &str) -> Option<Self> {
         let text = clean_text(text)?;
-        let page = format!("<pre style=\"{TEXT_STYLE}\">{}</pre>", escape(&text));
-        Some(Self::from_html(&page)?.with_text(&text))
+        Some(Self::from_html(&text_to_html(&text))?.with_text(&text))
     }
 
     /// Use `text` for the plain text of a message, unless it is empty.
@@ -71,7 +71,7 @@ impl Signature {
     fn from_paragraph(paragraph: &Paragraph) -> Self {
         let html = locked_source(paragraph).unwrap_or_default().to_string();
         Self {
-            text: preformatted_text(&html),
+            text: text_from_html(&html),
             html,
             paragraph: paragraph.clone(),
         }
@@ -102,21 +102,42 @@ fn expand_tabs(line: &str) -> String {
     output
 }
 
-/// The text of a signature that is nothing but a preformatted block, which is
-/// what [`Signature::from_text`] makes.
-fn preformatted_text(html: &str) -> Option<String> {
-    let document = html::parse(Cursor::new(html)).ok()?;
-    match document.paragraphs.as_slice() {
-        [Paragraph::CodeBlock { content, .. }] => clean_text(&text_of(content)),
-        _ => None,
-    }
+/// Text with its line breaks and spaces, without making it a block of code.
+fn text_to_html(text: &str) -> String {
+    let lines: Vec<_> = text.lines().map(line_to_html).collect();
+    format!("{TEXT_START}{}{TEXT_END}", lines.join("<br>\n"))
 }
 
-fn text_of(spans: &[Span]) -> String {
-    spans
-        .iter()
-        .map(|span| span.text.clone() + &text_of(&span.children))
-        .collect()
+/// Spaces at the start of a line, and all but the last of several, would not be
+/// visible.
+fn line_to_html(line: &str) -> String {
+    let mut output = String::new();
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        let is_lost = ch == ' ' && (output.is_empty() || chars.peek() == Some(&' '));
+        match is_lost {
+            true => output.push_str("&nbsp;"),
+            false => output.push_str(&escape(ch.encode_utf8(&mut [0; 4]))),
+        }
+    }
+    output
+}
+
+/// The text of a signature that was made by [`Signature::from_text`].
+fn text_from_html(html: &str) -> Option<String> {
+    let html = html.replace("\r\n", "\n");
+    let start = html.find(TEXT_START)?;
+    let page = html[start..].strip_suffix("</div>")?;
+    let content = page.strip_prefix(TEXT_START)?.strip_suffix(TEXT_END)?;
+    let text = content
+        .replace("<br>\n", "\n")
+        .replace("&nbsp;", " ")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&amp;", "&");
+    // Anything else is HTML that only looks similar.
+    (text_to_html(&text) == page).then_some(text)
 }
 
 /// Whether both are the same, no matter how a server stores the line breaks.
@@ -342,7 +363,7 @@ impl Body {
 
     /// What the HTML says, without anything that only makes sense in there.
     pub(crate) fn to_text_document(&self) -> Document {
-        self.with_signature_as(|paragraph| preformatted_text(locked_source(paragraph)?))
+        self.with_signature_as(|paragraph| text_from_html(locked_source(paragraph)?))
     }
 
     /// The plain text to send: what `render` makes of the document, with the
@@ -1137,12 +1158,21 @@ mod tests {
     }
 
     #[test]
-    fn a_signature_that_is_only_text_is_preformatted_in_html() {
+    fn a_signature_that_is_only_text_keeps_its_lines_in_html() {
         let mut body = Body::default();
         body.offer_signature(Signature::from_text(ART));
         let html = body.to_html().unwrap();
-        let expected = format!("<pre style=\"{TEXT_STYLE}\">{}</pre></div>", escape(ART));
-        assert!(html.contains(&expected), "{html}");
+        let expected = "<div style=\"font-family: monospace\">\
+             &nbsp; /\\_/\\&nbsp;&nbsp;&nbsp; Rob &lt;r@example.com&gt;<br>\n\
+             &nbsp;( o.o )&nbsp;&nbsp; *Example* &amp; Sons<br>\n<br>\n&nbsp;";
+        assert!(html.contains(expected), "{html}");
+
+        // It is not a block of code for whoever reads it.
+        let received = html.replace('\n', "\r\n");
+        let read = html::parse(Cursor::new(&received)).unwrap();
+        let is_text = |p: &Paragraph| matches!(p, Paragraph::Text { .. });
+        assert!(read.paragraphs.iter().all(is_text), "{read:?}");
+        assert!(!format!("{read:?}").contains("\\r"), "{read:?}");
         assert_eq!(
             body.to_text_document().paragraphs.last(),
             Some(&text_paragraph(ART))
