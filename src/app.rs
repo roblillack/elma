@@ -22,6 +22,7 @@ use crate::model::{
 };
 use crate::mouse::{CaptureMouse, Click, Clicks, ReleaseMouse, WHEEL_STEP};
 use crate::openpgp::prompt::{PassphraseQueue, PassphraseRequest, PendingPassphrase};
+use crate::signatures;
 use crate::unsubscribe::{self, Unsubscribe};
 use anyhow::{Context, Result, anyhow};
 use crossterm::{
@@ -35,6 +36,7 @@ use crossterm::{
 };
 use shell_words::split as shell_split;
 use std::{
+    borrow::Cow,
     cmp::{max, min},
     collections::{HashMap, VecDeque},
     env,
@@ -2025,6 +2027,20 @@ pub(crate) struct BodySection {
     /// What the part says, if it is HTML.  Plain text is shown as it is.
     pub(crate) document: Option<Document>,
     pub(crate) is_calendar: bool,
+}
+
+/// The body of a message to be shown, with the signatures marked.
+fn sections_to_read(content: &MessageContent) -> Vec<BodySection> {
+    let mut sections = body_sections(content);
+    for section in &mut sections {
+        if section.document.is_some()
+            && let Cow::Owned(marked) = signatures::mark_in_html(&section.source)
+            && let Ok(document) = html::parse(Cursor::new(marked))
+        {
+            section.document = Some(document);
+        }
+    }
+    sections
 }
 
 /// The body of a message as it is read: every part of it, in order.
@@ -8006,7 +8022,7 @@ impl App {
         message.has_attachments = has_attachments;
         self.sync_attachment_indicator(message_id, has_attachments);
 
-        let body = body_sections(&content);
+        let body = sections_to_read(&content);
         let unsubscribe = Unsubscribe::from_headers(&content.headers);
         let invitation = content.calendar().and_then(|source| {
             calendar::parse(

@@ -12,6 +12,7 @@ mod mailto;
 mod model;
 mod mouse;
 mod openpgp;
+mod signatures;
 mod terminal;
 #[cfg(test)]
 mod test_harness;

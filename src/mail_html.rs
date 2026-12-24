@@ -64,13 +64,23 @@ const URL_ATTRIBUTES: [&str; 8] = [
     "xlink:href",
 ];
 
+/// Whether the element never has any content.
+pub(crate) fn is_void(name: &str) -> bool {
+    VOID.contains(&name)
+}
+
+/// Whether what is inside of the element is not HTML.
+pub(crate) fn is_raw_text(name: &str) -> bool {
+    RAW_TEXT.contains(&name)
+}
+
 fn is_inline(name: &str) -> bool {
     // Word writes `<o:p>` and the like.
     INLINE.contains(&name) || name.contains(':')
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Kind {
+pub(crate) enum Kind {
     Text,
     Start,
     End,
@@ -78,12 +88,12 @@ enum Kind {
     Other,
 }
 
-struct Token<'a> {
-    kind: Kind,
-    raw: &'a str,
-    range: Range<usize>,
+pub(crate) struct Token<'a> {
+    pub(crate) kind: Kind,
+    pub(crate) raw: &'a str,
+    pub(crate) range: Range<usize>,
     /// Lowercase; empty unless it is a tag.
-    name: String,
+    pub(crate) name: String,
 }
 
 struct Attribute<'a> {
@@ -95,7 +105,7 @@ struct Attribute<'a> {
 }
 
 /// Splits HTML up in the same places as a browser.
-struct Scanner<'a> {
+pub(crate) struct Scanner<'a> {
     source: &'a str,
     position: usize,
     /// The element whose text comes next, if it takes everything literally.
@@ -103,7 +113,7 @@ struct Scanner<'a> {
 }
 
 impl<'a> Scanner<'a> {
-    fn new(source: &'a str) -> Self {
+    pub(crate) fn new(source: &'a str) -> Self {
         Self {
             source,
             position: 0,
@@ -255,7 +265,7 @@ impl<'a> Token<'a> {
         attributes
     }
 
-    fn attribute(&self, name: &str) -> Option<&'a str> {
+    pub(crate) fn attribute(&self, name: &str) -> Option<&'a str> {
         self.attributes()
             .into_iter()
             .find(|attribute| attribute.name == name)

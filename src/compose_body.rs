@@ -6,6 +6,7 @@
 //! single paragraph that carries its HTML, see [`Paragraph::is_locked`].
 
 use crate::mail_html::{self, embed, escape};
+use crate::signatures;
 use anyhow::{Context, Result, anyhow};
 use std::io::Cursor;
 use tdoc::{ChecklistItem, Document, InlineStyle, Paragraph, SourceDocument, SourceFormat, Span};
@@ -410,9 +411,14 @@ impl Body {
         markdown::write(&mut output, &document).is_ok() && output.trim_ascii().is_empty()
     }
 
-    /// What the HTML says, without anything that only makes sense in there.
+    /// What the HTML says, without anything that only makes sense in there, and
+    /// with the signature marked.
     pub(crate) fn to_text_document(&self) -> Document {
-        self.with_signature_as(|paragraph| text_from_html(locked_source(paragraph)?))
+        self.with_signature_as(|paragraph| {
+            let text = text_from_html(locked_source(paragraph)?);
+            let text = text.unwrap_or_else(|| paragraph.content()[0].children[0].text.clone());
+            Some(signatures::mark(&text))
+        })
     }
 
     /// The plain text to send: what `render` makes of the document, with the
@@ -1249,7 +1255,7 @@ mod tests {
         assert!(!format!("{read:?}").contains("\\r"), "{read:?}");
         assert_eq!(
             body.to_text_document().paragraphs.last(),
-            Some(&text_paragraph(ART))
+            Some(&text_paragraph(signatures::mark(ART)))
         );
     }
 

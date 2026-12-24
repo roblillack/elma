@@ -391,6 +391,15 @@ Message status is indicated by a four symbol character prefix in the message lis
    Opening, replying to, or forwarding a message parses the real MIME tree and
    corrects the marker in the list if the two disagree.
 
+### Signatures
+
+Signatures are dimmed in open messages, also those within quotes. In plain text,
+one starts below a line that consists of `-- `
+([RFC 3676](https://www.rfc-editor.org/rfc/rfc3676#section-4.3)). In HTML, Elma
+knows the elements that Gmail, Outlook, Apple Mail, Thunderbird, Proton Mail,
+Zoho, Zimbra, Evolution, and some others put around theirs. The raw view (`u`)
+shows everything as it is.
+
 ### Key bindings
 
 - `?` or `F1` lists the keys of the current view. While composing, `?` is text in a field, and `F1` works everywhere.
