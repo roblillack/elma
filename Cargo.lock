@@ -3809,8 +3809,6 @@ checksum = "55937e1799185b12863d447f42597ed69d9928686b8d88a1df17376a097d8369"
 [[package]]
 name = "tdoc"
 version = "0.13.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2906e073c2ffc45012f086076a1daef7a2d4cdb5fd3bf5a7206479eadfc117fe"
 dependencies = [
  "html-escape",
  "indexmap",

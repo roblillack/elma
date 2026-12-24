@@ -1395,7 +1395,7 @@ fn render_compose_body(frame: &mut Frame<'_>, area: Rect, app: &mut App, surface
         };
 
         let focused = state.is_body_focused();
-        if state.body().is_empty() {
+        if state.body_text().is_empty() {
             let placeholder =
                 Line::styled("Press [Edit message] to compose.", surface.muted_style());
             (focused, vec![placeholder])
@@ -1410,7 +1410,7 @@ fn render_compose_body(frame: &mut Frame<'_>, area: Rect, app: &mut App, surface
                 .collect::<Vec<_>>();
             (focused, lines)
         } else {
-            match viewer::render_document(state.body(), area.width, surface.background()) {
+            match viewer::render_document(state.body_text(), area.width, surface.background()) {
                 Ok(lines) if lines.is_empty() => (focused, vec![Line::raw(String::new())]),
                 Ok(lines) => (focused, lines),
                 Err(err) => (

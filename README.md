@@ -443,8 +443,35 @@ takes it. Whom you write to is remembered in `~/.elma/recipients.toml`, a file
 only you can read; delete it to start over.
 
 `Enter` on the body of a message in the compose view opens it in your editor:
-the one `$VISUAL` names, or else `$EDITOR`, or else `vi`. The body is Markdown,
-in a file ending in `.md`.
+the one `editor` names in the configuration, or else `$VISUAL`, or else
+`$EDITOR`, or else `vi`. The body is Markdown, in a file ending in `.md`.
+
+Replying to or forwarding an HTML message quotes its HTML, and the parts of the
+quote you don't edit are sent the way they were written. You can still trim the
+quote, or split it to answer in between. Scripts, comments and the like are
+removed, and images that are a part of the original message are replaced by their
+description.
+
+**Signature.** Set `signature` in an account to a file with your signature: HTML
+if its name ends in `.html` or `.htm`, plain text otherwise. Without one, a JMAP
+account uses the signature stored on the server. In the editor, the line
+
+```markdown
+<!-- signature -->
+```
+
+stands for it: move the line to move the signature, delete it to send none, and
+type it to get it back. Images in a signature need an `https:` or `data:`
+address.
+
+**Editing HTML.** An editor that can handle HTML may get the message as such,
+including the signature. [Pure](https://github.com/roblillack/pure) does, and
+with `--locked-blocks` it keeps you from changing the signature by accident:
+
+```toml
+editor = "pure --locked-blocks"
+editor_format = "html"      # or "markdown", the default
+```
 
 ### Attachments
 

@@ -17,6 +17,7 @@ use crate::{
         oauth::OAuthCredential,
         retry_backoff,
     },
+    compose_body::Signature,
     model::{
         Action, ActionType, Folder, MailboxKind, Message, MessageAttachment, MessageContent,
         MessageContentPart, MessageId, MessageStatus,
@@ -696,6 +697,12 @@ impl MailBackend for JmapBackend {
             }
         }
         addresses
+    }
+
+    /// Known once connected, like the addresses.
+    fn signature(&self) -> Option<Signature> {
+        let guard = self.inner.try_lock().ok()?;
+        guard.as_ref()?.identity.signature.clone()
     }
 
     /// The mailboxes the account had when it connected.
@@ -2275,9 +2282,13 @@ impl JmapInner {
             IdentityProperty::Id,
             IdentityProperty::Email,
             IdentityProperty::Name,
+            IdentityProperty::HtmlSignature,
+            IdentityProperty::TextSignature,
         ]);
-        let trace =
-            debug_logging::request("Identity/get", format_args!("properties=[id,email,name]"));
+        let trace = debug_logging::request(
+            "Identity/get",
+            format_args!("properties=[id,email,name,htmlSignature,textSignature]"),
+        );
         let mut response = trace
             .response(request.send_get_identity().await, |response| {
                 format!("identities={}", response.list().len())
@@ -2293,6 +2304,10 @@ impl JmapInner {
                     id: identity.id()?.to_string(),
                     email: identity.email()?.to_string(),
                     name: identity.name().map(|name| name.to_string()),
+                    signature: signature_from(
+                        identity.html_signature().unwrap_or_default(),
+                        identity.text_signature().unwrap_or_default(),
+                    ),
                 })
             })
             .collect();
@@ -2319,6 +2334,7 @@ impl JmapInner {
                     id: email.clone(),
                     email,
                     name: None,
+                    signature: None,
                 }
             }
         };
@@ -2343,6 +2359,15 @@ struct IdentityInfo {
     id: String,
     email: String,
     name: Option<String>,
+    signature: Option<Signature>,
+}
+
+/// The signature of an identity, which can have one for each format.
+fn signature_from(html: &str, text: &str) -> Option<Signature> {
+    match Signature::from_html(html) {
+        Some(signature) => Some(signature.with_text(text)),
+        None => Signature::from_text(text),
+    }
 }
 
 /// The identity mail goes out as: the one for the account's own address.
@@ -3474,6 +3499,7 @@ mod tests {
             id: id.to_string(),
             email: email.to_string(),
             name: None,
+            signature: None,
         }
     }
 
@@ -3636,7 +3662,8 @@ mod tests {
                         // An address, an alias and a whole domain to send as.
                         let list = if method == "Identity/get" {
                             serde_json::json!([
-                                {"id": "i1", "email": "rob@example.com", "name": "Rob"},
+                                {"id": "i1", "email": "rob@example.com", "name": "Rob",
+                                 "htmlSignature": "<b>Rob</b>", "textSignature": "Rob"},
                                 {"id": "i2", "email": "robert@example.org", "name": "Rob"},
                                 {"id": "i3", "email": "*@example.net", "name": "Rob"},
                             ])
@@ -4086,6 +4113,7 @@ mod tests {
             backend.own_addresses(),
             ["rob@example.com", "robert@example.org"]
         );
+        assert_eq!(backend.signature(), signature_from("<b>Rob</b>", "Rob"));
     }
 
     /// A credential the server turned down is replaced by connecting again --

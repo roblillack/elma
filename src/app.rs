@@ -12,6 +12,7 @@ use crate::backend::{
 };
 use crate::calendar::{self, Invitation};
 use crate::clock;
+use crate::compose_body::{Body, Quoted, Signature};
 use crate::contacts::{self, AddressBook, Contact};
 use crate::help::{HelpScreen, HelpTopic};
 use crate::mailto::{Mailto, percent_decode};
@@ -222,6 +223,25 @@ fn failure_reason(failed: &[(Action, String)]) -> String {
 pub struct AccountDescriptor {
     pub name: String,
     pub backend: Arc<dyn MailBackend>,
+    /// Used instead of the one the backend knows.
+    pub signature: Option<Signature>,
+}
+
+/// What a message is written in, see [`EditorSettings`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EditorFormat {
+    #[default]
+    Markdown,
+    Html,
+}
+
+/// The editor messages are written in.
+#[derive(Clone, Debug, Default)]
+pub struct EditorSettings {
+    /// Goes before `$VISUAL` and `$EDITOR`.
+    pub command: Option<String>,
+    pub format: EditorFormat,
 }
 
 impl AccountDescriptor {
@@ -229,6 +249,7 @@ impl AccountDescriptor {
         Self {
             name: name.into(),
             backend,
+            signature: None,
         }
     }
 }
@@ -502,6 +523,7 @@ fn compute_filtered_indices(messages: &[Message], query: &str) -> Vec<usize> {
 pub struct AccountState {
     name: String,
     backend: Arc<dyn MailBackend>,
+    signature: Option<Signature>,
     mailbox: MailboxState,
     message_view: Option<MessageViewState>,
     commit_batches: VecDeque<CommitBatchState>,
@@ -619,6 +641,7 @@ pub struct App {
     passphrase_queue: Option<PassphraseQueue>,
     /// Where mail goes as plain text alone unless the user says otherwise.
     plain_text_lists: PlainTextLists,
+    editor: EditorSettings,
     /// The people the user has written to.
     address_book: AddressBook,
     /// The number of rows the message list was last drawn in.
@@ -991,7 +1014,9 @@ pub(crate) struct ComposeState {
     attachment_selected: usize,
     attachment_prompt: Option<TextFieldState>,
     attach: AttachBatch,
-    body: Document,
+    body: Body,
+    /// What the body says, for the preview.
+    body_text: Document,
     /// [`Self::body`] as the plain text that goes alongside the HTML, rendered
     /// whenever the body changes; `None` if it could not be.
     ///
@@ -1210,7 +1235,8 @@ impl Default for ComposeState {
             attachment_selected: 0,
             attachment_prompt: None,
             attach: AttachBatch::default(),
-            body: Document::new(),
+            body: Body::default(),
+            body_text: Document::new(),
             body_plain: Some(String::new()),
             body_plain_only: Some(String::new()),
             body_html_bytes: 0,
@@ -1246,7 +1272,7 @@ impl ComposeState {
         cc: String,
         bcc: String,
         subject: String,
-        body: Document,
+        body: Body,
     ) -> Self {
         let mut state = Self {
             draft_id: Some(draft_id),
@@ -1484,9 +1510,7 @@ impl ComposeState {
             .iter()
             .any(|field| !field.value.trim().is_empty())
             || !self.attachments.is_empty()
-            || self
-                .body_markdown()
-                .map_or(true, |body| !body.trim().is_empty())
+            || !self.body.is_blank()
     }
 
     pub(crate) fn field_data(&self, field: ComposeField) -> (&str, usize) {
@@ -1570,16 +1594,9 @@ impl ComposeState {
         }
     }
 
-    fn serialize_body_markdown(&self) -> Result<String> {
-        let mut buffer = Vec::new();
-        markdown::write(&mut buffer, &self.body)
-            .context("failed to convert FTML body to Markdown")?;
-        String::from_utf8(buffer).context("Markdown serialization produced invalid UTF-8")
-    }
-
     /// The plain text that goes out with the message as it stands.
     fn serialize_body_plain(&self) -> Result<String> {
-        document_to_plain_text(&self.body, self.plain_text_width())
+        document_to_plain_text(&self.body.to_text_document(), self.plain_text_width())
     }
 
     fn plain_text_width(&self) -> usize {
@@ -1591,9 +1608,7 @@ impl ComposeState {
     }
 
     fn serialize_body_html(&self) -> Result<String> {
-        let mut buffer = Vec::new();
-        html::write(&mut buffer, &self.body).context("failed to convert FTML body to HTML")?;
-        String::from_utf8(buffer).context("HTML serialization produced invalid UTF-8")
+        self.body.to_html()
     }
 
     pub(crate) fn to_outgoing(&self) -> Result<OutgoingMessage> {
@@ -1616,6 +1631,16 @@ impl ComposeState {
             sign: self.pgp.is_some_and(|choice| choice.sign),
             encrypt: self.pgp.is_some_and(|choice| choice.encrypt),
         })
+    }
+
+    /// The message to store as a draft, which has more in it than one that is
+    /// sent: what it takes to go on writing.
+    fn to_draft(&self) -> Result<OutgoingMessage> {
+        let mut message = self.to_outgoing()?;
+        if message.html_body.is_some() {
+            message.html_body = Some(self.body.to_draft_html()?);
+        }
+        Ok(message)
     }
 
     pub(crate) fn attachments(&self) -> &[OutgoingAttachment] {
@@ -1811,12 +1836,12 @@ impl ComposeState {
         }
     }
 
-    pub(crate) fn body(&self) -> &Document {
-        &self.body
+    pub(crate) fn body_text(&self) -> &Document {
+        &self.body_text
     }
 
-    pub(crate) fn set_body(&mut self, document: Document) {
-        self.assign_body(document);
+    pub(crate) fn set_body(&mut self, body: Body) {
+        self.assign_body(body);
         self.body_scroll = 0;
         self.body_view_height = 0;
     }
@@ -1828,10 +1853,12 @@ impl ComposeState {
     /// body that fails to serialize counts as nothing rather than aborting the
     /// edit -- all three are display aids, and [`Self::to_outgoing`] reports
     /// the real failure when the message is actually sent.
-    fn assign_body(&mut self, document: Document) {
-        self.body = document;
-        self.body_plain = document_to_plain_text(&self.body, PLAIN_TEXT_WIDTH).ok();
-        self.body_plain_only = document_to_plain_text(&self.body, PLAIN_TEXT_ONLY_WIDTH).ok();
+    fn assign_body(&mut self, body: Body) {
+        self.body = body;
+        let text = self.body.to_text_document();
+        self.body_plain = document_to_plain_text(&text, PLAIN_TEXT_WIDTH).ok();
+        self.body_plain_only = document_to_plain_text(&text, PLAIN_TEXT_ONLY_WIDTH).ok();
+        self.body_text = text;
         self.body_html_bytes = self.serialize_body_html().map_or(0, |text| text.len());
     }
 
@@ -1846,14 +1873,21 @@ impl ComposeState {
         matches!(self.focus, ComposeFocus::Body)
     }
 
-    pub(crate) fn body_markdown(&self) -> Result<String> {
-        self.serialize_body_markdown()
+    /// The body in the format the editor wants.
+    fn text_to_edit(&self, format: EditorFormat) -> Result<String> {
+        match format {
+            EditorFormat::Markdown => self.body.to_markdown(),
+            EditorFormat::Html => self.body.to_html_page(),
+        }
     }
 
-    pub(crate) fn update_body_from_markdown(&mut self, source: &str) -> Result<()> {
-        let document = markdown::parse(Cursor::new(source))
-            .map_err(|err| anyhow!("Failed to parse Markdown: {err}"))?;
-        self.assign_body(document);
+    fn update_body(&mut self, source: &str, format: EditorFormat) -> Result<()> {
+        let mut body = self.body.clone();
+        match format {
+            EditorFormat::Markdown => body.update_from_markdown(source)?,
+            EditorFormat::Html => body.update_from_html(source)?,
+        }
+        self.assign_body(body);
         self.body_scroll = 0;
         Ok(())
     }
@@ -2005,14 +2039,34 @@ fn body_sections(content: &MessageContent) -> Vec<BodySection> {
         .collect()
 }
 
-/// The body of a message as one document, for quoting it.
-fn document_from_message_content(content: &MessageContent) -> Document {
-    document_from_sections(body_sections(content), literal_paragraphs)
+/// The body of a stored draft, for writing on.
+fn body_from_draft(content: &MessageContent) -> Body {
+    let sections = body_sections(content);
+    if let [section] = sections.as_slice()
+        && section.document.is_some()
+        && let Ok(body) = Body::from_draft_html(&section.source)
+    {
+        return body;
+    }
+    Body::new(document_from_sections(sections, draft_paragraphs))
 }
 
-/// The body of a stored draft as one document, for writing on.
-fn document_from_draft(content: &MessageContent) -> Document {
-    document_from_sections(body_sections(content), draft_paragraphs)
+/// The body of a message as a quote below the lines of `introduction`.
+fn quote_message(
+    introduction: &[String],
+    content: &MessageContent,
+    signature: Option<Signature>,
+) -> Body {
+    let sections = body_sections(content);
+    let parts: Vec<_> = sections
+        .iter()
+        .map(|section| match section.document {
+            Some(_) => Quoted::Html(section.source.clone()),
+            None => Quoted::Text(literal_paragraphs(&section.source)),
+        })
+        .collect();
+    let document = document_from_sections(sections, literal_paragraphs);
+    Body::quoting(introduction, &parts, document, signature)
 }
 
 fn document_from_sections(
@@ -2317,10 +2371,12 @@ fn address_key(recipient: &str) -> String {
     bare.trim().to_lowercase()
 }
 
-fn build_reply_document(original: &Document, sender: &str, sent: OffsetDateTime) -> Document {
-    let mut document = Document::new();
-    document.add_paragraph(Paragraph::new_text());
-
+fn build_reply_body(
+    content: &MessageContent,
+    sender: &str,
+    sent: OffsetDateTime,
+    signature: Option<Signature>,
+) -> Body {
     let date_str = sent.format(&Rfc2822).unwrap_or_else(|_| sent.to_string());
     let header = if sender.trim().is_empty() {
         format!("On {date_str}, the sender wrote:")
@@ -2328,49 +2384,35 @@ fn build_reply_document(original: &Document, sender: &str, sent: OffsetDateTime)
         format!("On {date_str}, {sender} wrote:")
     };
 
-    document.add_paragraph(text_paragraph(header));
-    document.add_paragraph(Paragraph::new_text());
-
-    let quote = Paragraph::new_quote().with_children(original.paragraphs.clone());
-    document.add_paragraph(quote);
-
-    document
+    quote_message(&[header], content, signature)
 }
 
-fn build_forward_document(original: &Document, message: &Message) -> Document {
-    let mut document = Document::new();
-    document.add_paragraph(Paragraph::new_text());
-    document.add_paragraph(text_paragraph("---------- Forwarded message ---------"));
+fn build_forward_body(
+    content: &MessageContent,
+    message: &Message,
+    signature: Option<Signature>,
+) -> Body {
+    let mut introduction = vec!["---------- Forwarded message ---------".to_string()];
 
     if !message.sender.trim().is_empty() {
-        document.add_paragraph(text_paragraph(format!("From: {}", message.sender.trim())));
+        introduction.push(format!("From: {}", message.sender.trim()));
     }
 
     let date_str = message
         .sent
         .format(&Rfc2822)
         .unwrap_or_else(|_| message.sent.to_string());
-    document.add_paragraph(text_paragraph(format!("Date: {date_str}")));
+    introduction.push(format!("Date: {date_str}"));
 
     if !message.recipients.is_empty() {
-        document.add_paragraph(text_paragraph(format!(
-            "To: {}",
-            message.recipients.join(", ")
-        )));
+        introduction.push(format!("To: {}", message.recipients.join(", ")));
     }
 
     if !message.subject.trim().is_empty() {
-        document.add_paragraph(text_paragraph(format!(
-            "Subject: {}",
-            message.subject.trim()
-        )));
+        introduction.push(format!("Subject: {}", message.subject.trim()));
     }
 
-    document.add_paragraph(Paragraph::new_text());
-    let quote = Paragraph::new_quote().with_children(original.paragraphs.clone());
-    document.add_paragraph(quote);
-
-    document
+    quote_message(&introduction, content, signature)
 }
 
 /// Split a recipient field at `,` and `;` -- but not inside a quoted name,
@@ -2844,6 +2886,7 @@ impl App {
                 AccountState {
                     name: descriptor.name,
                     backend: descriptor.backend,
+                    signature: descriptor.signature,
                     mailbox: MailboxState {
                         messages: Vec::new(),
                         selected: None,
@@ -2894,6 +2937,7 @@ impl App {
             passphrase: None,
             passphrase_queue: None,
             plain_text_lists: PlainTextLists::default(),
+            editor: EditorSettings::default(),
             address_book: AddressBook::default(),
             list_height: 0,
             opener: Box::new(|target| open::that_detached(target)),
@@ -2924,6 +2968,18 @@ impl App {
     /// a message back.
     pub fn set_plain_text_lists(&mut self, lists: PlainTextLists) {
         self.plain_text_lists = lists;
+    }
+
+    /// Write messages in this editor.
+    pub fn set_editor(&mut self, editor: EditorSettings) {
+        self.editor = editor;
+    }
+
+    /// The signature of the account on screen, if there is one.  The server may
+    /// only be able to say so once it is connected.
+    fn signature(&self) -> Option<Signature> {
+        let configured = self.current_account().signature.clone();
+        configured.or_else(|| self.backend.signature())
     }
 
     /// Suggest the people in `book` as recipients, and add to it whoever the
@@ -5359,7 +5415,11 @@ impl App {
         // A reply/forward/draft body still on its way would replace this blank
         // message -- and anything typed into it -- the moment it lands.
         self.cancel_compose_bound_load();
-        self.compose = Some(self.new_compose());
+        let mut compose = self.new_compose();
+        let mut body = Body::default();
+        body.offer_signature(self.signature());
+        compose.set_body(body);
+        self.compose = Some(compose);
         self.message_view = None;
         self.mailbox.status_line = Some("Compose mode active.".to_string());
     }
@@ -5368,6 +5428,7 @@ impl App {
     /// Sending it is up to the user.
     pub(crate) fn compose_message(&mut self, mail: Mailto, attachments: Vec<String>) -> Result<()> {
         self.open_compose();
+        let signature = self.signature();
         let Some(compose) = self.compose.as_mut() else {
             return Ok(());
         };
@@ -5380,7 +5441,10 @@ impl App {
             compose.set_field_text(field, text);
         }
         if !mail.body.is_empty() {
-            compose.set_body(Document::new().with_paragraphs(draft_paragraphs(&mail.body)));
+            let paragraphs = draft_paragraphs(&mail.body);
+            let mut body = Body::new(Document::new().with_paragraphs(paragraphs));
+            body.append_signature(signature);
+            compose.set_body(body);
         }
         compose.focus = if compose.to.value.is_empty() {
             ComposeFocus::Field(ComposeField::To)
@@ -5849,23 +5913,18 @@ impl App {
             return;
         }
 
-        let document = if purpose == MessageLoadPurpose::Draft {
-            document_from_draft(&loaded.content)
-        } else {
-            document_from_message_content(&loaded.content)
-        };
         let security = loaded.content.security.clone();
 
         match purpose {
             MessageLoadPurpose::View => unreachable!("handled above"),
             MessageLoadPurpose::Reply(kind) => {
-                self.show_reply_compose(&message, &loaded.content, document, kind);
+                self.show_reply_compose(&message, &loaded.content, kind);
             }
             MessageLoadPurpose::Forward => {
-                self.show_forward_compose(&message, document, loaded);
+                self.show_forward_compose(&message, loaded);
             }
             MessageLoadPurpose::Draft => {
-                self.show_draft_compose(&message, document, loaded);
+                self.show_draft_compose(&message, loaded);
             }
         }
         self.inherit_protection(security.as_ref(), purpose == MessageLoadPurpose::Draft);
@@ -5922,19 +5981,14 @@ impl App {
         Ok(())
     }
 
-    fn show_reply_compose(
-        &mut self,
-        message: &Message,
-        content: &MessageContent,
-        document: Document,
-        kind: ReplyKind,
-    ) {
+    fn show_reply_compose(&mut self, message: &Message, content: &MessageContent, kind: ReplyKind) {
         let mut compose = self.new_compose();
         compose.when_sent = Some(Action::new(ActionType::MarkAsAnswered, message.id));
         let subject = prefix_subject(&message.subject, "Re:");
         compose.set_field_text(ComposeField::Subject, subject);
 
-        let reply_body = build_reply_document(&document, &message.sender, message.sent);
+        let signature = self.signature();
+        let reply_body = build_reply_body(content, &message.sender, message.sent, signature);
         compose.set_body(reply_body);
         compose.set_focus(ComposeFocus::Body);
         compose.start_reply(ReplyContext::new(
@@ -5967,17 +6021,16 @@ impl App {
         Ok(())
     }
 
-    fn show_forward_compose(
-        &mut self,
-        message: &Message,
-        document: Document,
-        loaded: LoadedMessage,
-    ) {
+    fn show_forward_compose(&mut self, message: &Message, loaded: LoadedMessage) {
         let mut compose = self.new_compose();
         compose.when_sent = Some(Action::new(ActionType::MarkAsForwarded, message.id));
         let subject = prefix_subject(&message.subject, "Fwd:");
         compose.set_field_text(ComposeField::Subject, subject);
-        compose.set_body(build_forward_document(&document, message));
+        compose.set_body(build_forward_body(
+            &loaded.content,
+            message,
+            self.signature(),
+        ));
         compose.set_attachments(loaded.attachments);
         compose.set_focus(ComposeFocus::Body);
 
@@ -6658,8 +6711,21 @@ impl App {
     }
 
     fn edit_compose_body(&mut self) -> Result<()> {
-        let markdown_source = match self.compose.as_ref() {
-            Some(compose) => match compose.body_markdown() {
+        // A draft may have none, and for others it may not have been known yet.
+        let signature = self.signature();
+        if let Some(compose) = self.compose.as_mut() {
+            let mut body = compose.body.clone();
+            if compose.is_editing_draft() {
+                body.allow_signature(signature);
+            } else {
+                body.offer_signature(signature);
+            }
+            compose.assign_body(body);
+        }
+
+        let format = self.editor.format;
+        let source = match self.compose.as_ref() {
+            Some(compose) => match compose.text_to_edit(format) {
                 Ok(content) => content,
                 Err(err) => {
                     if let Some(compose) = self.compose.as_mut() {
@@ -6671,14 +6737,18 @@ impl App {
             None => return Ok(()),
         };
 
-        let editor_command = editor_command(env::var("VISUAL").ok(), env::var("EDITOR").ok());
+        let editor_command = editor_command([
+            self.editor.command.clone(),
+            env::var("VISUAL").ok(),
+            env::var("EDITOR").ok(),
+        ]);
         let mut argv =
             shell_split(&editor_command).unwrap_or_else(|_| vec![editor_command.clone()]);
         if argv.is_empty() {
             argv.push(editor_command);
         }
 
-        let mut temp_file = match editor_temp_file() {
+        let mut temp_file = match editor_temp_file(format) {
             Ok(file) => file,
             Err(err) => {
                 if let Some(compose) = self.compose.as_mut() {
@@ -6688,7 +6758,7 @@ impl App {
             }
         };
 
-        if let Err(err) = temp_file.write_all(markdown_source.as_bytes()) {
+        if let Err(err) = temp_file.write_all(source.as_bytes()) {
             if let Some(compose) = self.compose.as_mut() {
                 compose.set_status(format!("Failed to write temp file: {err}"));
             }
@@ -6733,7 +6803,7 @@ impl App {
             return Ok(());
         }
 
-        let edited_markdown = match fs::read_to_string(&temp_path) {
+        let edited = match fs::read_to_string(&temp_path) {
             Ok(contents) => contents,
             Err(err) => {
                 if let Some(compose) = self.compose.as_mut() {
@@ -6744,7 +6814,7 @@ impl App {
         };
 
         if let Some(compose) = self.compose.as_mut() {
-            match compose.update_body_from_markdown(&edited_markdown) {
+            match compose.update_body(&edited, format) {
                 Ok(()) => {
                     compose.clear_status();
                     compose.set_status("Message updated.");
@@ -7052,7 +7122,11 @@ impl App {
         let (draft_id, message) = match self.compose.as_ref() {
             Some(compose) => {
                 let draft_id = compose.draft_id();
-                match compose.to_outgoing() {
+                let message = match kind {
+                    OutgoingKind::Send => compose.to_outgoing(),
+                    OutgoingKind::Draft => compose.to_draft(),
+                };
+                match message {
                     Ok(message) => (draft_id, message),
                     Err(err) => {
                         if let Some(compose) = self.compose.as_mut() {
@@ -7224,7 +7298,7 @@ impl App {
         Ok(true)
     }
 
-    fn show_draft_compose(&mut self, message: &Message, body: Document, loaded: LoadedMessage) {
+    fn show_draft_compose(&mut self, message: &Message, loaded: LoadedMessage) {
         // The recipients come from the draft itself, not from the list: the
         // list has no Cc or Bcc, and may name people rather than addresses.
         // Re-saving replaces the old draft, so whatever is left out here is
@@ -7242,7 +7316,7 @@ impl App {
             content.cc.join(", "),
             content.bcc.join(", "),
             message.subject.clone(),
-            body,
+            body_from_draft(content),
         );
         compose.thread = Thread {
             in_reply_to: content.in_reply_to.clone(),
@@ -8244,21 +8318,24 @@ fn truncate_label(value: &str, max_chars: usize) -> String {
     truncated
 }
 
-/// The editor to hand a message to: `$VISUAL`, which by convention names the
-/// full-screen editor, then `$EDITOR`, then `vi`.  A variable set to nothing
-/// counts as unset.
-fn editor_command(visual: Option<String>, editor: Option<String>) -> String {
-    [visual, editor]
+/// The editor to hand a message to: the configured one, `$VISUAL`, which by
+/// convention names the full-screen editor, then `$EDITOR`, then `vi`.  What is
+/// set to nothing counts as unset.
+fn editor_command(candidates: [Option<String>; 3]) -> String {
+    candidates
         .into_iter()
         .flatten()
         .find(|command| !command.trim().is_empty())
         .unwrap_or_else(|| "vi".to_string())
 }
 
-/// The file a message is edited in.  Its body is Markdown, which the suffix
-/// tells the editor.
-fn editor_temp_file() -> io::Result<NamedTempFile> {
-    tempfile::Builder::new().suffix(".md").tempfile()
+/// The file a message is edited in.  The suffix tells the editor the format.
+fn editor_temp_file(format: EditorFormat) -> io::Result<NamedTempFile> {
+    let suffix = match format {
+        EditorFormat::Markdown => ".md",
+        EditorFormat::Html => ".html",
+    };
+    tempfile::Builder::new().suffix(suffix).tempfile()
 }
 
 /// Append a warning to `base` when attachments could not be carried over.
@@ -8913,6 +8990,7 @@ mod tests {
         let account = AccountState {
             name: "test".to_string(),
             backend,
+            signature: None,
             mailbox: MailboxState {
                 messages,
                 selected,
@@ -8962,6 +9040,7 @@ mod tests {
             passphrase: None,
             passphrase_queue: None,
             plain_text_lists: PlainTextLists::default(),
+            editor: EditorSettings::default(),
             address_book: AddressBook::default(),
             list_height: 0,
             opener: Box::new(|_| Ok(())),
@@ -10334,7 +10413,7 @@ mod tests {
         };
         let message = make_message(1, MessageStatus::Read);
         let mut app = test_app(vec![message.clone()]);
-        app.show_reply_compose(&message, &original, Document::new(), ReplyKind::Author);
+        app.show_reply_compose(&message, &original, ReplyKind::Author);
         let reply = app.compose.as_ref().unwrap().to_outgoing().unwrap();
         assert_eq!(reply.in_reply_to, ["b@example.com"]);
         assert_eq!(
@@ -10351,7 +10430,6 @@ mod tests {
         };
         app.show_draft_compose(
             &message,
-            Document::new(),
             LoadedMessage {
                 content,
                 attachments: Vec::new(),
@@ -11050,20 +11128,26 @@ mod tests {
     #[test]
     fn visual_is_tried_before_editor() {
         let set = |command: &str| Some(command.to_string());
-        assert_eq!(editor_command(set("nvim"), set("ed")), "nvim");
-        assert_eq!(editor_command(None, set("ed")), "ed");
-        assert_eq!(editor_command(set(""), set("ed")), "ed");
-        assert_eq!(editor_command(set("code --wait"), None), "code --wait");
-        assert_eq!(editor_command(None, None), "vi");
+        assert_eq!(editor_command([None, set("nvim"), set("ed")]), "nvim");
+        assert_eq!(editor_command([None, None, set("ed")]), "ed");
+        assert_eq!(editor_command([None, set(""), set("ed")]), "ed");
+        assert_eq!(
+            editor_command([None, set("code --wait"), None]),
+            "code --wait"
+        );
+        assert_eq!(editor_command([None, None, None]), "vi");
+        assert_eq!(editor_command([set("pure"), set("nvim"), None]), "pure");
     }
 
     #[test]
-    fn the_editor_is_given_a_markdown_file() {
-        let file = editor_temp_file().expect("temp file");
-        assert_eq!(
-            file.path().extension().and_then(|suffix| suffix.to_str()),
-            Some("md")
-        );
+    fn the_editor_can_tell_the_format_by_the_file() {
+        for (format, expected) in [(EditorFormat::Markdown, "md"), (EditorFormat::Html, "html")] {
+            let file = editor_temp_file(format).expect("temp file");
+            assert_eq!(
+                file.path().extension().and_then(|suffix| suffix.to_str()),
+                Some(expected)
+            );
+        }
     }
 
     /// Drive the editor helper the way [`App::edit_compose_body`] does.
@@ -11603,20 +11687,18 @@ mod tests {
             }],
             ..Default::default()
         };
-        let reply = build_reply_document(
-            &document_from_message_content(&content),
-            "Ada",
-            OffsetDateTime::UNIX_EPOCH,
-        );
+        let mut reply = build_reply_body(&content, "Ada", OffsetDateTime::UNIX_EPOCH, None);
         let expected = quote(LITERAL);
-        let text = document_to_plain_text(&reply, PLAIN_TEXT_ONLY_WIDTH).unwrap();
+        let text = reply.to_text_document();
+        let text = document_to_plain_text(&text, PLAIN_TEXT_ONLY_WIDTH).unwrap();
         assert!(text.ends_with(&expected), "{text}");
 
         // The editor is handed the body as Markdown and it comes back the same.
-        let mut edited = Vec::new();
-        markdown::write(&mut edited, &reply).unwrap();
-        let edited = markdown::parse(Cursor::new(edited)).unwrap();
-        let text = document_to_plain_text(&edited, PLAIN_TEXT_ONLY_WIDTH).unwrap();
+        let edited = format!("Hello\n{}", reply.to_markdown().unwrap());
+        reply.update_from_markdown(&edited).unwrap();
+        let text = reply.to_text_document();
+        let text = document_to_plain_text(&text, PLAIN_TEXT_ONLY_WIDTH).unwrap();
+        assert!(text.starts_with("Hello\n"), "{text}");
         assert!(text.ends_with(&expected), "{text}");
     }
 
@@ -11660,12 +11742,8 @@ mod tests {
         let html: Vec<_> = sections.iter().map(|s| s.document.is_some()).collect();
         assert_eq!(html, [false, true, false]);
 
-        let quoted = build_reply_document(
-            &document_from_message_content(&content),
-            "Ada",
-            OffsetDateTime::UNIX_EPOCH,
-        );
-        let text = document_to_plain_text(&quoted, PLAIN_TEXT_WIDTH).unwrap();
+        let quoted = build_reply_body(&content, "Ada", OffsetDateTime::UNIX_EPOCH, None);
+        let text = document_to_plain_text(&quoted.to_text_document(), PLAIN_TEXT_WIDTH).unwrap();
         assert!(
             text.ends_with("> before\n> \n> in between\n> \n> after\n"),
             "{text}"
@@ -13174,7 +13252,7 @@ mod tests {
         app.compose
             .as_mut()
             .unwrap()
-            .set_body(Document::new().with_paragraphs(vec![paragraph]));
+            .set_body(Body::new(Document::new().with_paragraphs(vec![paragraph])));
 
         let with_html = longest_line(&app);
         assert!(with_html > 72 && with_html <= 80, "{with_html}");
@@ -13264,13 +13342,10 @@ mod tests {
     #[test]
     fn a_plain_text_reply_reads_back_as_the_same_text() {
         let (message, _) = list_message();
-        let mut quoted = Paragraph::new_text();
-        quoted
-            .content_mut()
-            .push(Span::new_text("Shall we meet on Thursday?"));
-        let original = Document::new().with_paragraphs(vec![quoted]);
-        let reply = build_reply_document(&original, &message.sender, message.sent);
-        let text = document_to_plain_text(&reply, PLAIN_TEXT_ONLY_WIDTH).unwrap();
+        let original = html_content("<p>Shall we meet on Thursday?</p>");
+        let reply = build_reply_body(&original, &message.sender, message.sent, None);
+        let text =
+            document_to_plain_text(&reply.to_text_document(), PLAIN_TEXT_ONLY_WIDTH).unwrap();
         assert!(text.contains("> Shall we meet on Thursday?"), "{text}");
 
         // Markdown has no blank paragraph, so the empty line left to write in
@@ -13280,6 +13355,80 @@ mod tests {
             document_to_plain_text(&reread, PLAIN_TEXT_ONLY_WIDTH).unwrap(),
             text.trim_start_matches('\n')
         );
+    }
+
+    fn html_content(page: &str) -> MessageContent {
+        MessageContent {
+            parts: vec![MessageContentPart {
+                content_type: "text/html; charset=utf-8".to_string(),
+                content: page.as_bytes().to_vec(),
+                superseded: false,
+            }],
+            ..Default::default()
+        }
+    }
+
+    /// The markers Elma finds the signature and the quote by are for the draft;
+    /// nobody else gets to see them.
+    #[test]
+    fn a_reply_keeps_signature_and_quote_as_html_and_so_does_its_draft() {
+        let (message, _) = list_message();
+        let mut app = test_app(vec![message.clone()]);
+        app.current_account_mut().signature = Signature::from_html("<b class=me>Rob</b>");
+        let original = html_content("<p class=\"a\">Shall <u class=b>we</u> meet?</p>");
+        app.show_reply_compose(&message, &original, ReplyKind::Author);
+
+        let compose = app.compose.as_mut().unwrap();
+        let text = compose.text_to_edit(EditorFormat::Markdown).unwrap();
+        compose
+            .update_body(&format!("Yes.\n{text}"), EditorFormat::Markdown)
+            .unwrap();
+        let sent = compose.to_outgoing().unwrap();
+        let html = sent.html_body.unwrap();
+        assert!(html.starts_with("<p>Yes.</p>"), "{html}");
+        assert!(html.contains("<b class=me>Rob</b>"), "{html}");
+        assert!(html.contains("<p class=\"a\">Shall <u class=b>we</u> meet?</p>"));
+        assert!(!html.contains("data-elma") && !html.contains("contenteditable"));
+        assert!(
+            sent.text_body.starts_with("Yes.\n\nRob\n\nOn "),
+            "{}",
+            sent.text_body
+        );
+        assert!(!sent.text_body.contains('<'), "{}", sent.text_body);
+
+        let draft = compose.to_draft().unwrap().html_body.unwrap();
+        assert!(draft.contains("data-elma=\"signature\""), "{draft}");
+        app.show_draft_compose(
+            &message,
+            LoadedMessage {
+                content: html_content(&draft),
+                attachments: Vec::new(),
+                unavailable: 0,
+            },
+        );
+        let reopened = app.compose.as_ref().unwrap();
+        assert_eq!(reopened.to_outgoing().unwrap().html_body.unwrap(), html);
+        let text = reopened.text_to_edit(EditorFormat::Markdown).unwrap();
+        assert!(text.contains("<!-- signature -->"), "{text}");
+    }
+
+    #[test]
+    fn a_new_message_with_only_the_signature_closes_without_asking() {
+        let mut app = test_app(Vec::new());
+        app.current_account_mut().signature = Signature::from_text("Rob");
+        app.open_compose();
+        let compose = app.compose.as_ref().unwrap();
+        assert_eq!(compose.body_plain().unwrap().trim(), "Rob");
+        assert!(!compose.has_content());
+
+        let mail = Mailto {
+            body: "Hello".to_string(),
+            ..Default::default()
+        };
+        app.compose_message(mail, Vec::new()).unwrap();
+        let compose = app.compose.as_ref().unwrap();
+        assert_eq!(compose.body_plain().unwrap(), "Hello\n\nRob\n");
+        assert!(compose.has_content());
     }
 
     #[test]

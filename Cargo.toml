@@ -119,3 +119,7 @@ resvg = "0.49"
 # Paused time, so the tests of the IMAP timeouts jump to the limit instead of
 # sitting it out.
 tokio = { version = "1", features = ["test-util"] }
+
+# Until the version of tdoc that knows locked blocks is released.
+[patch.crates-io]
+tdoc = { path = "../tdoc" }
