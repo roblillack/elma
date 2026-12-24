@@ -459,8 +459,8 @@ signature = "~/.elma/signature.html"
 signature_text = "~/.elma/signature.txt"
 ```
 
-Elma puts the usual separator, a line with `-- `, above the signature, so the
-files don't need one.
+In plain text, Elma puts the usual separator, a line with `-- `, above the
+signature, so the files don't need one.
 
 The plain text version of a message gets the text exactly as it is in the file,
 spaces and long lines included. Without a `signature_text`, it is derived from
