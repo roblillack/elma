@@ -43,12 +43,7 @@ pub struct Signature {
 impl Signature {
     /// `None` if there is nothing in it.
     pub fn from_html(source: &str) -> Option<Self> {
-        let attributes = format!(
-            " {}=\"signature\" {}=\"false\"",
-            mail_html::MARKER,
-            mail_html::LOCK
-        );
-        Self::from_element(&embed(source, "elma-signature", &attributes, false)?)
+        Self::from_element(&signature_element(source)?)
     }
 
     /// `None` if there is nothing in it.
@@ -83,6 +78,19 @@ impl Signature {
             paragraph: paragraph.clone(),
         }
     }
+}
+
+/// The element for a signature, which looks like those of Gmail and Outlook, so
+/// that other mail programs can tell what it is.  `None` if it is empty.
+fn signature_element(source: &str) -> Option<String> {
+    let content = embed(source, "elma-signature", "", false)?;
+    let (marker, lock) = (mail_html::MARKER, mail_html::LOCK);
+    Some(format!(
+        "<div id=\"Signature\" class=\"gmail_signature\" data-smartmail=\"gmail_signature\" \
+         {marker}=\"signature\" {lock}=\"false\">\n\
+         <table role=\"presentation\" border=\"0\" cellpadding=\"0\" cellspacing=\"0\">\
+         <tbody><tr><td>\n{content}\n</td></tr></tbody></table>\n</div>"
+    ))
 }
 
 fn is_separator(line: &str) -> bool {
@@ -162,9 +170,8 @@ fn line_to_html(line: &str) -> String {
 /// The text of a signature that was made by [`Signature::from_text`].
 fn text_from_html(html: &str) -> Option<String> {
     let html = html.replace("\r\n", "\n");
-    let start = html.find(TEXT_START)?;
-    let page = html[start..].strip_suffix("</div>")?;
-    let content = page.strip_prefix(TEXT_START)?.strip_suffix(TEXT_END)?;
+    let (_, content) = html.split_once(TEXT_START)?;
+    let (content, _) = content.split_once(TEXT_END)?;
     let text = content
         .replace("<br>\n", "\n")
         .replace("&nbsp;", " ")
@@ -173,7 +180,7 @@ fn text_from_html(html: &str) -> Option<String> {
         .replace("&quot;", "\"")
         .replace("&amp;", "&");
     // Anything else is HTML that only looks similar.
-    (text_to_html(&text) == page).then_some(text)
+    (signature_element(&text_to_html(&text))? == html).then_some(text)
 }
 
 /// Whether both are the same, no matter how a server stores the line breaks.
@@ -1067,7 +1074,7 @@ mod tests {
         assert_eq!(position(&body).2, 1);
         let html = body.to_html().unwrap();
         assert!(
-            html.starts_with("<p>Hello</p>\n<div class=\"elma-signature\">"),
+            html.starts_with("<p>Hello</p>\n<div id=\"Signature\" class=\"gmail_signature\""),
             "{html}"
         );
     }
@@ -1156,8 +1163,13 @@ mod tests {
         assert!(!body.is_blank());
         assert_eq!(
             body.to_html().unwrap(),
-            "<p>Hello</p>\n\n<div class=\"elma-signature\"><table><tr><td>\
-             <b style=\"color:#c00\">Rob</b><br>Example</td></tr></table></div>\n"
+            "<p>Hello</p>\n\n\
+             <div id=\"Signature\" class=\"gmail_signature\" data-smartmail=\"gmail_signature\">\n\
+             <table role=\"presentation\" border=\"0\" cellpadding=\"0\" cellspacing=\"0\">\
+             <tbody><tr><td>\n\
+             <div class=\"elma-signature\"><table><tr><td>\
+             <b style=\"color:#c00\">Rob</b><br>Example</td></tr></table></div>\n\
+             </td></tr></tbody></table>\n</div>\n"
         );
     }
 
