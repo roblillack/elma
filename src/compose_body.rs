@@ -84,6 +84,12 @@ impl Signature {
 /// that other mail programs can tell what it is.  `None` if it is empty.
 fn signature_element(source: &str) -> Option<String> {
     let content = embed(source, "elma-signature", "", false)?;
+    // Only styles need an element of their own.
+    let plain = content
+        .strip_prefix("<div class=\"elma-signature\">")
+        .filter(|content| !content.starts_with("<style>"))
+        .and_then(|content| content.strip_suffix("</div>"));
+    let content = plain.unwrap_or(&content);
     let (marker, lock) = (mail_html::MARKER, mail_html::LOCK);
     Some(format!(
         "<div id=\"Signature\" class=\"gmail_signature\" data-smartmail=\"gmail_signature\" \
@@ -1167,8 +1173,8 @@ mod tests {
              <div id=\"Signature\" class=\"gmail_signature\" data-smartmail=\"gmail_signature\">\n\
              <table role=\"presentation\" border=\"0\" cellpadding=\"0\" cellspacing=\"0\">\
              <tbody><tr><td>\n\
-             <div class=\"elma-signature\"><table><tr><td>\
-             <b style=\"color:#c00\">Rob</b><br>Example</td></tr></table></div>\n\
+             <table><tr><td>\
+             <b style=\"color:#c00\">Rob</b><br>Example</td></tr></table>\n\
              </td></tr></tbody></table>\n</div>\n"
         );
     }
@@ -1209,7 +1215,7 @@ mod tests {
         for source in ["<b>Rob</b>", "-- <br><b>Rob</b>", "<div>--</div><p>Rob</p>"] {
             let signature = Signature::from_html(source).unwrap();
             assert_eq!(signature.text, "-- \nRob");
-            assert!(signature.html.contains(&format!(">{source}<")));
+            assert!(signature.html.contains(&format!("<td>\n{source}\n</td>")));
         }
         assert!(!text.unwrap().html.contains("--"));
         let image = Signature::from_html("<img src=\"https://example.com/a.png\">");
@@ -1245,6 +1251,24 @@ mod tests {
             body.to_text_document().paragraphs.last(),
             Some(&text_paragraph(ART))
         );
+    }
+
+    #[test]
+    fn the_styles_of_a_signature_only_apply_to_it() {
+        let html = |source: &str| Signature::from_html(source).unwrap().html;
+        let styled = html("<style>b { color: red }</style><b>Rob</b>");
+        assert!(
+            styled.contains(
+                "<div class=\"elma-signature\"><style>\n.elma-signature b { color: red }"
+            ),
+            "{styled}"
+        );
+        let body = html("<body style=\"color: red\"><b>Rob</b></body>");
+        assert!(
+            body.contains("<div class=\"elma-signature\" style=\"color: red\"><b>Rob</b></div>"),
+            "{body}"
+        );
+        assert!(!html("<div><b>Rob</b></div>").contains("elma-signature"));
     }
 
     #[test]
