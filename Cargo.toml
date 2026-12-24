@@ -122,4 +122,4 @@ tokio = { version = "1", features = ["test-util"] }
 
 # Until the version of tdoc that knows locked blocks is released.
 [patch.crates-io]
-tdoc = { path = "../tdoc" }
+tdoc = { git = "https://github.com/roblillack/tdoc", branch = "locked-blocks" }
