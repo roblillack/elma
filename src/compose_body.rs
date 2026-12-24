@@ -17,6 +17,10 @@ const SIGNATURE_COMMENT: &str = "<!-- signature -->";
 /// Stands for it while Markdown is read or written.
 const SIGNATURE_TOKEN: &str = "ElmaSignature7f3a91c05be24d68";
 
+/// How a signature that is plain text looks in HTML.  It may be laid out with
+/// spaces, so it needs a font in which all characters have the same width.
+const TEXT_STYLE: &str = "margin: 0; font-family: monospace; white-space: pre-wrap";
+
 /// Where the text goes in a page that is about to be edited.
 const EMPTY_PARAGRAPH: &str = "<p></p>\n";
 
@@ -25,7 +29,8 @@ const EMPTY_PARAGRAPH: &str = "<p></p>\n";
 pub struct Signature {
     /// The element with the signature.
     html: String,
-    /// What it is in plain text, if that isn't up to the HTML.
+    /// What it is in plain text, if that isn't up to the HTML.  It is sent
+    /// exactly like this, since it may be laid out with spaces.
     text: Option<String>,
     /// The element as a part of a document.
     paragraph: Paragraph,
@@ -44,15 +49,14 @@ impl Signature {
 
     /// `None` if there is nothing in it.
     pub fn from_text(text: &str) -> Option<Self> {
-        let text = text.trim_matches(['\r', '\n']).trim_end();
-        let lines: Vec<_> = text.lines().map(|line| escape(line.trim_end())).collect();
-        Some(Self::from_html(&lines.join("<br>\n"))?.with_text(text))
+        let text = clean_text(text)?;
+        let page = format!("<pre style=\"{TEXT_STYLE}\">{}</pre>", escape(&text));
+        Some(Self::from_html(&page)?.with_text(&text))
     }
 
-    /// Use `text` for the plain text of a message.
+    /// Use `text` for the plain text of a message, unless it is empty.
     pub fn with_text(mut self, text: &str) -> Self {
-        let text = text.trim_matches(['\r', '\n']).trim_end();
-        self.text = (!text.is_empty()).then(|| text.replace("\r\n", "\n"));
+        self.text = clean_text(text).or(self.text);
         self
     }
 
@@ -65,12 +69,59 @@ impl Signature {
     }
 
     fn from_paragraph(paragraph: &Paragraph) -> Self {
+        let html = locked_source(paragraph).unwrap_or_default().to_string();
         Self {
-            html: locked_source(paragraph).unwrap_or_default().to_string(),
-            text: None,
+            text: preformatted_text(&html),
+            html,
             paragraph: paragraph.clone(),
         }
     }
+}
+
+/// The text of a signature with its layout, but without empty lines around it.
+/// `None` if there is nothing in it.
+fn clean_text(text: &str) -> Option<String> {
+    let text = text.trim_start_matches('\u{feff}').replace("\r\n", "\n");
+    let lines: Vec<_> = text.trim_end().lines().map(expand_tabs).collect();
+    let start = lines.iter().position(|line| !line.trim().is_empty())?;
+    Some(lines[start..].join("\n"))
+}
+
+/// Not everybody has their tabs at the same places.
+fn expand_tabs(line: &str) -> String {
+    let mut output = String::new();
+    let mut column = 0;
+    for ch in line.chars() {
+        let width = if ch == '\t' { 8 - column % 8 } else { 1 };
+        match ch {
+            '\t' => output.extend(std::iter::repeat_n(' ', width)),
+            _ => output.push(ch),
+        }
+        column += width;
+    }
+    output
+}
+
+/// The text of a signature that is nothing but a preformatted block, which is
+/// what [`Signature::from_text`] makes.
+fn preformatted_text(html: &str) -> Option<String> {
+    let document = html::parse(Cursor::new(html)).ok()?;
+    match document.paragraphs.as_slice() {
+        [Paragraph::CodeBlock { content, .. }] => clean_text(&text_of(content)),
+        _ => None,
+    }
+}
+
+fn text_of(spans: &[Span]) -> String {
+    spans
+        .iter()
+        .map(|span| span.text.clone() + &text_of(&span.children))
+        .collect()
+}
+
+/// Whether both are the same, no matter how a server stores the line breaks.
+fn is_same_html(a: &str, b: &str) -> bool {
+    a.lines().eq(b.lines())
 }
 
 /// The HTML of a paragraph that must not be edited.
@@ -211,6 +262,43 @@ impl Body {
         })
     }
 
+    /// A draft that was stored as plain text, which `parse` reads.  The text of
+    /// `signature` is recognized, as it would not survive that.
+    pub(crate) fn from_draft_text(
+        text: &str,
+        signature: Option<Signature>,
+        parse: impl Fn(&str) -> Vec<Paragraph>,
+    ) -> Self {
+        let found = signature.as_ref().and_then(|signature| {
+            let lines: Vec<_> = text.lines().collect();
+            let wanted: Vec<_> = signature.text.as_deref()?.lines().collect();
+            let start = lines.windows(wanted.len()).position(|part| {
+                let mut pairs = part.iter().zip(&wanted);
+                // Spaces at the end of a line may get lost on the way.
+                pairs.all(|(a, b)| a.trim_end() == b.trim_end())
+            })?;
+            let is_blank = |line: Option<&&str>| line.is_none_or(|line| line.trim().is_empty());
+            let end = start + wanted.len();
+            let is_alone =
+                (start == 0 || is_blank(lines.get(start - 1))) && is_blank(lines.get(end));
+            is_alone.then(|| {
+                let mut paragraphs = parse(&lines[..start].join("\n"));
+                if paragraphs.is_empty() {
+                    paragraphs.push(Paragraph::new_text());
+                }
+                paragraphs.push(signature.paragraph.clone());
+                paragraphs.extend(parse(&lines[end..].join("\n")));
+                paragraphs
+            })
+        });
+        let paragraphs = found.unwrap_or_else(|| parse(text));
+        Self {
+            document: Document::new().with_paragraphs(paragraphs),
+            source: None,
+            signature,
+        }
+    }
+
     /// Let the user add `signature`, and do it for them if nothing has been
     /// written yet.
     pub(crate) fn offer_signature(&mut self, signature: Option<Signature>) {
@@ -226,9 +314,14 @@ impl Body {
         self.signature = signature;
     }
 
-    /// Let the user add `signature`, unless there is one in it already.
+    /// Let the user add `signature`, unless there is another one in it already.
     pub(crate) fn allow_signature(&mut self, signature: Option<Signature>) {
-        self.signature = self.signature.take().or(signature);
+        // If it is the same one, this one also knows its plain text.
+        let is_other = |present: &Signature| {
+            let signature = signature.as_ref();
+            !signature.is_some_and(|signature| is_same_html(&signature.html, &present.html))
+        };
+        self.signature = self.signature.take().filter(is_other).or(signature);
     }
 
     /// Put the signature below what is there.
@@ -247,17 +340,40 @@ impl Body {
         markdown::write(&mut output, &document).is_ok() && output.trim_ascii().is_empty()
     }
 
-    /// What it says, without anything that only makes sense in HTML.
+    /// What the HTML says, without anything that only makes sense in there.
     pub(crate) fn to_text_document(&self) -> Document {
+        self.with_signature_as(|paragraph| preformatted_text(locked_source(paragraph)?))
+    }
+
+    /// The plain text to send: what `render` makes of the document, with the
+    /// text of the signature as it is.
+    pub(crate) fn to_plain_text(
+        &self,
+        render: impl Fn(&Document) -> Result<String>,
+    ) -> Result<String> {
         let text = |paragraph: &Paragraph| {
             let signature = self.signature.as_ref()?;
-            let is_same = locked_source(paragraph) == Some(signature.html.as_str());
-            signature.text.clone().filter(|_| is_same)
+            let is_same = is_same_html(locked_source(paragraph)?, &signature.html);
+            signature.text.as_deref().filter(|_| is_same)
         };
-        let paragraphs = self.document.paragraphs.iter();
-        let paragraphs = paragraphs.flat_map(|paragraph| match text(paragraph) {
-            Some(text) => vec![text_paragraph(text)],
-            None => as_text(std::slice::from_ref(paragraph)),
+        let document = self
+            .with_signature_as(|paragraph| text(paragraph).map(|_| SIGNATURE_TOKEN.to_string()));
+        let output = render(&document)?;
+        let text = self.document.paragraphs.iter().find_map(text);
+        Ok(match text {
+            Some(text) => output.replace(SIGNATURE_TOKEN, text),
+            None => output,
+        })
+    }
+
+    /// The document as text, with what `text` returns for the signature.
+    fn with_signature_as(&self, text: impl Fn(&Paragraph) -> Option<String>) -> Document {
+        let paragraphs = self.document.paragraphs.iter().flat_map(|paragraph| {
+            let text = Some(paragraph).filter(|p| is_signature(p)).and_then(&text);
+            match text {
+                Some(text) => vec![text_paragraph(text)],
+                None => as_text(std::slice::from_ref(paragraph)),
+            }
         });
         Document::new().with_paragraphs(paragraphs.collect())
     }
@@ -990,25 +1106,81 @@ mod tests {
 
     #[test]
     fn the_text_of_a_signature_is_used_for_plain_text() {
-        let last = |signature: Signature| {
+        let text_of = |signature: Signature| {
             let mut body = Body::default();
             body.offer_signature(Some(signature));
-            let mut paragraphs = body.to_text_document().paragraphs;
-            paragraphs.pop().expect("the signature")
+            let text = plain_text(&body);
+            text.trim_matches('\n').to_string()
         };
-        assert_eq!(last(signature()), text_paragraph("Rob\nExample"));
+        assert_eq!(text_of(signature()), "Rob\nExample");
+        assert_eq!(text_of(signature().with_text(ART)), ART);
         assert_eq!(
-            last(signature().with_text("-- \r\nRob <r@example.com>\r\n")),
-            text_paragraph("-- \nRob <r@example.com>")
+            text_of(signature().with_text("\r\n-- \r\na\tb\r\n")),
+            "-- \na       b"
         );
-        let plain = Signature::from_text("Rob\n<r@example.com>\n").unwrap();
-        assert!(
-            plain.html.contains("Rob<br>\n&lt;r@example.com&gt;"),
-            "{plain:?}"
-        );
-        assert_eq!(last(plain), text_paragraph("Rob\n<r@example.com>"));
+        assert_eq!(text_of(signature().with_text(" \n")), "Rob\nExample");
+        assert_eq!(text_of(Signature::from_text(ART).unwrap()), ART);
         assert_eq!(Signature::from_text(" \n"), None);
         assert_eq!(Signature::from_html("<p></p>"), None);
+    }
+
+    /// Its layout is lost if anything reads it as text to be wrapped.
+    const ART: &str = "  /\\_/\\    Rob <r@example.com>\n ( o.o )   *Example* & Sons\n\n    ------------------------------------------------------------------------------------ end";
+
+    fn plain_text(body: &Body) -> String {
+        body.to_plain_text(|document| {
+            let mut output = Vec::new();
+            tdoc::formatter::Formatter::new_ascii(&mut output).write_document(document)?;
+            Ok(String::from_utf8(output)?)
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn a_signature_that_is_only_text_is_preformatted_in_html() {
+        let mut body = Body::default();
+        body.offer_signature(Signature::from_text(ART));
+        let html = body.to_html().unwrap();
+        let expected = format!("<pre style=\"{TEXT_STYLE}\">{}</pre></div>", escape(ART));
+        assert!(html.contains(&expected), "{html}");
+        assert_eq!(
+            body.to_text_document().paragraphs.last(),
+            Some(&text_paragraph(ART))
+        );
+    }
+
+    #[test]
+    fn a_draft_keeps_the_text_of_the_signature() {
+        let stored = |signature: &Signature| {
+            let mut body = Body::default();
+            body.offer_signature(Some(signature.clone()));
+            let page = body.to_draft_html().unwrap().replace('\n', "\r\n");
+            Body::from_draft_html(&page).unwrap()
+        };
+        // Even if the account has another one by now.
+        let mut draft = stored(&Signature::from_text(ART).unwrap());
+        draft.allow_signature(Some(signature()));
+        assert_eq!(plain_text(&draft).trim_matches('\n'), ART);
+
+        let both = signature().with_text(ART);
+        let mut draft = stored(&both);
+        assert_eq!(plain_text(&draft).trim_matches('\n'), "Rob\nExample");
+        draft.allow_signature(Some(both));
+        assert_eq!(plain_text(&draft).trim_matches('\n'), ART);
+    }
+
+    #[test]
+    fn the_signature_is_found_in_a_draft_that_is_only_text() {
+        let parse = |text: &str| markdown::parse(Cursor::new(text)).unwrap().paragraphs;
+        let read = |text: &str| Body::from_draft_text(text, Signature::from_text(ART), parse);
+        let text = format!("Hello\n\n{ART}\n\nBelow\n");
+        let body = read(&text);
+        assert_eq!(plain_text(&body), text);
+        let markdown = body.to_markdown().unwrap();
+        assert_eq!(markdown, "Hello\n\n<!-- signature -->\n\nBelow\n");
+
+        let quoted = format!("Hello\n\n{}\n", ART.replace("  /", ">   /"));
+        assert!(!read(&quoted).document.paragraphs.iter().any(is_signature));
     }
 
     #[test]

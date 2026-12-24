@@ -524,16 +524,24 @@ fn accounts_from_config(config: Option<Config>) -> Result<Option<Accounts>> {
     let mut problems = Vec::new();
     for (idx, entry) in config.accounts.into_iter().flatten().enumerate() {
         let label = account_label(&entry, idx);
-        let signature = entry.signature.clone();
+        let signature_files = (entry.signature.clone(), entry.signature_text.clone());
         match build_account_from_config(entry, idx) {
             Ok(mut account) => {
+                let (signature, text) = signature_files;
                 // Mail can be sent without one.
-                match signature.as_deref().map(load_signature).transpose() {
-                    Ok(signature) => account.signature = signature.flatten(),
-                    Err(err) => problems.push(format!(
-                        "The signature of account '{label}' cannot be used: {err:#}."
-                    )),
-                }
+                let mut read = |path: Option<String>| {
+                    let content = read_signature(&path?);
+                    content
+                        .map_err(|err| {
+                            problems.push(format!(
+                                "The signature of account '{label}' cannot be used: {err:#}."
+                            ));
+                        })
+                        .ok()
+                };
+                let is_html = signature.as_deref().is_some_and(is_html_file);
+                account.signature =
+                    build_signature(read(signature), is_html, read(text).as_deref());
                 first_usable.get_or_insert(idx);
                 accounts.push(account);
             }
@@ -566,20 +574,36 @@ fn accounts_from_config(config: Option<Config>) -> Result<Option<Accounts>> {
     }))
 }
 
-/// Read the file with a signature: HTML if it is called that, and text
-/// otherwise.  An empty one is no signature.
-fn load_signature(path: &str) -> Result<Option<Signature>> {
+fn read_signature(path: &str) -> Result<String> {
     let path = expand_home(path);
-    let content =
-        fs::read_to_string(&path).with_context(|| format!("unable to read {}", path.display()))?;
-    let is_html = path.extension().is_some_and(|extension| {
+    fs::read_to_string(&path).with_context(|| format!("unable to read {}", path.display()))
+}
+
+fn is_html_file(path: &str) -> bool {
+    let extension = std::path::Path::new(path).extension();
+    extension.is_some_and(|extension| {
         extension.eq_ignore_ascii_case("html") || extension.eq_ignore_ascii_case("htm")
-    });
-    Ok(if is_html {
+    })
+}
+
+/// The signature from the content of its files.  `text` is used for the plain
+/// text of a message, and for all of it if there is nothing else.
+fn build_signature(
+    content: Option<String>,
+    is_html: bool,
+    text: Option<&str>,
+) -> Option<Signature> {
+    let content = content.unwrap_or_default();
+    let text = text.unwrap_or_default();
+    let signature = if is_html {
         Signature::from_html(&content)
     } else {
         Signature::from_text(&content)
-    })
+    };
+    match signature {
+        Some(signature) => Some(signature.with_text(text)),
+        None => Signature::from_text(text),
+    }
 }
 
 fn build_account_from_config(mut config: AccountConfig, index: usize) -> Result<AccountDescriptor> {
@@ -1295,6 +1319,9 @@ struct AccountConfig {
     display_name: Option<String>,
     /// A file with the signature, in HTML or plain text.
     signature: Option<String>,
+    /// A file with the signature for the plain text of a message.  The HTML has
+    /// it as well if there is no other one.
+    signature_text: Option<String>,
     /// Which backend serves the account.  `type` is accepted as well: both
     /// spellings have been documented, and a configuration that names the older
     /// one would otherwise fail to parse at all.
@@ -1345,6 +1372,7 @@ impl std::fmt::Debug for AccountConfig {
             .field("name", &self.name)
             .field("display_name", &self.display_name)
             .field("signature", &self.signature)
+            .field("signature_text", &self.signature_text)
             .field("backend", &self.backend)
             .field("email", &self.email)
             .field("password", &self.password.as_ref().map(|_| "***"))
@@ -1485,6 +1513,35 @@ mod tests {
             Signature::from_html("<b>Rob</b>")
         );
         assert!(accounts.problems.is_empty());
+    }
+
+    #[test]
+    fn a_signature_can_have_a_text_of_its_own() {
+        let folder = tempfile::tempdir().unwrap();
+        let load = |settings: &[(&str, &str)]| {
+            let mut config = "[[accounts]]\nbackend = \"demo\"\n".to_string();
+            for (name, file) in settings {
+                let path = folder.path().join(file);
+                config.push_str(&format!("{name} = {:?}\n", path.to_str().unwrap()));
+            }
+            let accounts = accounts_from_config(Some(parse_config(&config).unwrap()));
+            let mut accounts = accounts.unwrap().unwrap();
+            (accounts.accounts.remove(0).signature, accounts.problems)
+        };
+        fs::write(folder.path().join("a.html"), "<b>Rob</b>").unwrap();
+        fs::write(folder.path().join("a.txt"), "  Rob  |  R").unwrap();
+        let html = Signature::from_html("<b>Rob</b>").unwrap();
+        let text = Signature::from_text("  Rob  |  R");
+
+        let (both, problems) = load(&[("signature", "a.html"), ("signature_text", "a.txt")]);
+        assert_eq!(both, Some(html.with_text("  Rob  |  R")));
+        assert!(problems.is_empty());
+        assert_eq!(load(&[("signature_text", "a.txt")]).0, text);
+        assert_eq!(load(&[("signature", "a.txt")]).0, text);
+
+        let (rest, problems) = load(&[("signature", "no.html"), ("signature_text", "a.txt")]);
+        assert_eq!(rest, text);
+        assert_eq!(problems.len(), 1, "{problems:?}");
     }
 
     use crate::model::MailboxKind;

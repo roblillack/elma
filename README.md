@@ -452,9 +452,21 @@ quote, or split it to answer in between. Scripts, comments and the like are
 removed, and images that are a part of the original message are replaced by their
 description.
 
-**Signature.** Set `signature` in an account to a file with your signature: HTML
-if its name ends in `.html` or `.htm`, plain text otherwise. Without one, a JMAP
-account uses the signature stored on the server. In the editor, the line
+**Signature.** An account can have a signature in HTML, in plain text, or both:
+
+```toml
+signature = "~/.elma/signature.html"
+signature_text = "~/.elma/signature.txt"
+```
+
+The plain text version of a message gets the text exactly as it is in the file,
+spaces and long lines included. Without a `signature_text`, it is derived from
+the HTML. With only a text, the HTML version of the message shows that text in a
+monospaced font. `signature` can also name a text file, which is any that doesn't
+end in `.html` or `.htm`.
+
+If neither is set, a JMAP account uses the signature stored on the server. In the
+editor, the line
 
 ```markdown
 <!-- signature -->

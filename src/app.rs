@@ -1596,7 +1596,12 @@ impl ComposeState {
 
     /// The plain text that goes out with the message as it stands.
     fn serialize_body_plain(&self) -> Result<String> {
-        document_to_plain_text(&self.body.to_text_document(), self.plain_text_width())
+        self.body_as_plain_text(self.plain_text_width())
+    }
+
+    fn body_as_plain_text(&self, width: usize) -> Result<String> {
+        self.body
+            .to_plain_text(|document| document_to_plain_text(document, width))
     }
 
     fn plain_text_width(&self) -> usize {
@@ -1855,10 +1860,9 @@ impl ComposeState {
     /// the real failure when the message is actually sent.
     fn assign_body(&mut self, body: Body) {
         self.body = body;
-        let text = self.body.to_text_document();
-        self.body_plain = document_to_plain_text(&text, PLAIN_TEXT_WIDTH).ok();
-        self.body_plain_only = document_to_plain_text(&text, PLAIN_TEXT_ONLY_WIDTH).ok();
-        self.body_text = text;
+        self.body_plain = self.body_as_plain_text(PLAIN_TEXT_WIDTH).ok();
+        self.body_plain_only = self.body_as_plain_text(PLAIN_TEXT_ONLY_WIDTH).ok();
+        self.body_text = self.body.to_text_document();
         self.body_html_bytes = self.serialize_body_html().map_or(0, |text| text.len());
     }
 
@@ -2040,13 +2044,18 @@ fn body_sections(content: &MessageContent) -> Vec<BodySection> {
 }
 
 /// The body of a stored draft, for writing on.
-fn body_from_draft(content: &MessageContent) -> Body {
+fn body_from_draft(content: &MessageContent, signature: Option<Signature>) -> Body {
     let sections = body_sections(content);
-    if let [section] = sections.as_slice()
-        && section.document.is_some()
-        && let Ok(body) = Body::from_draft_html(&section.source)
-    {
-        return body;
+    if let [section] = sections.as_slice() {
+        if section.document.is_none() && !section.is_calendar {
+            return Body::from_draft_text(&section.source, signature, draft_paragraphs);
+        }
+        if section.document.is_some()
+            && let Ok(mut body) = Body::from_draft_html(&section.source)
+        {
+            body.allow_signature(signature);
+            return body;
+        }
     }
     Body::new(document_from_sections(sections, draft_paragraphs))
 }
@@ -7316,7 +7325,7 @@ impl App {
             content.cc.join(", "),
             content.bcc.join(", "),
             message.subject.clone(),
-            body_from_draft(content),
+            body_from_draft(content, self.signature()),
         );
         compose.thread = Thread {
             in_reply_to: content.in_reply_to.clone(),
