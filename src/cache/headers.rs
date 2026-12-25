@@ -20,7 +20,7 @@ use std::{
 /// The layout of the tables and of what is in them.  Has to change with either,
 /// and whenever headers are read differently.  A cache with another one is
 /// thrown away, so there is nothing to migrate.
-const FORMAT: &str = "3";
+const FORMAT: &str = "4";
 
 /// Memory for pages.  Everything is read once and then only written to.
 const MEMORY: usize = 8 * 1024 * 1024;

@@ -5587,14 +5587,14 @@ fn build_message_from_attrs(
 impl Summary {
     /// Add what a response says about the message.
     fn read(&mut self, attrs: &[AttributeValue<'_>]) {
+        if let Some(labels) = gmail_labels(attrs) {
+            self.labels = Some(labels);
+        }
         for attr in attrs {
             match attr {
                 AttributeValue::Uid(uid) => self.uid = Some(*uid),
                 AttributeValue::Flags(flags) => {
                     self.flags = Some(Flags::from_names(flags.iter().map(|flag| flag.as_ref())));
-                }
-                AttributeValue::GmailLabels(labels) => {
-                    self.labels = Some(labels.iter().map(|label| label.to_string()).collect());
                 }
                 AttributeValue::InternalDate(date) => {
                     self.arrived = parse_internal_date(date).map(OffsetDateTime::unix_timestamp);
@@ -8875,7 +8875,7 @@ mod tests {
             account.folders = FAMILY_LABEL;
             account.label(3, "Family");
             account.label(4, r#""\\Important""#);
-            account.label(240, "Family Work");
+            account.label(240, r#"Family "Entw&APw-rfe""#);
             account.label(241, r#""\\Important" "\\Starred""#);
         }
         server
@@ -8889,12 +8889,13 @@ mod tests {
         for stored in state.messages.values() {
             let uid = stored.uid;
             let labels = account.labels.get(&uid).copied().unwrap_or_default();
-            let mut labels: Vec<_> = labels.split_whitespace().collect();
+            let labels = labels.split_whitespace();
+            let mut labels: Vec<_> = labels
+                .map(|it| decode_mailbox_name(&unescape(it.trim_matches('"'))))
+                .collect();
             labels.sort_unstable();
-            let mut shown: Vec<_> = stored.message.labels.iter().collect();
+            let mut shown = stored.message.labels.clone();
             shown.sort_unstable();
-            let shown: Vec<_> = shown.iter().map(|it| it.replace('"', "")).collect();
-            let labels: Vec<_> = labels.iter().map(|it| it.replace('"', "")).collect();
             assert_eq!(shown, labels, "{uid}");
             let is_important = labels.iter().any(|it| it.ends_with("Important"));
             assert_eq!(stored.message.important, is_important, "{uid}");
