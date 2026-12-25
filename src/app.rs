@@ -8,7 +8,8 @@
 use crate::action_bar::Flash;
 use crate::action_menu::{ActionItem, ActionMenu, MenuCommand, Trigger};
 use crate::backend::{
-    ActionStatus, BackendEvent, MailBackend, NotStored, OutgoingAttachment, OutgoingMessage,
+    ActionStatus, BackendEvent, FoundMessages, MailBackend, NotStored, OutgoingAttachment,
+    OutgoingMessage,
 };
 use crate::browser_page;
 use crate::calendar::{self, Invitation};
@@ -150,6 +151,24 @@ fn last_loaded_index(messages: &[Message]) -> Option<usize> {
         .find_map(|(idx, msg)| (!msg.is_placeholder()).then_some(idx))
 }
 
+/// Whether these are the same message, going by its `Message-ID` if they are
+/// from different folders.
+fn is_same_message(a: &Message, b: &Message) -> bool {
+    a.id == b.id || a.thread.id.is_some() && a.thread.id == b.thread.id
+}
+
+/// Mark `to` the way `from` is, leaving alone what is scheduled for either.
+fn copy_flags(from: &Message, to: &mut Message) {
+    let is_settled = |status| matches!(status, MessageStatus::New | MessageStatus::Read);
+    if is_settled(from.status) && is_settled(to.status) {
+        to.status = from.status;
+    }
+    to.starred = from.starred;
+    to.important = from.important;
+    to.answered = from.answered;
+    to.forwarded = from.forwarded;
+}
+
 /// Take the backend's latest word on a message the list already shows.
 ///
 /// Two things stay as the list has them: a status the user scheduled locally
@@ -284,11 +303,11 @@ struct CommitBatchState {
     /// The ids of the whole list, in order, from before they were removed: what
     /// tells where they belong.
     order: Vec<MessageId>,
-    /// The mailbox the batch was committed in, and which load of it
-    /// ([`AccountState::mailbox_generation`]).  A failure is only folded back
-    /// into the list if that list is still the one on screen.
-    mailbox: MailboxKind,
-    mailbox_generation: u64,
+    /// What the list was called that the batch was committed in, and which one
+    /// it was ([`MailboxState::generation`]).  A failure is only folded back
+    /// into the list if that list is still there.
+    listing: String,
+    generation: u64,
 }
 
 impl CommitBatchState {
@@ -296,8 +315,8 @@ impl CommitBatchState {
     fn new(
         actions: Vec<Action>,
         receiver: Receiver<ActionStatus>,
-        mailbox: MailboxKind,
-        mailbox_generation: u64,
+        listing: String,
+        generation: u64,
     ) -> Self {
         Self {
             actions,
@@ -308,20 +327,20 @@ impl CommitBatchState {
             immediate: false,
             removed_messages: Vec::new(),
             order: Vec::new(),
-            mailbox,
-            mailbox_generation,
+            listing,
+            generation,
         }
     }
 
     fn new_immediate(
         actions: Vec<Action>,
         receiver: Receiver<ActionStatus>,
-        mailbox: MailboxKind,
-        mailbox_generation: u64,
+        listing: String,
+        generation: u64,
     ) -> Self {
         Self {
             immediate: true,
-            ..Self::new(actions, receiver, mailbox, mailbox_generation)
+            ..Self::new(actions, receiver, listing, generation)
         }
     }
 
@@ -495,6 +514,93 @@ struct SearchState {
     input: TextFieldState,
     focused: bool,
     pre_search_selected: Option<MessageId>,
+    scope: SearchScope,
+    /// The last search of the open folder on the server.
+    server: Option<ServerSearch>,
+}
+
+impl SearchState {
+    /// The search on the server that belongs to the query as it is now, and is
+    /// to be shown.
+    fn current_server_search(&self) -> Option<&ServerSearch> {
+        self.server.as_ref().filter(|server| {
+            self.scope == SearchScope::Folder && server.query == self.input.value.trim()
+        })
+    }
+
+    #[cfg(any(test, feature = "recorder"))]
+    fn is_running(&self) -> bool {
+        self.server
+            .as_ref()
+            .is_some_and(|server| matches!(server.progress, ServerSearchProgress::Running { .. }))
+    }
+}
+
+/// What a search goes through.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SearchScope {
+    /// What the list has loaded of the open folder.
+    #[default]
+    Loaded,
+    /// All of the open folder, on the server.
+    Folder,
+    /// All folders, on the server.  The list shows [`SearchResults`] then.
+    Everywhere,
+}
+
+/// The results of a search in all folders, listed in place of the open one.
+struct SearchResults {
+    query: String,
+    /// The list of the open folder, which is kept up to date in the meantime.
+    folder: MailboxState,
+    /// Where each of the messages is.
+    locations: HashMap<MessageId, MailboxKind>,
+    /// How many matches there are on the server, listed or not.
+    total: usize,
+    /// The message to select once they are there.
+    reselect: Option<MessageId>,
+    progress: ResultsProgress,
+}
+
+enum ResultsProgress {
+    Running {
+        receiver: Receiver<Result<FoundMessages, String>>,
+        started: Instant,
+    },
+    Done,
+    Failed(String),
+}
+
+struct ServerSearch {
+    query: String,
+    progress: ServerSearchProgress,
+}
+
+enum ServerSearchProgress {
+    Running {
+        receiver: Receiver<Result<Vec<MessageId>, String>>,
+        started: Instant,
+    },
+    Done {
+        found: HashSet<MessageId>,
+        /// Those that are not in the list yet.
+        missing: HashSet<MessageId>,
+    },
+    Failed(String),
+}
+
+/// Where the messages come from that the list shows during a search.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SearchSource<'a> {
+    /// What is loaded, by sender, recipients and subject.
+    Loaded,
+    /// The same, until the server answers, or nothing yet if it is looking in
+    /// all folders.
+    Waiting(std::time::Duration),
+    Server,
+    /// What there was while waiting, as the server did not search, for this
+    /// reason.
+    Failed(&'a str),
 }
 
 /// Said when a key needs threads to be shown.
@@ -568,10 +674,11 @@ pub struct AccountState {
     /// Said once in the status line, when the mailbox has loaded.
     notice: Option<String>,
     current_mailbox: MailboxKind,
-    /// Bumped by every mailbox load, so work started against one list can
-    /// tell whether that list is still the one on screen.
+    /// The last [`MailboxState::generation`] given out.
     mailbox_generation: u64,
     search: Option<SearchState>,
+    /// What the list shows in place of the open folder, if it does.
+    results: Option<SearchResults>,
 }
 
 /// A label on its way into existence, to be added to `message_id`.
@@ -616,6 +723,22 @@ enum NavigationTarget {
     Account(usize),
     /// The mailbox that is open, loaded again.
     Refresh,
+    /// The results of a search in all folders.
+    SearchResults,
+    /// From there back to the open folder, with what the filter leaves of it.
+    FilteredFolder,
+    /// The same, with all of it.
+    WholeFolder,
+}
+
+impl NavigationTarget {
+    /// Whether the open folder stays as it is, listed or not.
+    fn keeps_folder(self) -> bool {
+        matches!(
+            self,
+            Self::SearchResults | Self::FilteredFolder | Self::WholeFolder
+        )
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -973,6 +1096,30 @@ struct MailboxState {
     /// the recovery that follows only overwrites a status line this put there,
     /// and not whatever the user has done since.
     sync_trouble: bool,
+    /// Different for every list, so that work started against one can tell
+    /// whether it is still there.
+    generation: u64,
+}
+
+impl MailboxState {
+    /// An empty list that nothing happens in.
+    fn new() -> Self {
+        let (_sender, events) = std::sync::mpsc::channel();
+        Self {
+            messages: Vec::new(),
+            rows: None,
+            threads: Vec::new(),
+            fold_all: false,
+            fold_exceptions: HashSet::new(),
+            selected: None,
+            events,
+            event_count: 0,
+            status_line: None,
+            scroll_top: 0,
+            sync_trouble: false,
+            generation: 0,
+        }
+    }
 }
 
 impl MessageViewState {
@@ -3166,24 +3313,11 @@ impl App {
             .map(|descriptor| {
                 // Replaced by the loader's channel once the mailbox is up; until
                 // then a disconnected receiver just yields no events.
-                let (_tx, placeholder_rx) = std::sync::mpsc::channel();
                 AccountState {
                     name: descriptor.name,
                     backend: descriptor.backend,
                     signature: descriptor.signature,
-                    mailbox: MailboxState {
-                        messages: Vec::new(),
-                        rows: None,
-                        threads: Vec::new(),
-                        fold_all: false,
-                        fold_exceptions: HashSet::new(),
-                        selected: None,
-                        events: placeholder_rx,
-                        sync_trouble: false,
-                        event_count: 0,
-                        status_line: None,
-                        scroll_top: 0,
-                    },
+                    mailbox: MailboxState::new(),
                     message_view: None,
                     commit_batches: VecDeque::new(),
                     commit_progress: None,
@@ -3201,6 +3335,7 @@ impl App {
                     current_mailbox: MailboxKind::Inbox,
                     mailbox_generation: 0,
                     search: None,
+                    results: None,
                 }
             })
             .collect::<Vec<_>>();
@@ -3689,7 +3824,24 @@ impl App {
     }
 
     /// Done typing a query, if one was being typed.
+    ///
+    /// Only `Enter` has all folders searched: that would replace the list, and
+    /// what is about to happen is meant for the one on screen.
     fn leave_search_field(&mut self) -> Result<()> {
+        let account = self.current_account_mut();
+        if let Some(search) = account.search.as_mut().filter(|search| search.focused) {
+            if let Some(results) = &account.results {
+                search.input = TextFieldState::default();
+                for ch in results.query.chars() {
+                    search.input.insert(ch);
+                }
+                search.focused = false;
+                return Ok(());
+            }
+            if search.scope == SearchScope::Everywhere {
+                search.scope = SearchScope::Loaded;
+            }
+        }
         if self.search.as_ref().is_some_and(|search| search.focused) {
             self.handle_search_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))?;
         }
@@ -3814,7 +3966,11 @@ impl App {
         thread::spawn(move || {
             let _ = sender.send(backend.list_folders().map_err(|err| format!("{err:#}")));
         });
-        self.folder_picker = Some(FolderPicker::new(purpose, self.current_mailbox, receiver));
+        let current = match purpose {
+            FolderPurpose::Open => self.current_mailbox,
+            FolderPurpose::Move | FolderPurpose::Label(_) => self.target_folder(),
+        };
+        self.folder_picker = Some(FolderPicker::new(purpose, current, receiver));
         let what = match purpose {
             FolderPurpose::Open => "Go to folder",
             FolderPurpose::Move => "Move to folder",
@@ -4020,20 +4176,21 @@ impl App {
 
         if is_listed {
             // What is scheduled already does not need to be offered.
+            let folder = self.folder_of(message.id);
             let coming_back = status == MessageStatus::PendingInbox;
-            match self.current_mailbox {
+            match folder {
                 MailboxKind::Archive if coming_back => {}
                 MailboxKind::Archive => add(KeyCode::Char('y'), back),
                 _ if status == MessageStatus::Archived => {}
                 _ => add(KeyCode::Char('y'), "Archive"),
             }
-            match self.current_mailbox {
+            match folder {
                 MailboxKind::Trash if coming_back => {}
                 MailboxKind::Trash => add(KeyCode::Char('d'), back),
                 _ if status == MessageStatus::Deleted => {}
                 _ => add(KeyCode::Char('d'), "Delete"),
             }
-            match self.current_mailbox {
+            match folder {
                 MailboxKind::Spam if coming_back => {}
                 MailboxKind::Spam => add(KeyCode::Char('!'), "Not spam"),
                 _ if status == MessageStatus::Spam => add(KeyCode::Char('!'), "Not spam"),
@@ -4063,13 +4220,13 @@ impl App {
             };
             let is_unread =
                 |index: &usize| self.mailbox.messages[*index].status == MessageStatus::New;
-            let archive = match self.current_mailbox {
-                MailboxKind::Archive => "Move the thread back to the Inbox",
-                _ => "Archive the thread",
+            let archive = match self.is_thread_in(&thread, MailboxKind::Archive) {
+                true => "Move the thread back to the Inbox",
+                false => "Archive the thread",
             };
-            let delete = match self.current_mailbox {
-                MailboxKind::Trash => "Move the thread back to the Inbox",
-                _ => "Delete the thread",
+            let delete = match self.is_thread_in(&thread, MailboxKind::Trash) {
+                true => "Move the thread back to the Inbox",
+                false => "Delete the thread",
             };
             let undo = if thread.iter().any(is_scheduled) {
                 "Take back what is scheduled for the thread"
@@ -4275,42 +4432,21 @@ impl App {
                 self.pending_navigation = None;
                 self.execute_navigation(pending.target)?;
                 if queued > 0 {
-                    let message = match pending.target {
-                        NavigationTarget::Mailbox(kind) => {
-                            format!("Queued {queued} actions; opened {kind}.")
-                        }
-                        NavigationTarget::Account(_) => {
-                            format!("Queued {queued} actions; switched to {}.", self.name)
-                        }
-                        NavigationTarget::Refresh => {
-                            format!("Queued {queued} actions; refreshing.")
-                        }
-                    };
-                    self.mailbox.status_line = Some(message);
+                    let outcome = self.navigation_outcome(pending.target);
+                    self.mailbox.status_line = Some(format!("Queued {queued} actions; {outcome}."));
                 }
                 Ok(true)
             }
             KeyCode::Char('n' | 'N') if !is_modified_char(&key) => {
                 let target = pending.target;
-                let discarded = self.discard_scheduled_actions()?;
+                let discarded = self.discard_scheduled_actions(target)?;
                 self.pending_navigation = None;
                 self.execute_navigation(target)?;
                 if discarded > 0 {
-                    let message = match target {
-                        NavigationTarget::Mailbox(kind) => {
-                            format!("Discarded {discarded} scheduled actions; opened {kind}.")
-                        }
-                        NavigationTarget::Account(_) => {
-                            format!(
-                                "Discarded {discarded} scheduled actions; switched to {}.",
-                                self.name
-                            )
-                        }
-                        NavigationTarget::Refresh => {
-                            format!("Discarded {discarded} scheduled actions; refreshing.")
-                        }
-                    };
-                    self.mailbox.status_line = Some(message);
+                    let outcome = self.navigation_outcome(target);
+                    self.mailbox.status_line = Some(format!(
+                        "Discarded {discarded} scheduled actions; {outcome}."
+                    ));
                 }
                 Ok(true)
             }
@@ -4319,6 +4455,19 @@ impl App {
                     .status_line
                     .get_or_insert_with(|| "Press y/n or Esc.".to_string());
                 Ok(true)
+            }
+        }
+    }
+
+    /// What to say once `target` is on screen.
+    fn navigation_outcome(&self, target: NavigationTarget) -> String {
+        match target {
+            NavigationTarget::Mailbox(kind) => format!("opened {kind}"),
+            NavigationTarget::Account(_) => format!("switched to {}", self.name),
+            NavigationTarget::Refresh => "refreshing".to_string(),
+            NavigationTarget::SearchResults => "searching all folders".to_string(),
+            NavigationTarget::FilteredFolder | NavigationTarget::WholeFolder => {
+                format!("back in {}", self.current_mailbox)
             }
         }
     }
@@ -4341,6 +4490,22 @@ impl App {
             NavigationTarget::Mailbox(kind) => self.switch_mailbox(kind),
             NavigationTarget::Account(index) => self.switch_account(index),
             NavigationTarget::Refresh => self.refresh_mailbox(),
+            NavigationTarget::SearchResults => {
+                self.begin_search_everywhere(None);
+                Ok(())
+            }
+            NavigationTarget::FilteredFolder => {
+                self.leave_results();
+                if let Some(search) = self.search.as_mut() {
+                    search.scope = SearchScope::Loaded;
+                }
+                self.rearrange();
+                Ok(())
+            }
+            NavigationTarget::WholeFolder => {
+                self.close_search();
+                Ok(())
+            }
         }
     }
 
@@ -4428,7 +4593,9 @@ impl App {
                 account.mailbox.fold_exceptions.clear();
             }
             account.current_mailbox = target;
+            account.results = None;
             account.mailbox_generation += 1;
+            account.mailbox.generation = account.mailbox_generation;
             account.mailbox.messages.clear();
             account.mailbox.rows = None;
             account.mailbox.threads.clear();
@@ -4446,10 +4613,17 @@ impl App {
 
     fn switch_mailbox(&mut self, target: MailboxKind) -> Result<()> {
         if target == self.current_mailbox {
+            let was_elsewhere = self.results.is_some();
+            if was_elsewhere {
+                self.close_search();
+            }
             if self.mailbox_load_failed() {
                 return self.refresh_mailbox();
             }
-            self.mailbox.status_line = Some(format!("Already viewing {target}."));
+            self.mailbox.status_line = Some(match was_elsewhere {
+                true => format!("Back in {target}."),
+                false => format!("Already viewing {target}."),
+            });
             return Ok(());
         }
 
@@ -4462,8 +4636,15 @@ impl App {
             .is_some_and(|loading| matches!(loading.phase, LoadPhase::Failed(_)))
     }
 
-    /// Load the open mailbox again, whether or not it loaded the last time.
+    /// Load the open mailbox again, whether or not it loaded the last time, or
+    /// search again if that is what the list shows.
     fn refresh_mailbox(&mut self) -> Result<()> {
+        if let Some(results) = &self.results {
+            if !matches!(results.progress, ResultsProgress::Running { .. }) {
+                self.begin_search_everywhere(self.selected_message_id());
+            }
+            return Ok(());
+        }
         // It is being loaded as it is.
         if self.mailbox_loader.is_some() {
             return Ok(());
@@ -4496,7 +4677,8 @@ impl App {
         self.sync_message_view_state();
         let name = self.name.clone();
         let mailbox = self.current_mailbox;
-        self.mailbox.status_line = Some(format!("Switched to {name} ({mailbox})."));
+        let listing = self.listing();
+        self.mailbox.status_line = Some(format!("Switched to {name} ({listing})."));
 
         // An account whose startup load failed would otherwise stay empty for
         // the rest of the session; arriving on it is the natural cue to retry.
@@ -4507,14 +4689,23 @@ impl App {
         Ok(())
     }
 
-    fn discard_scheduled_actions(&mut self) -> Result<usize> {
+    fn discard_scheduled_actions(&mut self, target: NavigationTarget) -> Result<usize> {
         let count = self.scheduled_actions.len();
         if count == 0 {
             return Ok(0);
         }
 
-        self.scheduled_actions.clear();
-        self.reload_current_mailbox()?;
+        let actions = std::mem::take(&mut self.scheduled_actions);
+        if target.keeps_folder() || self.results.is_some() {
+            for action in actions {
+                let mut messages = self.mailbox.messages.iter_mut();
+                if let Some(message) = messages.find(|it| it.id == action.message_id) {
+                    message.status = action.original_status.unwrap_or(MessageStatus::Read);
+                }
+            }
+        } else {
+            self.reload_current_mailbox()?;
+        }
         Ok(count)
     }
 
@@ -4593,6 +4784,7 @@ impl App {
         }
 
         let action = Action::new(ActionType::MarkAsRead, message_id);
+        self.show_in_folder(&action);
         let _ = self.submit_immediate_actions(vec![action]);
     }
 
@@ -4620,6 +4812,8 @@ impl App {
         // right before switching accounts settles in the account it was made
         // in, instead of waiting for the user to come back to it.
         for index in 0..self.accounts.len() {
+            self.with_account(index, Self::poll_server_search);
+            self.with_account(index, Self::poll_search_everywhere);
             self.with_account(index, |app| app.poll_commit_updates());
             let is_shown = index == self.active_account;
             self.with_account(index, |app| app.poll_label_creation(is_shown));
@@ -4646,12 +4840,63 @@ impl App {
         }
     }
 
+    /// Run `f` with the open folder as the list, in case that shows the results
+    /// of a search instead.
+    fn with_folder<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let Some(mut results) = self.results.take() else {
+            return f(self);
+        };
+        std::mem::swap(&mut self.mailbox, &mut results.folder);
+        let search = self.search.take();
+        let view = self.message_view.take();
+        let thread = std::mem::take(&mut self.open_thread);
+        let answer = f(self);
+        self.open_thread = thread;
+        self.message_view = view;
+        self.search = search;
+        std::mem::swap(&mut self.mailbox, &mut results.folder);
+        self.results = Some(results);
+        answer
+    }
+
     /// Merge the events waiting for the account currently selected.
+    ///
+    /// They are about the open folder.  The results of a search are what the
+    /// server found at the time, and only take over how messages are marked.
+    fn drain_backend_events(&mut self) {
+        let Some(results) = &self.results else {
+            self.merge_backend_events();
+            return;
+        };
+        let had_trouble = results.folder.sync_trouble;
+        let (changed, trouble) = self.with_folder(|app| {
+            let changed = app.merge_backend_events();
+            let has_changed = app.mailbox.sync_trouble != had_trouble;
+            let status = app.mailbox.status_line.clone().filter(|_| has_changed);
+            (changed, status)
+        });
+        if trouble.is_some() {
+            self.mailbox.status_line = trouble;
+        }
+        if changed.is_empty() {
+            return;
+        }
+        for message in &mut self.mailbox.messages {
+            if let Some(update) = changed.iter().find(|it| is_same_message(it, message)) {
+                copy_flags(update, message);
+            }
+        }
+        self.sync_message_view_state();
+    }
+
+    /// Merge the events waiting for the open folder, which is the list, and
+    /// answer with the messages whose flags have changed.
     ///
     /// Written against the active account throughout -- `mailbox_mut`,
     /// `message_view`, the search filter -- so `with_account` is what aims it
     /// at a background one.
-    fn drain_backend_events(&mut self) {
+    fn merge_backend_events(&mut self) -> Vec<Message> {
+        let mut changed = Vec::new();
         let mut refresh = false;
         let current_id = self
             .current_account()
@@ -4704,6 +4949,7 @@ impl App {
                         mailbox.messages.iter_mut().find(|msg| msg.id == message.id)
                     {
                         merge_backend_update(existing, message);
+                        changed.push(existing.clone());
                         mailbox.event_count += 1;
                         refresh = true;
                     }
@@ -4748,6 +4994,7 @@ impl App {
                 progress.completed = loaded;
             }
         }
+        changed
     }
 
     /// Drain loader updates for every account, not just the visible one.
@@ -4759,7 +5006,9 @@ impl App {
             if self.accounts[index].mailbox_loader.is_none() {
                 continue;
             }
-            self.with_account(index, |app| app.poll_active_mailbox_loader());
+            self.with_account(index, |app| {
+                app.with_folder(Self::poll_active_mailbox_loader)
+            });
         }
     }
 
@@ -4994,12 +5243,12 @@ impl App {
                 let message = format!("Commit interrupted ({missing} actions pending).");
                 let total_actions = batch.actions.len();
                 let skip = total_actions.saturating_sub(missing);
-                for action in batch.actions.into_iter().skip(skip) {
+                for action in batch.actions.drain(skip..) {
                     batch.failed.push((action, message.clone()));
                 }
             }
 
-            if batch.mailbox_generation != self.mailbox_generation {
+            if batch.generation != self.mailbox.generation {
                 // The list this batch acted on has been replaced since -- the
                 // user opened another mailbox or reloaded this one.  Folding a
                 // failure back in would put its messages into a list they do
@@ -5010,9 +5259,12 @@ impl App {
                     self.mailbox.status_line = Some(format!(
                         "Failed to apply {} action(s) in {}: {}",
                         batch.failed.len(),
-                        batch.mailbox,
+                        batch.listing,
                         failure_reason(&batch.failed)
                     ));
+                    // Unless it is the folder that the results of a search
+                    // cover, which has to be right when it comes back.
+                    self.with_folder(|app| app.undo_failed(batch));
                 } else if !batch.immediate {
                     self.mailbox.status_line = Some("Actions committed.".to_string());
                 }
@@ -5022,6 +5274,7 @@ impl App {
                 if !batch.failed.is_empty() {
                     for (action, _error) in &batch.failed {
                         self.revert_flag(action);
+                        self.show_in_folder(action);
                     }
                     let summary = format!(
                         "Failed to apply {} action(s): {}",
@@ -5096,6 +5349,27 @@ impl App {
         }
     }
 
+    /// Have the list show that `batch` has failed, without scheduling any of it
+    /// again.
+    fn undo_failed(&mut self, batch: CommitBatchState) {
+        for (action, _) in &batch.failed {
+            self.revert_flag(action);
+        }
+        if batch.generation != self.mailbox.generation {
+            return;
+        }
+        let selected = self.selected_message_id();
+        for mut message in batch.removed_messages {
+            let mut failed = batch.failed.iter().map(|(action, _)| action);
+            if let Some(action) = failed.find(|action| action.message_id == message.id) {
+                message.status = action.original_status.unwrap_or(MessageStatus::Read);
+                reinsert_message(&mut self.mailbox.messages, &batch.order, message);
+            }
+        }
+        resequence_messages(&mut self.mailbox.messages);
+        self.rearrange_keeping(selected);
+    }
+
     /// How many rows the list has.
     pub(crate) fn visible_message_count(&self) -> usize {
         match &self.mailbox.rows {
@@ -5164,6 +5438,67 @@ impl App {
             .map(|s| (s.input.value.as_str(), s.input.cursor, s.focused))
     }
 
+    pub(crate) fn search_scope(&self) -> SearchScope {
+        self.search
+            .as_ref()
+            .map_or_else(SearchScope::default, |search| search.scope)
+    }
+
+    /// What `Tab` has the search go through next.
+    pub(crate) fn next_search_scope(&self) -> SearchScope {
+        match self.search_scope() {
+            SearchScope::Loaded => SearchScope::Folder,
+            SearchScope::Folder if self.backend.searches_everywhere() => SearchScope::Everywhere,
+            SearchScope::Folder | SearchScope::Everywhere => SearchScope::Loaded,
+        }
+    }
+
+    /// What the list is called.
+    fn listing(&self) -> String {
+        match &self.results {
+            Some(results) => format!("Search: {}", results.query),
+            None => self.current_mailbox.to_string(),
+        }
+    }
+
+    /// The folder a listed message is in, which is what decides what its keys
+    /// do.  In the results of a search, that is not the same for all of them.
+    fn folder_of(&self, id: MessageId) -> MailboxKind {
+        self.results
+            .as_ref()
+            .and_then(|results| results.locations.get(&id).copied())
+            .unwrap_or(self.current_mailbox)
+    }
+
+    /// The folder of [`Self::target_message`].
+    fn target_folder(&self) -> MailboxKind {
+        self.target_message()
+            .map_or(self.current_mailbox, |message| self.folder_of(message.id))
+    }
+
+    pub(crate) fn search_source(&self) -> SearchSource<'_> {
+        if let Some(results) = &self.results {
+            return match &results.progress {
+                ResultsProgress::Running { started, .. } => {
+                    SearchSource::Waiting(clock::elapsed(*started))
+                }
+                ResultsProgress::Done => SearchSource::Server,
+                ResultsProgress::Failed(reason) => SearchSource::Failed(reason),
+            };
+        }
+        let search = self.search.as_ref();
+        match search.and_then(SearchState::current_server_search) {
+            None => SearchSource::Loaded,
+            Some(server) => match &server.progress {
+                ServerSearchProgress::Running { started, .. } => {
+                    SearchSource::Waiting(clock::elapsed(*started))
+                }
+                ServerSearchProgress::Done { .. } => SearchSource::Server,
+                ServerSearchProgress::Failed(reason) => SearchSource::Failed(reason),
+            },
+        }
+    }
+
     /// The id of the selected message, read through the rows of the list.
     ///
     /// Only meaningful while the rows still match the messages, so
@@ -5187,9 +5522,7 @@ impl App {
     /// pass the id they read before they did.
     fn rearrange_keeping(&mut self, keep: Option<MessageId>) {
         let ThreadSettings { enabled, order, .. } = self.threads;
-        let matches = self
-            .search_query()
-            .map(|query| compute_filtered_indices(&self.mailbox.messages, query));
+        let matches = self.matching_indices();
 
         let mailbox = &mut self.mailbox;
         let everything: Vec<usize> = (0..mailbox.messages.len()).collect();
@@ -5222,10 +5555,37 @@ impl App {
         self.refresh_open_thread();
     }
 
-    /// What is searched for, once there is something.
+    /// The messages that a search leaves in the list, if there is one.
+    fn matching_indices(&mut self) -> Option<Vec<usize>> {
+        let account = self.current_account_mut();
+        if account.results.is_some() {
+            return None;
+        }
+        let messages = &account.mailbox.messages;
+        if let Some(search) = account.search.as_mut()
+            && search.current_server_search().is_some()
+            && let Some(server) = search.server.as_mut()
+            && let ServerSearchProgress::Done { found, missing } = &mut server.progress
+        {
+            let mut indices = Vec::new();
+            for (index, message) in messages.iter().enumerate() {
+                if !message.is_placeholder() && found.contains(&message.id) {
+                    missing.remove(&message.id);
+                    indices.push(index);
+                }
+            }
+            return Some(indices);
+        }
+        self.search_query()
+            .map(|query| compute_filtered_indices(&self.mailbox.messages, query))
+    }
+
+    /// What the list is searched for, once there is something.  The results of
+    /// a search in all folders are a list of their own.
     fn search_query(&self) -> Option<&str> {
         self.search
             .as_ref()
+            .filter(|_| self.results.is_none())
             .map(|search| search.input.value.as_str())
             .filter(|query| !query.trim().is_empty())
     }
@@ -5386,8 +5746,11 @@ impl App {
 
     /// What there is to say about a message from another folder.
     fn not_listed(&self) -> String {
-        let mailbox = self.current_mailbox;
-        format!("This message is not listed in {mailbox}. It can only be read and answered here.")
+        let place = match self.results {
+            Some(_) => "not among the results".to_string(),
+            None => format!("not listed in {}", self.current_mailbox),
+        };
+        format!("This message is {place}. It can only be read and answered here.")
     }
 
     fn target_message_mut(&mut self) -> Option<&mut Message> {
@@ -5403,22 +5766,22 @@ impl App {
 
     /// What `y`, `d` and `!` do to the open message.
     fn viewer_schedule_actions(&self, message: &Message) -> String {
-        let archive = if self.current_mailbox == MailboxKind::Archive {
+        let folder = self.folder_of(message.id);
+        let archive = if folder == MailboxKind::Archive {
             "Unarchive"
         } else {
             "Archive"
         };
-        let delete = if self.current_mailbox == MailboxKind::Trash {
+        let delete = if folder == MailboxKind::Trash {
             "Undelete"
         } else {
             "Delete"
         };
-        let spam =
-            if self.current_mailbox == MailboxKind::Spam || message.status == MessageStatus::Spam {
-                "NoSpam"
-            } else {
-                "Spam"
-            };
+        let spam = if folder == MailboxKind::Spam || message.status == MessageStatus::Spam {
+            "NoSpam"
+        } else {
+            "Spam"
+        };
         format!("y:{archive} d:{delete} !:{spam} m:Move")
     }
 
@@ -5444,7 +5807,7 @@ impl App {
                 text.push_str(" +/=:Important");
             }
 
-            let current_mailbox = self.current_mailbox;
+            let current_mailbox = self.folder_of(msg.id);
             let in_archive = current_mailbox == MailboxKind::Archive;
             let in_trash = current_mailbox == MailboxKind::Trash;
             let in_spam = current_mailbox == MailboxKind::Spam;
@@ -5601,9 +5964,33 @@ impl App {
             .selected
             .map(|idx| format!("{}", idx + 1))
             .unwrap_or_else(|| "-".to_string());
-        if self.search.is_some() {
+        if let Some(results) = &self.results {
+            let of_all = match results.total {
+                total if total > results.locations.len() => {
+                    format!(
+                        "the latest {} of {total} matches, ",
+                        results.locations.len()
+                    )
+                }
+                _ => String::new(),
+            };
             format!(
-                "{} • {} — {visible} matches of {total} messages, message {selected}/{visible}, {} scheduled",
+                "{} • {} — {of_all}message {selected}/{visible}, {} scheduled",
+                self.name,
+                self.listing(),
+                self.scheduled_actions.len(),
+            )
+        } else if let Some(search) = &self.search {
+            let missing = match search.current_server_search().map(|it| &it.progress) {
+                Some(ServerSearchProgress::Done { missing, .. }) => missing.len(),
+                _ => 0,
+            };
+            let loading = match missing {
+                0 => String::new(),
+                missing => format!(" ({missing} more loading)"),
+            };
+            format!(
+                "{} • {} — {visible} matches{loading} of {total} messages, message {selected}/{visible}, {} scheduled",
                 self.name,
                 self.current_mailbox,
                 self.scheduled_actions.len(),
@@ -5726,6 +6113,9 @@ impl App {
     /// three go through [`Self::begin_mailbox_load_for`].
     pub(crate) fn loading_overlay(&self) -> Option<(&str, MailboxKind, &LoadingState)> {
         let loading = self.loading.as_ref()?;
+        if self.results.is_some() {
+            return None;
+        }
         if self
             .mailbox
             .messages
@@ -5773,14 +6163,229 @@ impl App {
             input: TextFieldState::default(),
             focused: true,
             pre_search_selected,
+            scope: SearchScope::default(),
+            server: None,
         });
     }
 
+    /// Have the list show the open folder again, after the results of a search.
+    fn leave_results(&mut self) {
+        let account = self.current_account_mut();
+        let Some(results) = account.results.take() else {
+            return;
+        };
+        account.mailbox = results.folder;
+        account.mailbox.status_line = None;
+        account.message_view = None;
+        account.message_loader = None;
+        account.open_thread = OpenThread::default();
+    }
+
+    /// End the search, asking first if that takes the user somewhere else.
+    fn request_close_search(&mut self) -> Result<()> {
+        if self.results.is_some() {
+            return self.begin_navigation(NavigationTarget::WholeFolder);
+        }
+        self.close_search();
+        Ok(())
+    }
+
     fn close_search(&mut self) {
+        self.leave_results();
         let pre_search_id = self.search.as_ref().and_then(|s| s.pre_search_selected);
         self.search = None;
         // Restore selection to the pre-search message.
         self.rearrange_keeping(pre_search_id);
+    }
+
+    /// Go from filtering what is loaded to having the server search the open
+    /// folder, from there to all folders if it can do that, and back.
+    ///
+    /// While the query is being typed, the server is only asked on `Enter`.
+    fn change_search_scope(&mut self) -> Result<()> {
+        if self.results.is_some() {
+            return self.begin_navigation(NavigationTarget::FilteredFolder);
+        }
+        let next = self.next_search_scope();
+        let Some(search) = self.search.as_mut() else {
+            return Ok(());
+        };
+        if next == SearchScope::Everywhere && !search.focused {
+            return self.begin_navigation(NavigationTarget::SearchResults);
+        }
+        search.scope = next;
+        let is_known = search
+            .current_server_search()
+            .is_some_and(|server| !matches!(server.progress, ServerSearchProgress::Failed(_)));
+        if next == SearchScope::Folder && !search.focused && !is_known {
+            self.begin_server_search();
+        }
+        self.rearrange();
+        Ok(())
+    }
+
+    /// Have the server search all folders for the query, and list what it finds
+    /// in place of the open one.  `reselect` is the message to select then.
+    fn begin_search_everywhere(&mut self, reselect: Option<MessageId>) {
+        let fold_all = self.threads.folded;
+        let backend = Arc::clone(&self.backend);
+        let account = self.current_account_mut();
+        let Some(search) = account.search.as_mut() else {
+            return;
+        };
+        search.scope = SearchScope::Everywhere;
+        search.focused = false;
+        let query = search.input.value.trim().to_string();
+
+        account.mailbox_generation += 1;
+        let list = MailboxState {
+            fold_all,
+            generation: account.mailbox_generation,
+            ..MailboxState::new()
+        };
+        let before = std::mem::replace(&mut account.mailbox, list);
+        let folder = match account.results.take() {
+            Some(results) => results.folder,
+            None => before,
+        };
+        account.message_view = None;
+        account.message_loader = None;
+        account.open_thread = OpenThread::default();
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        account.results = Some(SearchResults {
+            query: query.clone(),
+            folder,
+            locations: HashMap::new(),
+            total: 0,
+            reselect,
+            progress: ResultsProgress::Running {
+                receiver,
+                started: Instant::now(),
+            },
+        });
+        thread::spawn(move || {
+            let found = backend.search_everywhere(&query);
+            let _ = sender.send(found.map_err(|err| format!("{err:#}")));
+        });
+    }
+
+    fn poll_search_everywhere(&mut self) {
+        let account = self.current_account_mut();
+        let Some(results) = account.results.as_mut() else {
+            return;
+        };
+        let ResultsProgress::Running { receiver, .. } = &results.progress else {
+            return;
+        };
+        let result = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => {
+                Err("the worker thread exited unexpectedly".to_string())
+            }
+        };
+        let found = match result {
+            Ok(found) => found,
+            Err(err) => {
+                results.progress = ResultsProgress::Failed(err);
+                return;
+            }
+        };
+        results.progress = ResultsProgress::Done;
+        results.total = found.total;
+        let reselect = results.reselect.take();
+        for (message, folder) in found.messages {
+            results.locations.insert(message.id, folder);
+            account.mailbox.messages.push(message);
+        }
+        resequence_messages(&mut account.mailbox.messages);
+
+        let messages = &self.mailbox.messages;
+        let previous = messages.iter().position(|it| Some(it.id) == reselect);
+        if let Some(index) = previous.or_else(|| messages.len().checked_sub(1)) {
+            self.select_message_at(index);
+        }
+    }
+
+    fn begin_server_search(&mut self) {
+        let mailbox = self.current_mailbox;
+        let backend = Arc::clone(&self.backend);
+        let Some(search) = self.search.as_mut() else {
+            return;
+        };
+        let query = search.input.value.trim().to_string();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        search.server = Some(ServerSearch {
+            query: query.clone(),
+            progress: ServerSearchProgress::Running {
+                receiver,
+                started: Instant::now(),
+            },
+        });
+        thread::spawn(move || {
+            let found = backend.search(mailbox, &query);
+            let _ = sender.send(found.map_err(|err| format!("{err:#}")));
+        });
+    }
+
+    fn poll_server_search(&mut self) {
+        let Some(server) = self.search.as_mut().and_then(|it| it.server.as_mut()) else {
+            return;
+        };
+        let ServerSearchProgress::Running { receiver, .. } = &server.progress else {
+            return;
+        };
+        let result = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => {
+                Err("the worker thread exited unexpectedly".to_string())
+            }
+        };
+        match result {
+            Ok(ids) => {
+                let found: HashSet<MessageId> = ids.into_iter().collect();
+                server.progress = ServerSearchProgress::Done {
+                    missing: found.clone(),
+                    found,
+                };
+            }
+            Err(err) => {
+                server.progress = ServerSearchProgress::Failed(err);
+            }
+        }
+        let had_selection = self.mailbox.selected.is_some();
+        // What was loaded ahead for this has been announced by now.
+        self.drain_backend_events();
+        self.rearrange();
+        if !had_selection {
+            self.select_last();
+        }
+    }
+
+    /// `Enter` in the search field.
+    fn submit_search(&mut self) -> Result<()> {
+        let listed = self.results.as_ref().and_then(|results| {
+            let has_failed = matches!(results.progress, ResultsProgress::Failed(_));
+            (!has_failed).then(|| results.query.clone())
+        });
+        let Some(search) = self.search.as_mut() else {
+            return Ok(());
+        };
+        let query = search.input.value.trim();
+        if query.is_empty() {
+            return self.request_close_search();
+        }
+        if search.scope == SearchScope::Everywhere && listed.as_deref() != Some(query) {
+            return self.begin_navigation(NavigationTarget::SearchResults);
+        }
+        search.focused = false;
+        if search.scope == SearchScope::Folder {
+            self.begin_server_search();
+            self.rearrange();
+        }
+        Ok(())
     }
 
     fn handle_search_key(&mut self, key: KeyEvent) -> Result<()> {
@@ -5791,20 +6396,9 @@ impl App {
         }
 
         match key.code {
-            KeyCode::Esc => {
-                self.close_search();
-            }
-            KeyCode::Enter => {
-                if self
-                    .search
-                    .as_ref()
-                    .is_some_and(|s| s.input.value.trim().is_empty())
-                {
-                    self.close_search();
-                } else if let Some(search) = self.search.as_mut() {
-                    search.focused = false;
-                }
-            }
+            KeyCode::Esc => return self.request_close_search(),
+            KeyCode::Enter => return self.submit_search(),
+            KeyCode::Tab => return self.change_search_scope(),
             KeyCode::Backspace => {
                 if let Some(search) = self.search.as_mut() {
                     search.input.backspace();
@@ -5899,9 +6493,8 @@ impl App {
             KeyCode::Char('t' | 'T') => self.toggle_threads(),
             KeyCode::Char(';') => self.fold_selected_thread(false),
             KeyCode::Char(':') => self.fold_selected_thread(true),
-            KeyCode::Esc if self.search.is_some() => {
-                self.close_search();
-            }
+            KeyCode::Tab if self.search.is_some() => return self.change_search_scope(),
+            KeyCode::Esc if self.search.is_some() => return self.request_close_search(),
             _ => {}
         }
 
@@ -7755,7 +8348,7 @@ impl App {
         } else {
             None
         };
-        let mailbox = self.current_mailbox;
+        let mailbox = message.map_or(self.current_mailbox, |id| self.folder_of(id));
         let backend = Arc::clone(&self.backend);
         let (sender, receiver) = std::sync::mpsc::channel();
         thread::spawn(move || {
@@ -8454,7 +9047,7 @@ impl App {
     /// Sending or saving a draft deletes the stored copy, so this goes by what
     /// the server says and never by what a label happens to be called.
     fn is_draft_message(&self, message: &Message) -> bool {
-        self.current_mailbox == MailboxKind::Drafts || message.draft
+        self.folder_of(message.id) == MailboxKind::Drafts || message.draft
     }
 
     fn move_selection(&mut self, delta: isize) {
@@ -8550,6 +9143,7 @@ impl App {
         if result.is_err() {
             self.revert_flag(&action);
         }
+        self.show_in_folder(&action);
         self.sync_message_view_state();
         result
     }
@@ -8560,6 +9154,28 @@ impl App {
             .submit_flag(action)
             .err()
             .map(|err| format!("Failed to apply 1 action(s): {err:#}"));
+    }
+
+    /// Have the open folder show what became of the message of `action`, if the
+    /// list is the results of a search and it is in both.
+    fn show_in_folder(&mut self, action: &Action) {
+        let account = self.current_account_mut();
+        let Some(results) = account.results.as_mut() else {
+            return;
+        };
+        let mut messages = account.mailbox.messages.iter();
+        let Some(message) = messages.find(|it| it.id == action.message_id) else {
+            return;
+        };
+        let messages = results.folder.messages.iter_mut();
+        for same in messages.filter(|it| is_same_message(it, message)) {
+            copy_flags(message, same);
+            if let ActionType::AddLabel(label) | ActionType::RemoveLabel(label) = action.action_type
+                && label != account.current_mailbox
+            {
+                same.set_label(label, message.has_label(label));
+            }
+        }
     }
 
     /// Show the flag `action` was to change as it was before.
@@ -8720,7 +9336,7 @@ impl App {
     }
 
     fn schedule_archive(&mut self) {
-        if self.current_mailbox == MailboxKind::Archive {
+        if self.target_folder() == MailboxKind::Archive {
             self.schedule_move_to_inbox();
         } else {
             self.schedule_on_target(ActionType::Archive, MessageStatus::Archived);
@@ -8728,7 +9344,7 @@ impl App {
     }
 
     fn schedule_delete(&mut self) {
-        if self.current_mailbox == MailboxKind::Trash {
+        if self.target_folder() == MailboxKind::Trash {
             self.schedule_move_to_inbox();
         } else {
             self.schedule_on_target(ActionType::Delete, MessageStatus::Deleted);
@@ -8741,7 +9357,7 @@ impl App {
         let is_spam = self
             .target_message()
             .is_some_and(|message| message.status == MessageStatus::Spam);
-        if self.current_mailbox == MailboxKind::Spam || is_spam {
+        if self.target_folder() == MailboxKind::Spam || is_spam {
             self.schedule_move_to_inbox();
         } else if self.schedule_on_target(ActionType::MoveToSpam, MessageStatus::Spam) {
             self.mailbox.status_line = None;
@@ -8751,7 +9367,7 @@ impl App {
     /// Schedule the message to go to `target`, with the action that has a key
     /// of its own if there is one.
     fn schedule_move(&mut self, target: MailboxKind) {
-        let from = self.current_mailbox;
+        let from = self.target_folder();
         match target {
             MailboxKind::Inbox => self.schedule_move_to_inbox(),
             MailboxKind::Archive => self.schedule_archive(),
@@ -8866,11 +9482,38 @@ impl App {
         Ok(true)
     }
 
+    /// Whether `target` is where all of `thread` is.
+    fn is_thread_in(&self, thread: &[usize], target: MailboxKind) -> bool {
+        let mut ids = thread.iter().map(|&index| self.mailbox.messages[index].id);
+        ids.all(|id| self.folder_of(id) == target)
+    }
+
+    /// What of `thread` there is to move to `target`.
+    ///
+    /// The results of a search have a thread from several folders in one piece.
+    /// What is there already stays, and archiving is not about what the user
+    /// has sent.
+    fn movable(&self, thread: &[usize], target: MailboxKind) -> Vec<usize> {
+        let stays = |index: &usize| {
+            let folder = self.folder_of(self.mailbox.messages[*index].id);
+            folder == target
+                || target == MailboxKind::Archive
+                    && matches!(folder, MailboxKind::Sent | MailboxKind::Drafts)
+        };
+        if thread.iter().all(stays) {
+            return thread.to_vec();
+        }
+        let mut movable = thread.to_vec();
+        movable.retain(|index| !stays(index));
+        movable
+    }
+
     /// Schedule all of `thread` to go to `target`, or back to the inbox if that
     /// is where it is, and move on to the next thread.
     fn schedule_thread(&mut self, thread: &[usize], target: MailboxKind) -> Result<()> {
-        let is_there = self.current_mailbox == target;
-        for &index in thread {
+        let is_there = self.is_thread_in(thread, target);
+        let thread = self.movable(thread, target);
+        for &index in &thread {
             let message = &self.mailbox.messages[index];
             let (id, current) = (message.id, message.status);
             let (action_type, status) = match target {
@@ -9152,10 +9795,10 @@ impl App {
             }
         };
 
-        let (mailbox, generation) = (self.current_mailbox, self.mailbox_generation);
+        let (listing, generation) = (self.listing(), self.mailbox.generation);
         self.commit_batches
             .push_back(CommitBatchState::new_immediate(
-                actions, receiver, mailbox, generation,
+                actions, receiver, listing, generation,
             ));
 
         Ok(())
@@ -9196,9 +9839,9 @@ impl App {
             }
         };
 
-        let (mailbox, generation) = (self.current_mailbox, self.mailbox_generation);
+        let (listing, generation) = (self.listing(), self.mailbox.generation);
         self.commit_batches.push_back(CommitBatchState::new(
-            actions, receiver, mailbox, generation,
+            actions, receiver, listing, generation,
         ));
 
         Ok(())
@@ -9642,10 +10285,11 @@ impl App {
             };
         }
 
-        let display_name = if matches!(
+        let lists_recipients = matches!(
             self.current_mailbox,
             MailboxKind::Sent | MailboxKind::Drafts
-        ) {
+        );
+        let display_name = if lists_recipients && self.results.is_none() {
             message.recipients_display()
         } else {
             message.sender.clone()
@@ -10413,6 +11057,11 @@ impl App {
             account.mailbox_loader.is_some()
                 || account.message_loader.is_some()
                 || account.open_thread.lookup.is_some()
+                || account.search.as_ref().is_some_and(SearchState::is_running)
+                || account
+                    .results
+                    .as_ref()
+                    .is_some_and(|it| matches!(it.progress, ResultsProgress::Running { .. }))
                 || !account.commit_batches.is_empty()
                 || account.label_creation.is_some()
         }) || self.outgoing.is_some()
@@ -10471,7 +11120,7 @@ impl DerefMut for App {
 mod tests {
     use super::*;
     use crate::backend::{
-        ActionStatus, BackendEvent, MailBackend, MailboxSnapshot, OutgoingMessage,
+        ActionStatus, BackendEvent, FoundMessages, MailBackend, MailboxSnapshot, OutgoingMessage,
     };
     use crate::model::{Action, ActionType, Message, MessageId, MessageStatus, ThreadIds};
     use std::sync::{Mutex, mpsc};
@@ -10671,16 +11320,9 @@ mod tests {
             signature: None,
             mailbox: MailboxState {
                 messages,
-                rows: None,
-                threads: Vec::new(),
-                fold_all: false,
-                fold_exceptions: HashSet::new(),
                 selected,
                 events,
-                event_count: 0,
-                status_line: None,
-                scroll_top: 0,
-                sync_trouble: false,
+                ..MailboxState::new()
             },
             message_view: None,
             commit_batches: VecDeque::new(),
@@ -10699,6 +11341,7 @@ mod tests {
             current_mailbox: MailboxKind::Inbox,
             mailbox_generation: 0,
             search: None,
+            results: None,
         };
 
         App {
@@ -12537,6 +13180,592 @@ mod tests {
         )]));
 
         assert_eq!(app.selected_message_id(), Some(2));
+    }
+
+    // -- Searching on the server -----------------------------------------------
+
+    /// Answers searches with what the test sends.
+    struct SearchBackend(Mutex<mpsc::Receiver<anyhow::Result<Vec<MessageId>>>>);
+
+    impl MailBackend for SearchBackend {
+        fn load_mailbox(
+            &self,
+            mailbox: MailboxKind,
+        ) -> anyhow::Result<(MailboxSnapshot, mpsc::Receiver<BackendEvent>)> {
+            NoopBackend.load_mailbox(mailbox)
+        }
+
+        fn load_message(&self, id: MessageId) -> anyhow::Result<MessageContent> {
+            NoopBackend.load_message(id)
+        }
+
+        fn search(&self, _: MailboxKind, _: &str) -> anyhow::Result<Vec<MessageId>> {
+            self.0.lock().unwrap().recv().expect("an answer")
+        }
+
+        fn apply_actions(
+            &self,
+            actions: Vec<Action>,
+        ) -> anyhow::Result<mpsc::Receiver<ActionStatus>> {
+            NoopBackend.apply_actions(actions)
+        }
+
+        fn send_message(&self, message: OutgoingMessage) -> anyhow::Result<()> {
+            NoopBackend.send_message(message)
+        }
+
+        fn save_draft(&self, message: OutgoingMessage) -> anyhow::Result<()> {
+            NoopBackend.save_draft(message)
+        }
+    }
+
+    /// Five messages, of which the first has yet to be loaded, and a search for
+    /// "3" just sent to the server.
+    fn app_searching_the_server() -> (App, mpsc::Sender<anyhow::Result<Vec<MessageId>>>) {
+        let (answers, receiver) = mpsc::channel();
+        let mut messages = vec![placeholder_message(1)];
+        messages.extend((2..=5).map(|id| make_message(id, MessageStatus::Read)));
+        resequence_messages(&mut messages);
+        let backend = Arc::new(SearchBackend(Mutex::new(receiver)));
+        let mut app = test_app_with_backend(messages, backend);
+        app.mailbox.selected = Some(4);
+        for code in [KeyCode::Char('/'), KeyCode::Tab, KeyCode::Char('3')] {
+            press(&mut app, code);
+        }
+        assert!(!app.has_work_in_flight(), "nothing is sent while typing");
+        press(&mut app, KeyCode::Enter);
+        (app, answers)
+    }
+
+    fn settle_search(app: &mut App) {
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        while app.has_work_in_flight() {
+            assert!(Instant::now() < deadline, "the search never finished");
+            thread::sleep(std::time::Duration::from_millis(1));
+            app.poll_backend_events();
+        }
+    }
+
+    fn shown_ids(app: &App) -> Vec<MessageId> {
+        (0..app.visible_message_count())
+            .map(|row| app.mailbox.messages[app.message_in_row(row).unwrap()].id)
+            .collect()
+    }
+
+    #[test]
+    fn the_server_replaces_what_the_filter_found() {
+        let (mut app, answers) = app_searching_the_server();
+        assert!(matches!(app.search_source(), SearchSource::Waiting(_)));
+        assert_eq!(shown_ids(&app), [3], "the filter fills in until then");
+
+        answers.send(Ok(vec![5, 2, 1])).unwrap();
+        settle_search(&mut app);
+        assert_eq!(app.search_source(), SearchSource::Server);
+        assert_eq!(shown_ids(&app), [2, 5]);
+        assert!(app.inbox_info_bar().contains("2 matches (1 more loading)"));
+
+        let events = subscribe(&mut app);
+        let mut late = make_message(1, MessageStatus::Read);
+        late.seq = 1;
+        events.send(BackendEvent::NewMessage(late)).unwrap();
+        app.poll_backend_events();
+        assert_eq!(shown_ids(&app), [1, 2, 5]);
+        assert!(app.inbox_info_bar().contains("3 matches of"));
+    }
+
+    #[test]
+    fn the_latest_match_is_selected_if_nothing_was() {
+        let (mut app, answers) = app_searching_the_server();
+        app.mailbox.messages.remove(2);
+        app.rearrange();
+        assert_eq!(app.mailbox.selected, None);
+
+        let events = subscribe(&mut app);
+        let mail = make_message(6, MessageStatus::New);
+        events.send(BackendEvent::NewMessage(mail)).unwrap();
+        answers.send(Ok(vec![2, 5])).unwrap();
+        settle_search(&mut app);
+        assert_eq!(app.selected_message_id(), Some(5));
+    }
+
+    #[test]
+    fn tab_switches_between_the_filter_and_the_server() {
+        let (mut app, answers) = app_searching_the_server();
+        answers.send(Ok(vec![5])).unwrap();
+        settle_search(&mut app);
+
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.search_source(), SearchSource::Loaded);
+        assert_eq!(shown_ids(&app), [3]);
+
+        press(&mut app, KeyCode::Tab);
+        assert!(!app.has_work_in_flight(), "the answer is known");
+        assert_eq!(shown_ids(&app), [5]);
+
+        // Another query is another search, once it is complete.
+        press(&mut app, KeyCode::Char('/'));
+        press(&mut app, KeyCode::Backspace);
+        press(&mut app, KeyCode::Char('2'));
+        assert_eq!(shown_ids(&app), [2]);
+        assert!(!app.has_work_in_flight());
+        press(&mut app, KeyCode::Enter);
+        answers.send(Ok(vec![4])).unwrap();
+        settle_search(&mut app);
+        assert_eq!(shown_ids(&app), [4]);
+    }
+
+    /// [`DeferredBackend`] for an account that can be searched as a whole.
+    struct WholeAccountBackend {
+        answers: Mutex<mpsc::Receiver<anyhow::Result<FoundMessages>>>,
+        actions: Arc<DeferredBackend>,
+    }
+
+    impl MailBackend for WholeAccountBackend {
+        fn load_mailbox(
+            &self,
+            mailbox: MailboxKind,
+        ) -> anyhow::Result<(MailboxSnapshot, mpsc::Receiver<BackendEvent>)> {
+            NoopBackend.load_mailbox(mailbox)
+        }
+
+        fn load_message(&self, id: MessageId) -> anyhow::Result<MessageContent> {
+            NoopBackend.load_message(id)
+        }
+
+        fn searches_everywhere(&self) -> bool {
+            true
+        }
+
+        fn search_everywhere(&self, _: &str) -> anyhow::Result<FoundMessages> {
+            self.answers.lock().unwrap().recv().expect("an answer")
+        }
+
+        fn apply_actions(
+            &self,
+            actions: Vec<Action>,
+        ) -> anyhow::Result<mpsc::Receiver<ActionStatus>> {
+            self.actions.apply_actions(actions)
+        }
+
+        fn send_message(&self, message: OutgoingMessage) -> anyhow::Result<()> {
+            NoopBackend.send_message(message)
+        }
+
+        fn save_draft(&self, message: OutgoingMessage) -> anyhow::Result<()> {
+            NoopBackend.save_draft(message)
+        }
+    }
+
+    struct WholeAccount {
+        app: App,
+        answers: mpsc::Sender<anyhow::Result<FoundMessages>>,
+        actions: Arc<DeferredBackend>,
+    }
+
+    impl WholeAccount {
+        /// An inbox with the messages 1 to 5, the second of them selected.
+        fn new() -> Self {
+            let (answers, receiver) = mpsc::channel();
+            let actions = Arc::new(DeferredBackend::new());
+            let backend = Arc::new(WholeAccountBackend {
+                answers: Mutex::new(receiver),
+                actions: Arc::clone(&actions),
+            });
+            let mut messages: Vec<_> = (1..=5)
+                .map(|id| make_message(id, MessageStatus::Read))
+                .collect();
+            resequence_messages(&mut messages);
+            let mut app = test_app_with_backend(messages, backend);
+            app.mailbox.selected = Some(1);
+            Self {
+                app,
+                answers,
+                actions,
+            }
+        }
+
+        fn type_query(&mut self) {
+            for code in [KeyCode::Char('/'), KeyCode::Tab, KeyCode::Tab] {
+                press(&mut self.app, code);
+            }
+            press(&mut self.app, KeyCode::Char('x'));
+        }
+
+        fn answer(&mut self, messages: Vec<(Message, MailboxKind)>) {
+            let total = messages.len();
+            let found = FoundMessages { total, messages };
+            self.answers.send(Ok(found)).unwrap();
+            pump_until(&mut self.app, "the results", |app| {
+                app.search_source() == SearchSource::Server
+            });
+        }
+
+        /// Message 3 of the inbox, 10 from the archive and 11 from a folder.
+        fn search(&mut self) {
+            self.type_query();
+            press(&mut self.app, KeyCode::Enter);
+            let found = |id, folder| (make_message(id, MessageStatus::Read), folder);
+            self.answer(vec![
+                found(10, MailboxKind::Archive),
+                found(3, MailboxKind::Inbox),
+                found(11, folder("Work")),
+            ]);
+        }
+
+        /// What has been sent to the server since the last time.
+        fn sent(&self) -> Vec<(MessageId, ActionType)> {
+            let pending = self.actions.pending.lock().unwrap();
+            let actions = pending.iter().flat_map(|(actions, _)| actions);
+            actions.map(|it| (it.message_id, it.action_type)).collect()
+        }
+
+        fn fail_everything(&mut self) {
+            for (actions, sender) in self.actions.pending.lock().unwrap().drain(..) {
+                for action in actions {
+                    let result = Err("no".to_string());
+                    sender.send(ActionStatus { action, result }).unwrap();
+                }
+            }
+            pump_until(&mut self.app, "the failure", |app| {
+                app.commit_batches.is_empty()
+            });
+        }
+    }
+
+    #[test]
+    fn the_results_of_all_folders_take_the_place_of_the_open_one() {
+        let mut account = WholeAccount::new();
+        let events = subscribe(&mut account.app);
+        account.type_query();
+        assert!(account.app.results.is_none(), "nothing is sent yet");
+        press(&mut account.app, KeyCode::Enter);
+        assert!(matches!(
+            account.app.search_source(),
+            SearchSource::Waiting(_)
+        ));
+        assert!(shown_ids(&account.app).is_empty());
+
+        let found = |id| (make_message(id, MessageStatus::Read), MailboxKind::Archive);
+        account.answer(vec![found(10), found(11)]);
+        let app = &mut account.app;
+        assert_eq!(shown_ids(app), [10, 11]);
+        assert_eq!(app.selected_message_id(), Some(11), "the latest one");
+        assert!(app.inbox_info_bar().contains("Search: x — message 2/2"));
+
+        // The folder goes on without being seen.
+        let mail = make_message(6, MessageStatus::New);
+        events.send(BackendEvent::NewMessage(mail)).unwrap();
+        events.send(BackendEvent::MessageDeleted(1)).unwrap();
+        app.poll_backend_events();
+        assert_eq!(shown_ids(app), [10, 11]);
+
+        press(app, KeyCode::Esc);
+        assert_eq!(shown_ids(app), [2, 3, 4, 5, 6]);
+        assert_eq!(app.selected_message_id(), Some(2), "where it was");
+        assert!(app.search.is_none());
+    }
+
+    #[test]
+    fn tab_goes_from_the_filter_to_the_folder_to_all_folders_and_back() {
+        let mut account = WholeAccount::new();
+        press(&mut account.app, KeyCode::Char('/'));
+        press(&mut account.app, KeyCode::Char('3'));
+        press(&mut account.app, KeyCode::Enter);
+        press(&mut account.app, KeyCode::Tab);
+        assert_eq!(account.app.search_scope(), SearchScope::Folder);
+        settle_search(&mut account.app);
+
+        press(&mut account.app, KeyCode::Tab);
+        assert_eq!(account.app.search_scope(), SearchScope::Everywhere);
+        account.answer(vec![]);
+        assert!(shown_ids(&account.app).is_empty());
+        // There is nothing to do these to.
+        for code in [KeyCode::Char('y'), KeyCode::Enter, KeyCode::Char('j')] {
+            press(&mut account.app, code);
+        }
+
+        press(&mut account.app, KeyCode::Tab);
+        assert_eq!(account.app.search_scope(), SearchScope::Loaded);
+        assert_eq!(shown_ids(&account.app), [3]);
+    }
+
+    #[test]
+    fn what_a_key_does_to_a_result_depends_on_its_folder() {
+        let mut account = WholeAccount::new();
+        account.search();
+        let app = &mut account.app;
+        app.mailbox.selected = Some(0);
+        assert!(app.inbox_action_bar().contains("y:Unarchive"));
+        press(app, KeyCode::Char('y'));
+        assert!(app.inbox_action_bar().contains("y:Archive"));
+        press(app, KeyCode::Char('y'));
+        app.schedule_move(folder("Play"));
+
+        press(app, KeyCode::Char('$'));
+        assert!(shown_ids(app).is_empty());
+        let to = folder("Play");
+        let from = folder("Work");
+        assert_eq!(
+            account.sent(),
+            [
+                (10, ActionType::MoveToInboxRead),
+                (3, ActionType::Archive),
+                (11, ActionType::MoveToFolder { from, to }),
+            ]
+        );
+
+        account.fail_everything();
+        assert_eq!(shown_ids(&account.app), [10, 3, 11], "back where they were");
+        assert_eq!(account.app.scheduled_actions.len(), 3);
+    }
+
+    #[test]
+    fn a_thread_from_several_folders_is_archived_as_far_as_it_is_not() {
+        let mut account = WholeAccount::new();
+        account.type_query();
+        press(&mut account.app, KeyCode::Enter);
+        let folders = [
+            MailboxKind::Archive,
+            MailboxKind::Sent,
+            MailboxKind::Inbox,
+            folder("Work"),
+        ];
+        let found = folders.into_iter().zip(10..).map(|(folder, id)| {
+            let mut message = make_message(id, MessageStatus::Read);
+            message.thread = ThreadIds::new(Some(format!("{id}@x")), vec!["10@x".into()], vec![]);
+            (message, folder)
+        });
+        account.answer(found.collect());
+        let app = &mut account.app;
+        app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL))
+            .unwrap();
+        let scheduled: Vec<_> = app
+            .scheduled_actions
+            .iter()
+            .map(|it| it.message_id)
+            .collect();
+        assert_eq!(scheduled, [12, 13]);
+        assert!(app.inbox_status_line().unwrap().starts_with("2 messages"));
+    }
+
+    #[test]
+    fn scheduled_actions_are_settled_before_the_list_changes() {
+        let mut account = WholeAccount::new();
+        press(&mut account.app, KeyCode::Char('y'));
+        account.type_query();
+        press(&mut account.app, KeyCode::Enter);
+        assert!(account.app.results.is_none(), "it asks first");
+        press(&mut account.app, KeyCode::Char('n'));
+        assert!(account.app.results.is_some());
+        let found = make_message(10, MessageStatus::New);
+        account.answer(vec![(found, MailboxKind::Archive)]);
+
+        press(&mut account.app, KeyCode::Char('d'));
+        press(&mut account.app, KeyCode::Esc);
+        assert!(account.app.results.is_some(), "it asks first");
+        press(&mut account.app, KeyCode::Esc);
+        assert_eq!(account.app.scheduled_actions.len(), 1);
+        press(&mut account.app, KeyCode::Esc);
+        press(&mut account.app, KeyCode::Char('y'));
+        assert_eq!(account.sent(), [(10, ActionType::Delete)]);
+
+        let app = &account.app;
+        assert_eq!(shown_ids(app), [1, 2, 3, 4, 5], "without loading it again");
+        let mut messages = app.mailbox.messages.iter();
+        assert!(messages.all(|message| message.status == MessageStatus::Read));
+        assert!(app.scheduled_actions.is_empty());
+    }
+
+    #[test]
+    fn a_result_and_the_message_in_the_folder_are_marked_alike() {
+        let mut account = WholeAccount::new();
+        let events = subscribe(&mut account.app);
+        // As on Gmail, where it has another id in All Mail.
+        account.app.mailbox.messages[2].thread.id = Some("a@x".to_string());
+        account.type_query();
+        press(&mut account.app, KeyCode::Enter);
+        let mut found = make_message(20, MessageStatus::Read);
+        found.thread.id = Some("a@x".to_string());
+        account.answer(vec![(found, MailboxKind::Inbox)]);
+
+        press(&mut account.app, KeyCode::Char('u'));
+        press(&mut account.app, KeyCode::Char('s'));
+        let folder = |app: &App| app.results.as_ref().unwrap().folder.messages[2].clone();
+        let message = folder(&account.app);
+        assert_eq!((message.id, message.starred), (3, true));
+        assert_eq!(message.status, MessageStatus::New);
+
+        account.fail_everything();
+        let message = folder(&account.app);
+        assert_eq!(
+            (message.starred, message.status),
+            (false, MessageStatus::Read)
+        );
+
+        let mut update = message;
+        update.answered = true;
+        events
+            .send(BackendEvent::MessageFlagsChanged(update))
+            .unwrap();
+        account.app.poll_backend_events();
+        assert!(account.app.mailbox.messages[0].answered);
+        assert_eq!(shown_ids(&account.app), [20]);
+    }
+
+    #[test]
+    fn what_fails_in_the_folder_is_undone_behind_the_results() {
+        let mut account = WholeAccount::new();
+        press(&mut account.app, KeyCode::Char('y'));
+        press(&mut account.app, KeyCode::Char('$'));
+        assert_eq!(shown_ids(&account.app), [1, 3, 4, 5]);
+        account.search();
+        account.fail_everything();
+        let status = account.app.inbox_status_line().unwrap();
+        assert!(status.contains("in Inbox: no"), "{status}");
+        assert_eq!(shown_ids(&account.app), [10, 3, 11]);
+        assert!(account.app.scheduled_actions.is_empty());
+
+        press(&mut account.app, KeyCode::Esc);
+        assert_eq!(shown_ids(&account.app), [1, 2, 3, 4, 5]);
+        assert_eq!(account.app.mailbox.messages[1].status, MessageStatus::Read);
+    }
+
+    #[test]
+    fn archiving_a_result_takes_it_out_of_the_folder_as_well() {
+        let backend = crate::backend::mock::MockBackend::empty();
+        for id in 1..=3 {
+            let mut message = make_message(id, MessageStatus::Read);
+            message.subject = "Plan x".to_string();
+            backend.insert(MailboxKind::Inbox, message);
+        }
+        let mut app = test_app_with_backend(vec![], Arc::new(backend));
+        app.begin_mailbox_load(MailboxKind::Inbox, None).unwrap();
+        pump_until(&mut app, "the inbox", |app| app.mailbox_loader.is_none());
+        assert_eq!(shown_ids(&app), [1, 2, 3]);
+
+        for code in [KeyCode::Char('/'), KeyCode::Tab, KeyCode::Tab] {
+            press(&mut app, code);
+        }
+        press(&mut app, KeyCode::Char('x'));
+        press(&mut app, KeyCode::Enter);
+        settle_search(&mut app);
+        assert_eq!(shown_ids(&app), [1, 2, 3]);
+        press(&mut app, KeyCode::Char('y'));
+        press(&mut app, KeyCode::Char('$'));
+        assert_eq!(shown_ids(&app), [1, 2]);
+        settle_search(&mut app);
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(shown_ids(&app), [1, 2]);
+    }
+
+    #[test]
+    fn refreshing_the_results_searches_again() {
+        let mut account = WholeAccount::new();
+        account.search();
+        account.app.mailbox.selected = Some(1);
+        press(&mut account.app, KeyCode::F(5));
+        assert!(shown_ids(&account.app).is_empty());
+        let found = |id| (make_message(id, MessageStatus::Read), MailboxKind::Inbox);
+        account.answer(vec![found(3), found(12)]);
+        assert_eq!(account.app.selected_message_id(), Some(3));
+
+        // So does another query, but not the same one.
+        press(&mut account.app, KeyCode::Char('/'));
+        press(&mut account.app, KeyCode::Enter);
+        assert_eq!(shown_ids(&account.app), [3, 12]);
+        press(&mut account.app, KeyCode::Char('/'));
+        press(&mut account.app, KeyCode::Char('y'));
+        assert_eq!(shown_ids(&account.app), [3, 12], "until it is complete");
+        press(&mut account.app, KeyCode::Enter);
+        account.answers.send(Err(anyhow!("no index"))).unwrap();
+        settle_search(&mut account.app);
+        assert_eq!(
+            account.app.search_source(),
+            SearchSource::Failed("no index")
+        );
+        assert!(account.app.inbox_info_bar().contains("Search: xy"));
+
+        press(&mut account.app, KeyCode::Esc);
+        assert_eq!(shown_ids(&account.app), [1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn leaving_the_search_field_does_not_replace_the_results() {
+        let mut account = WholeAccount::new();
+        account.search();
+        press(&mut account.app, KeyCode::Char('/'));
+        press(&mut account.app, KeyCode::Char('y'));
+        account.app.handle_click(Click::Message(0), 0).unwrap();
+        assert_eq!(account.app.search_state(), Some(("x", 1, false)));
+        assert_eq!(account.app.selected_message_id(), Some(10));
+        assert!(!account.app.has_work_in_flight());
+    }
+
+    #[test]
+    fn a_folder_goes_on_loading_behind_the_results() {
+        let mut account = WholeAccount::new();
+        let app = &mut account.app;
+        app.begin_mailbox_load(MailboxKind::Trash, None).unwrap();
+        let (sender, receiver) = mpsc::channel();
+        app.mailbox_loader = Some(MailboxLoaderState { receiver });
+        account.search();
+
+        let mut message = make_message(30, MessageStatus::Read);
+        message.seq = 1;
+        let (_events, events) = mpsc::channel();
+        let status = None;
+        for update in [
+            MailboxLoadUpdate::Started { total: 1 },
+            MailboxLoadUpdate::Batch(vec![message]),
+            MailboxLoadUpdate::Finished { events, status },
+        ] {
+            sender.send(update).unwrap();
+        }
+        let app = &mut account.app;
+        pump_until(app, "the folder to load", |app| {
+            app.mailbox_loader.is_none()
+        });
+        assert_eq!(shown_ids(app), [10, 3, 11]);
+        press(app, KeyCode::Esc);
+        assert_eq!(shown_ids(app), [30]);
+
+        // Going to another folder leaves nothing behind.
+        account.search();
+        account.app.switch_mailbox(MailboxKind::Inbox).unwrap();
+        assert!(account.app.results.is_none() && account.app.search.is_none());
+    }
+
+    #[test]
+    fn tab_searches_the_server_for_what_was_filtered_by() {
+        let (mut app, answers) = app_searching_the_server();
+        press(&mut app, KeyCode::Esc);
+        assert!(!app.has_work_in_flight(), "nobody waits for it anymore");
+        answers.send(Ok(vec![5])).unwrap();
+
+        for code in [KeyCode::Char('/'), KeyCode::Char('3'), KeyCode::Enter] {
+            press(&mut app, code);
+        }
+        assert!(!app.has_work_in_flight());
+        press(&mut app, KeyCode::Tab);
+        assert!(app.has_work_in_flight());
+        answers.send(Ok(vec![5])).unwrap();
+        settle_search(&mut app);
+        assert_eq!(shown_ids(&app), [5]);
+    }
+
+    #[test]
+    fn a_failed_search_leaves_the_filter_and_can_be_repeated() {
+        let (mut app, answers) = app_searching_the_server();
+        answers.send(Err(anyhow::anyhow!("no index"))).unwrap();
+        settle_search(&mut app);
+        assert_eq!(app.search_source(), SearchSource::Failed("no index"));
+        assert_eq!(shown_ids(&app), [3]);
+
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Tab);
+        answers.send(Ok(vec![2, 5])).unwrap();
+        settle_search(&mut app);
+        assert_eq!(shown_ids(&app), [2, 5]);
     }
 
     // -- Paste routing --------------------------------------------------------

@@ -6,8 +6,8 @@
 
 use crate::{
     backend::{
-        ActionStatus, BackendEvent, MailBackend, MailboxSnapshot, OutgoingAttachment,
-        OutgoingMessage, compose_address,
+        ActionStatus, BackendEvent, FoundMessages, MAX_FOUND, MailBackend, MailboxSnapshot,
+        OutgoingAttachment, OutgoingMessage, compose_address,
         mime::{Protection, build_compose_body},
     },
     model::{
@@ -319,6 +319,7 @@ impl MockBackend {
     ) {
         let mailboxes = Arc::clone(&self.mailboxes);
         let contents = Arc::clone(&self.contents);
+        let event_sender = Arc::clone(&self.event_sender);
 
         thread::spawn(move || {
             let mut delay_rng = SimpleRng::new(random_seed() ^ 0xa511f93acb5d7a77);
@@ -339,6 +340,12 @@ impl MockBackend {
                 }
 
                 let result = MockBackend::apply_action_now(&mailboxes, &contents, &item.action)
+                    .map(|event| {
+                        let sender = event_sender.lock().expect("event sender mutex poisoned");
+                        if let (Some(event), Some(sender)) = (event, &*sender) {
+                            let _ = sender.send(event);
+                        }
+                    })
                     .map_err(|err| err.to_string());
                 // Receiver may have been dropped — ignore send errors.
                 let _ = item.result_tx.send(ActionStatus {
@@ -358,12 +365,12 @@ impl MockBackend {
     /// This helper runs synchronously inside the worker thread spawned by
     /// [`MailBackend::apply_actions`].  It mutates the shared message and content
     /// collections and mirrors the behaviour of the real Gmail backend closely
-    /// enough for UI testing.
+    /// enough for UI testing.  Answers with what there is to say about the inbox.
     fn apply_action_now(
         mailboxes: &Arc<Mutex<HashMap<MailboxKind, Vec<MockMessage>>>>,
         contents: &Arc<Mutex<HashMap<MessageId, MessageContent>>>,
         action: &Action,
-    ) -> Result<()> {
+    ) -> Result<Option<BackendEvent>> {
         let mut mailboxes = mailboxes.lock().expect("mailboxes mutex poisoned");
         let mut contents = contents.lock().expect("contents mutex poisoned");
 
@@ -523,6 +530,15 @@ impl MockBackend {
             }
         }
 
+        let was_in_inbox = source_kind == MailboxKind::Inbox;
+        let event = match (was_in_inbox, target_kind == MailboxKind::Inbox) {
+            (true, false) => Some(BackendEvent::MessageDeleted(mock.message.id)),
+            (false, true) => Some(BackendEvent::NewMessage(Message {
+                seq: 0,
+                ..mock.message.clone()
+            })),
+            _ => None,
+        };
         if let Some(list) = mailboxes.get_mut(&target_kind) {
             list.push(mock);
             list.sort_by_key(|entry| entry.message.sent);
@@ -530,7 +546,7 @@ impl MockBackend {
             return Err(anyhow!("mailbox {target_kind:?} not found"));
         }
 
-        Ok(())
+        Ok(event)
     }
 }
 
@@ -648,39 +664,9 @@ impl MockBackend {
     }
 }
 
-impl MailBackend for MockBackend {
-    fn own_addresses(&self) -> Vec<String> {
-        vec![DEFAULT_SENDER.to_string()]
-    }
-
-    fn has_labels(&self) -> bool {
-        true
-    }
-
-    fn create_label(&self, name: &str) -> Result<MailboxKind> {
-        let label = demo_folder(name);
-        let mut mailboxes = self.mailboxes.lock().expect("mailboxes mutex poisoned");
-        mailboxes.entry(label).or_default();
-        Ok(label)
-    }
-
-    /// The standard mailboxes and whatever folders hold mail.
-    fn list_folders(&self) -> Result<Vec<MailboxKind>> {
-        let mailboxes = self.mailboxes.lock().expect("mailboxes mutex poisoned");
-        let mut folders = MailboxKind::ALL.to_vec();
-        folders.extend(
-            mailboxes
-                .keys()
-                .filter(|kind| matches!(kind, MailboxKind::Folder(_))),
-        );
-        Ok(folders)
-    }
-
-    /// Return the current mailbox snapshot and subscribe to future events.
-    fn load_mailbox(
-        &self,
-        mailbox: MailboxKind,
-    ) -> Result<(MailboxSnapshot, Receiver<BackendEvent>)> {
+impl MockBackend {
+    /// Everything in `mailbox`, oldest first.
+    fn list(&self, mailbox: MailboxKind) -> Result<Vec<Message>> {
         let mut messages = {
             let mailboxes = self.mailboxes.lock().expect("mailboxes mutex poisoned");
             if mailbox == MailboxKind::Important {
@@ -723,7 +709,62 @@ impl MailBackend for MockBackend {
         for (index, message) in messages.iter_mut().enumerate() {
             message.seq = index as u32 + 1;
         }
+        Ok(messages)
+    }
+}
 
+impl MockBackend {
+    /// Keep what contains every word of `query`, as part of another or not.
+    fn retain_matches(&self, messages: &mut Vec<Message>, query: &str) {
+        let query = query.to_lowercase();
+        let contents = self.contents.lock().expect("contents mutex poisoned");
+        messages.retain(|message| {
+            let mut text = format!("{}\n{}\n", message.sender, message.subject);
+            text.push_str(&message.recipients.join("\n"));
+            for part in contents.get(&message.id).iter().flat_map(|it| &it.parts) {
+                text.push('\n');
+                text.push_str(&String::from_utf8_lossy(&part.content));
+            }
+            let text = text.to_lowercase();
+            query.split_whitespace().all(|word| text.contains(word))
+        });
+    }
+}
+
+impl MailBackend for MockBackend {
+    fn own_addresses(&self) -> Vec<String> {
+        vec![DEFAULT_SENDER.to_string()]
+    }
+
+    fn has_labels(&self) -> bool {
+        true
+    }
+
+    fn create_label(&self, name: &str) -> Result<MailboxKind> {
+        let label = demo_folder(name);
+        let mut mailboxes = self.mailboxes.lock().expect("mailboxes mutex poisoned");
+        mailboxes.entry(label).or_default();
+        Ok(label)
+    }
+
+    /// The standard mailboxes and whatever folders hold mail.
+    fn list_folders(&self) -> Result<Vec<MailboxKind>> {
+        let mailboxes = self.mailboxes.lock().expect("mailboxes mutex poisoned");
+        let mut folders = MailboxKind::ALL.to_vec();
+        folders.extend(
+            mailboxes
+                .keys()
+                .filter(|kind| matches!(kind, MailboxKind::Folder(_))),
+        );
+        Ok(folders)
+    }
+
+    /// Return the current mailbox snapshot and subscribe to future events.
+    fn load_mailbox(
+        &self,
+        mailbox: MailboxKind,
+    ) -> Result<(MailboxSnapshot, Receiver<BackendEvent>)> {
+        let messages = self.list(mailbox)?;
         let receiver = if mailbox == MailboxKind::Inbox {
             let (sender, receiver) = mpsc::channel();
             {
@@ -750,6 +791,49 @@ impl MailBackend for MockBackend {
             .get(&message_id)
             .cloned()
             .ok_or_else(|| anyhow!("message {message_id} not found"))
+    }
+
+    fn search(&self, mailbox: MailboxKind, query: &str) -> Result<Vec<MessageId>> {
+        let mut messages = self.list(mailbox)?;
+        self.retain_matches(&mut messages, query);
+        Ok(messages.iter().map(|message| message.id).collect())
+    }
+
+    fn searches_everywhere(&self) -> bool {
+        true
+    }
+
+    fn search_everywhere(&self, query: &str) -> Result<FoundMessages> {
+        let folders: Vec<MailboxKind> = {
+            let mailboxes = self.mailboxes.lock().expect("mailboxes mutex poisoned");
+            let folders = mailboxes.keys().copied();
+            folders
+                .filter(|folder| !matches!(folder, MailboxKind::Trash | MailboxKind::Spam))
+                .collect()
+        };
+        let mut found = Vec::new();
+        for folder in folders {
+            let mut messages = {
+                let mailboxes = self.mailboxes.lock().expect("mailboxes mutex poisoned");
+                let messages = mailboxes.get(&folder).into_iter().flatten();
+                messages.map(|mock| mock.message.clone()).collect()
+            };
+            self.retain_matches(&mut messages, query);
+            for mut message in messages {
+                let is_draft = |label: &String| label == "Draft";
+                if !message.has_label(folder) && !message.labels.iter().any(is_draft) {
+                    message.labels.insert(0, folder.title().to_string());
+                }
+                found.push((message, folder));
+            }
+        }
+        found.sort_by_key(|(message, _)| (message.sent, message.id));
+        let total = found.len();
+        let latest = found.split_off(total.saturating_sub(MAX_FOUND));
+        Ok(FoundMessages {
+            total,
+            messages: latest,
+        })
     }
 
     /// The mock's messages have no source, so this puts one together.
@@ -1528,5 +1612,25 @@ mod tests {
         let archive = backend.messages_in(MailboxKind::Archive);
         assert_eq!(archive.len(), 1);
         assert_eq!(archive[0].status, MessageStatus::New);
+    }
+
+    #[test]
+    fn a_search_reads_the_text_as_well() {
+        let backend = MockBackend::empty();
+        backend.save_draft(outgoing("Plan")).unwrap();
+        backend.save_draft(outgoing("Other")).unwrap();
+        let found = |query: &str| backend.search(MailboxKind::Drafts, query).unwrap().len();
+        let drafts = backend.messages_in(MailboxKind::Drafts);
+        let content = backend.load_message(drafts[0].id).unwrap();
+        let text = String::from_utf8_lossy(&content.parts[0].content).into_owned();
+        assert_eq!(found(&text), 2);
+        assert_eq!(found(&format!("PLAN {text}")), 1);
+        assert_eq!(found("nowhere"), 0);
+        assert!(
+            backend
+                .search(MailboxKind::Inbox, "plan")
+                .unwrap()
+                .is_empty()
+        );
     }
 }

@@ -8,8 +8,9 @@
 use super::web::WebAddress;
 use crate::{
     backend::{
-        ActionStatus, BackendEvent, FAILURES_BEFORE_REPORT, LeafPart, MailBackend, MailboxSnapshot,
-        OutgoingMessage, PartRole, compose_address, content_id, list_post_address,
+        ActionStatus, BackendEvent, FAILURES_BEFORE_REPORT, FoundMessages, LeafPart, MAX_FOUND,
+        MailBackend, MailboxSnapshot, OutgoingMessage, PartRole, compose_address, content_id,
+        list_post_address,
         mime::{
             build_compose_message, build_message_content as build_raw_message_content, header_line,
             looks_protected, unfinished_header,
@@ -30,6 +31,7 @@ use jmap_client::{
     client::{Client, Credentials},
     core::{
         error::MethodErrorType,
+        query::{Filter, QueryResponse},
         response::{EmailSetResponse, EmailSubmissionSetResponse, TaggedMethodResponse},
         session::Session,
         set::SetObject,
@@ -53,6 +55,10 @@ use tokio::{runtime::Runtime, sync::Mutex as AsyncMutex, task::JoinHandle};
 
 const INITIAL_FETCH_LIMIT: usize = 128;
 const BACKFILL_BATCH_SIZE: usize = 128;
+/// How many ids to ask for at a time.  The server may well give less.
+const ID_PAGE_SIZE: usize = 5000;
+/// How many matches of a search are fetched ahead of the backfill.
+const MAX_FETCHED_AHEAD: usize = 512;
 /// How much text to take of each part of a message at first.
 ///
 /// This asks for attached text files along with the body, as the server only
@@ -781,6 +787,20 @@ impl MailBackend for JmapBackend {
         inner.noting_refusal(inner.runtime.block_on(inner.load_thread(message_id)))
     }
 
+    fn search(&self, mailbox: MailboxKind, query: &str) -> Result<Vec<MessageId>> {
+        let inner = self.inner()?;
+        inner.noting_refusal(inner.runtime.block_on(inner.search(mailbox, query)))
+    }
+
+    fn searches_everywhere(&self) -> bool {
+        true
+    }
+
+    fn search_everywhere(&self, query: &str) -> Result<FoundMessages> {
+        let inner = self.inner()?;
+        inner.noting_refusal(inner.runtime.block_on(inner.search_everywhere(query)))
+    }
+
     fn apply_actions(&self, actions: Vec<Action>) -> Result<mpsc::Receiver<ActionStatus>> {
         let (tx, rx) = mpsc::channel();
         let inner = self.inner()?;
@@ -1080,7 +1100,8 @@ impl JmapInner {
         for (index, data) in emails.into_iter().enumerate() {
             let (message_id, uid) = state.ensure_ids(&data.jmap_id);
             let seq = total.saturating_sub(start_position + index).max(1) as u32;
-            let message = build_message(message_id, uid, seq, &data, &mailbox_cache, mailbox)?;
+            let message =
+                build_message(message_id, uid, seq, &data, &mailbox_cache, Some(mailbox))?;
 
             if !listed.contains(&message_id) {
                 added_ids.push(message_id);
@@ -1245,7 +1266,7 @@ impl JmapInner {
                 continue;
             }
             let (id, uid) = state.ensure_ids(&data.jmap_id);
-            let message = build_message(id, uid, 0, &data, &mailboxes, mailbox)?;
+            let message = build_message(id, uid, 0, &data, &mailboxes, Some(mailbox))?;
             if message.draft {
                 continue;
             }
@@ -1259,6 +1280,160 @@ impl JmapInner {
             });
         }
         Ok(messages)
+    }
+
+    /// See [`MailBackend::search`].
+    async fn search(&self, mailbox: MailboxKind, query: &str) -> Result<Vec<MessageId>> {
+        let text = email::query::Filter::text(query);
+        let filter = match self.mailboxes.lock().await.filter_for(mailbox)? {
+            Some(filter) => Filter::and([filter, text]),
+            None => text.into(),
+        };
+        let mut found = Vec::new();
+        loop {
+            let mut page = self
+                .query_emails(Some(filter.clone()), found.len(), ID_PAGE_SIZE)
+                .await
+                .with_context(|| format!("searching {mailbox}"))?;
+            let ids = page.take_ids();
+            let is_last = ids.is_empty();
+            found.extend(ids);
+            if is_last || page.total().is_some_and(|total| found.len() >= total) {
+                break;
+            }
+        }
+
+        // Without this, they turn up later.
+        if let Err(err) = self.load_ahead(mailbox, &found).await {
+            debug_logging::log_session(format_args!("loading matches failed: {err:?}"));
+        }
+        let mut state = self.state.lock().await;
+        Ok(found.iter().map(|id| state.ensure_ids(id).0).collect())
+    }
+
+    /// See [`MailBackend::search_everywhere`].
+    async fn search_everywhere(&self, query: &str) -> Result<FoundMessages> {
+        let mailboxes = self.mailboxes.lock().await.clone();
+        let mut conditions = vec![email::query::Filter::text(query)];
+        let hidden = mailboxes.ids_for_kinds(&[MailboxKind::Trash, MailboxKind::Spam]);
+        if !hidden.is_empty() {
+            conditions.push(email::query::Filter::in_mailbox_other_than(hidden));
+        }
+        let filter = Filter::and(conditions);
+        let mut ids: Vec<String> = Vec::new();
+        let mut total = 0;
+        while ids.len() < MAX_FOUND {
+            let mut page = self
+                .query_emails(Some(filter.clone()), ids.len(), MAX_FOUND - ids.len())
+                .await
+                .context("searching all folders")?;
+            let found = page.take_ids();
+            let is_last = found.is_empty();
+            ids.extend(found);
+            total = page.total().unwrap_or(ids.len());
+            if is_last || ids.len() >= total {
+                break;
+            }
+        }
+
+        let open = self.current_mailbox();
+        let mut messages = Vec::new();
+        for ids in ids.chunks(BACKFILL_BATCH_SIZE) {
+            let mut emails = self.fetch_listed(ids).await?;
+            let mut state = self.state.lock().await;
+            for data in ids.iter().filter_map(|id| emails.remove(id)) {
+                let (id, uid) = state.ensure_ids(&data.jmap_id);
+                let message = build_message(id, uid, 0, &data, &mailboxes, None)?;
+                messages.push((message, mailboxes.main_folder(&data.mailbox_ids)));
+                // For what is done to it later, just like the rest of a thread.
+                let message = build_message(id, uid, 0, &data, &mailboxes, Some(open))?;
+                state.messages.entry(id).or_insert(StoredMessage {
+                    message,
+                    jmap_id: data.jmap_id,
+                    received_at: data.received_at,
+                });
+            }
+        }
+        messages.reverse();
+        Ok(FoundMessages {
+            total: total.max(messages.len()),
+            messages,
+        })
+    }
+
+    /// List those of `found`, latest first, that the backfill has yet to get to.
+    async fn load_ahead(&self, mailbox: MailboxKind, found: &[String]) -> Result<()> {
+        let (mut missing, mut position) = {
+            let state = self.state.lock().await;
+            if state.current_mailbox != Some(mailbox) {
+                return Ok(());
+            }
+            let listed: HashSet<MessageId> = state.current_sequence.iter().copied().collect();
+            let is_listed = |id: &String| {
+                let id = state.jmap_to_id.get(id);
+                id.is_some_and(|id| listed.contains(id))
+            };
+            let missing = found.iter().filter(|id| !is_listed(id)).cloned();
+            (
+                missing.take(MAX_FETCHED_AHEAD).collect::<HashSet<_>>(),
+                state.next_cursor_index(),
+            )
+        };
+
+        // Where they are in the mailbox, which is where they go in the list.
+        // The answer to the search does not tell.
+        let filter = self.mailboxes.lock().await.filter_for(mailbox)?;
+        let mut places = Vec::new();
+        while !missing.is_empty() {
+            let page = self
+                .query_emails(filter.clone().map(Filter::from), position, ID_PAGE_SIZE)
+                .await?;
+            let ids = page.ids();
+            if ids.is_empty() {
+                break;
+            }
+            let total = page.total().unwrap_or(position + ids.len());
+            for (offset, id) in ids.iter().enumerate() {
+                if missing.remove(id) {
+                    let seq = total.saturating_sub(position + offset).max(1) as u32;
+                    places.push((id.clone(), seq));
+                }
+            }
+            position += ids.len();
+        }
+
+        let mailboxes = self.mailboxes.lock().await.clone();
+        for places in places.chunks(BACKFILL_BATCH_SIZE) {
+            let ids: Vec<&str> = places.iter().map(|(id, _)| id.as_str()).collect();
+            let mut emails = self.fetch_listed(&ids).await?;
+
+            let mut state = self.state.lock().await;
+            if state.current_mailbox != Some(mailbox) {
+                return Ok(());
+            }
+            let mut entries = Vec::new();
+            for (id, seq) in places {
+                let Some(data) = emails.remove(id) else {
+                    continue;
+                };
+                let (message_id, uid) = state.ensure_ids(id);
+                if state.current_sequence.contains(&message_id) {
+                    continue;
+                }
+                let message =
+                    build_message(message_id, uid, *seq, &data, &mailboxes, Some(mailbox))?;
+                let stored = StoredMessage {
+                    message,
+                    jmap_id: data.jmap_id,
+                    received_at: data.received_at,
+                };
+                entries.push((message_id, stored));
+            }
+            for message in state.append_backfill(entries) {
+                self.emit_event(mailbox, BackendEvent::NewMessage(message));
+            }
+        }
+        Ok(())
     }
 
     /// Everything [`build_message_content`] needs: with `limit`, up to that
@@ -2236,7 +2411,8 @@ impl JmapInner {
                         continue;
                     }
                     let seq = total.saturating_sub(start_position + offset).max(1) as u32;
-                    match build_message(message_id, uid, seq, &data, &mailbox_cache, mailbox) {
+                    match build_message(message_id, uid, seq, &data, &mailbox_cache, Some(mailbox))
+                    {
                         Ok(message) => entries.push((
                             message_id,
                             StoredMessage {
@@ -2315,27 +2491,9 @@ impl JmapInner {
         let filter = cache.filter_for(mailbox)?;
         drop(cache);
 
-        let client = self.client();
-        let mut request = client.build();
-        let query = request.query_email();
-        if let Some(filter) = filter {
-            query.filter(filter);
-        }
-        query
-            .sort([email::query::Comparator::received_at().descending()])
-            .limit(limit)
-            .calculate_total(true);
-        if position > 0 {
-            query.position(position as i32);
-        }
-        let trace = debug_logging::request(
-            "Email/query",
-            format_args!("mailbox={mailbox} position={position} limit={limit}"),
-        );
-        let mut query_response = trace
-            .response(request.send_query_email().await, |response| {
-                format!("total={:?} ids={}", response.total(), response.ids().len())
-            })
+        let mut query_response = self
+            .query_emails(filter.map(Filter::from), position, limit)
+            .await
             .context("querying mailbox messages")?;
         let total = query_response
             .total()
@@ -2351,27 +2509,7 @@ impl JmapInner {
             });
         }
 
-        let client = self.client();
-        let mut request = client.build();
-        let get = request.get_email();
-        get.ids(ids.iter().map(|id| id.as_str()));
-        get.properties(listed_properties());
-        let trace = debug_logging::request(
-            "Email/get",
-            format_args!("mailbox={mailbox} ids={} properties=envelope", ids.len()),
-        );
-        let mut response = trace
-            .response(request.send_get_email().await, |response| {
-                format!("emails={}", response.list().len())
-            })
-            .context("fetching mailbox messages")?;
-
-        let mut email_map: HashMap<String, FetchedEmail> = response
-            .take_list()
-            .into_iter()
-            .filter_map(FetchedEmail::from_email)
-            .map(|e| (e.jmap_id.clone(), e))
-            .collect();
+        let mut email_map = self.fetch_listed(&ids).await?;
         let emails: Vec<FetchedEmail> = ids
             .iter()
             .filter_map(|id| email_map.remove(id.as_str()))
@@ -2389,6 +2527,63 @@ impl JmapInner {
             has_more,
             start_position: position,
         })
+    }
+
+    /// The ids of the emails that match `filter`, latest first, from `position`
+    /// on.
+    async fn query_emails(
+        &self,
+        filter: Option<Filter<email::query::Filter>>,
+        position: usize,
+        limit: usize,
+    ) -> Result<QueryResponse, JmapError> {
+        let client = self.client();
+        let mut request = client.build();
+        let query = request.query_email();
+        if let Some(filter) = filter {
+            query.filter(filter);
+        }
+        query
+            .sort([email::query::Comparator::received_at().descending()])
+            .limit(limit)
+            .calculate_total(true);
+        if position > 0 {
+            query.position(position as i32);
+        }
+        let trace = debug_logging::request(
+            "Email/query",
+            format_args!("position={position} limit={limit}"),
+        );
+        trace.response(request.send_query_email().await, |response| {
+            format!("total={:?} ids={}", response.total(), response.ids().len())
+        })
+    }
+
+    /// What the message list shows of these emails, by their ids.
+    async fn fetch_listed<S: AsRef<str>>(
+        &self,
+        ids: &[S],
+    ) -> Result<HashMap<String, FetchedEmail>> {
+        let client = self.client();
+        let mut request = client.build();
+        let get = request.get_email();
+        get.ids(ids.iter().map(|id| id.as_ref()));
+        get.properties(listed_properties());
+        let trace = debug_logging::request(
+            "Email/get",
+            format_args!("ids={} properties=envelope", ids.len()),
+        );
+        let mut response = trace
+            .response(request.send_get_email().await, |response| {
+                format!("emails={}", response.list().len())
+            })
+            .context("fetching mailbox messages")?;
+        Ok(response
+            .take_list()
+            .into_iter()
+            .filter_map(FetchedEmail::from_email)
+            .map(|email| (email.jmap_id.clone(), email))
+            .collect())
     }
 
     async fn load_mailboxes(client: &Client) -> Result<MailboxCache> {
@@ -2588,6 +2783,36 @@ impl MailboxCache {
         }
     }
 
+    fn kind_of(&self, id: &str, info: &MailboxInfo) -> MailboxKind {
+        let mut known = self.by_kind.iter();
+        known.find(|(_, known)| *known == id).map_or_else(
+            || MailboxKind::Folder(Folder::intern(id, &info.path)),
+            |(kind, _)| *kind,
+        )
+    }
+
+    /// The one of these mailboxes that a message counts as being in: see
+    /// [`FoundMessages::messages`].
+    fn main_folder(&self, ids: &[String]) -> MailboxKind {
+        let kinds: Vec<MailboxKind> = ids
+            .iter()
+            .filter_map(|id| Some(self.kind_of(id, self.by_id.get(id)?)))
+            .collect();
+        [
+            MailboxKind::Inbox,
+            MailboxKind::Drafts,
+            MailboxKind::Sent,
+            MailboxKind::Archive,
+        ]
+        .into_iter()
+        .find(|kind| kinds.contains(kind))
+        .or_else(|| {
+            let mut kinds = kinds.iter().copied();
+            kinds.find(|kind| matches!(kind, MailboxKind::Folder(_)))
+        })
+        .unwrap_or(MailboxKind::Archive)
+    }
+
     fn id_for_kind(&self, kind: MailboxKind) -> Option<&String> {
         match kind {
             MailboxKind::Folder(folder) => {
@@ -2625,12 +2850,7 @@ impl MailboxCache {
     fn folders(&self) -> Vec<MailboxKind> {
         let mut folders = vec![MailboxKind::Starred, MailboxKind::Important];
         for (id, info) in &self.by_id {
-            let kind = self
-                .by_kind
-                .iter()
-                .find(|(_, known)| *known == id)
-                .map(|(kind, _)| *kind)
-                .unwrap_or_else(|| MailboxKind::Folder(Folder::intern(id, &info.path)));
+            let kind = self.kind_of(id, info);
             if !folders.contains(&kind) {
                 folders.push(kind);
             }
@@ -3016,7 +3236,7 @@ fn build_message(
     seq: u32,
     data: &FetchedEmail,
     cache: &MailboxCache,
-    mailbox: MailboxKind,
+    mailbox: Option<MailboxKind>,
 ) -> Result<Message> {
     let sent = data
         .sent_at
@@ -3056,8 +3276,9 @@ fn build_message(
     // mailbox that is currently open never earns a label of its own — only the
     // *other* mailboxes a message belongs to carry information.  Matching by id
     // rather than by name also keeps this working for servers that hand out
-    // localized mailbox names.
-    let current_mailbox_id = cache.id_for_kind(mailbox);
+    // localized mailbox names.  Without one, as in the results of a search, all
+    // of them do.
+    let current_mailbox_id = mailbox.and_then(|mailbox| cache.id_for_kind(mailbox));
     let mut labels = Vec::new();
     for mailbox_id in &data.mailbox_ids {
         if Some(mailbox_id) == current_mailbox_id {
@@ -3068,7 +3289,7 @@ fn build_message(
         }
     }
     if starred
-        && mailbox != MailboxKind::Starred
+        && mailbox != Some(MailboxKind::Starred)
         && !labels
             .iter()
             .any(|label| label.eq_ignore_ascii_case("Starred"))
@@ -3076,7 +3297,7 @@ fn build_message(
         labels.push("Starred".to_string());
     }
     if important
-        && mailbox != MailboxKind::Important
+        && mailbox != Some(MailboxKind::Important)
         && !labels
             .iter()
             .any(|label| label.eq_ignore_ascii_case("Important"))
@@ -4286,6 +4507,161 @@ mod tests {
         assert_eq!(calls[2][1]["#ids"]["resultOf"], calls[1][2]);
     }
 
+    /// Of a mailbox with ten messages, two have been listed when a search finds
+    /// one of those and two others.
+    #[test]
+    fn a_search_brings_up_messages_before_the_backfill_does() {
+        let (port, server) = fake_jmap_server_with(6, 0, move |_, body| {
+            if body.contains("Mailbox/get") {
+                return Some(method_responses(&[(
+                    "Mailbox/get",
+                    serde_json::json!({
+                        "accountId": "u1", "state": "1", "notFound": [],
+                        "list": [{"id": "inbox", "name": "Inbox", "role": "inbox"}]
+                    }),
+                )]));
+            }
+            let query = |position: usize, total: usize, ids: &[&str]| {
+                let answer = serde_json::json!({
+                    "accountId": "u1", "queryState": "1", "canCalculateChanges": false,
+                    "position": position, "total": total, "ids": ids
+                });
+                Some(method_responses(&[("Email/query", answer)]))
+            };
+            if body.contains("\"text\"") {
+                return query(0, 3, &["M2", "M5", "M9"]);
+            }
+            if body.contains("Email/query") {
+                return query(2, 10, &["M3", "M4", "M5", "M6", "M7", "M8", "M9", "M10"]);
+            }
+            body.contains("Email/get").then(|| {
+                let email = |id: &str| {
+                    serde_json::json!({
+                        "id": id, "subject": id, "mailboxIds": {"inbox": true},
+                        "keywords": {}, "size": 10
+                    })
+                };
+                let answer = serde_json::json!({
+                    "accountId": "u1", "state": "1", "notFound": [],
+                    "list": [email("M5"), email("M9")]
+                });
+                method_responses(&[("Email/get", answer)])
+            })
+        });
+        let backend = backend_at(port);
+        let inner = backend.inner().expect("a session");
+        let (sender, events) = mpsc::channel();
+        *inner.events.lock().unwrap() = Some(sender);
+        inner.runtime.block_on(async {
+            let mut state = inner.state.lock().await;
+            *state = listing(&[1, 2], 2);
+            state.next_message_id = 2;
+            state.jmap_to_id = [("M1".to_string(), 1), ("M2".to_string(), 2)].into();
+        });
+
+        let found = backend.search(MailboxKind::Inbox, "plan");
+        assert_eq!(found.expect("matches"), [2, 3, 4]);
+        let announced: Vec<_> = events
+            .try_iter()
+            .map(|event| match event {
+                BackendEvent::NewMessage(message) => (message.id, message.subject, message.seq),
+                other => panic!("unexpected: {other:?}"),
+            })
+            .collect();
+        // The latest message is the last of the ten.
+        assert_eq!(
+            announced,
+            [(4, "M9".to_string(), 2), (3, "M5".to_string(), 6)]
+        );
+        let cursor = inner
+            .runtime
+            .block_on(async { inner.state.lock().await.next_cursor_index() });
+        assert_eq!(cursor, 2, "the backfill goes on where it was");
+
+        let seen = server.join().expect("the server thread to finish");
+        let request: serde_json::Value = serde_json::from_str(&seen[3].body).unwrap();
+        let conditions = &request["methodCalls"][0][1]["filter"]["conditions"];
+        assert_eq!(conditions[0]["inMailbox"], "inbox");
+        assert_eq!(conditions[1]["text"], "plan");
+    }
+
+    #[test]
+    fn a_search_in_all_folders_says_where_the_messages_are() {
+        let (port, server) = fake_jmap_server_with(5, 0, move |_, body| {
+            if body.contains("Mailbox/get") {
+                let mailbox = |id: &str, role: Option<&str>| serde_json::json!({"id": id, "name": id, "role": role});
+                return Some(method_responses(&[(
+                    "Mailbox/get",
+                    serde_json::json!({
+                        "accountId": "u1", "state": "1", "notFound": [],
+                        "list": [
+                            mailbox("inbox", Some("inbox")), mailbox("gone", Some("trash")),
+                            mailbox("junk", Some("junk")), mailbox("old", Some("archive")),
+                            mailbox("work", None),
+                        ]
+                    }),
+                )]));
+            }
+            if body.contains("Email/query") {
+                let answer = serde_json::json!({
+                    "accountId": "u1", "queryState": "1", "canCalculateChanges": false,
+                    "position": 0, "total": 3, "ids": ["M3", "M2", "M1"]
+                });
+                return Some(method_responses(&[("Email/query", answer)]));
+            }
+            body.contains("Email/get").then(|| {
+                let email = |id: &str, mailboxes: &[&str]| {
+                    let mailboxes: HashMap<_, _> = mailboxes.iter().map(|id| (id, true)).collect();
+                    serde_json::json!({
+                        "id": id, "subject": id, "mailboxIds": mailboxes,
+                        "keywords": {"$seen": true}, "size": 10
+                    })
+                };
+                let answer = serde_json::json!({
+                    "accountId": "u1", "state": "1", "notFound": [],
+                    "list": [
+                        email("M1", &["work"]), email("M2", &["work", "old"]),
+                        email("M3", &["work", "inbox"]),
+                    ]
+                });
+                method_responses(&[("Email/get", answer)])
+            })
+        });
+        let backend = backend_at(port);
+        let found = backend.search_everywhere("plan").expect("matches");
+        assert_eq!(found.total, 3);
+        let folders: Vec<_> = found
+            .messages
+            .iter()
+            .map(|(message, folder)| (message.subject.as_str(), *folder))
+            .collect();
+        let work = MailboxKind::Folder(Folder::intern("work", "work"));
+        assert_eq!(
+            folders,
+            [
+                ("M1", work),
+                ("M2", MailboxKind::Archive),
+                ("M3", MailboxKind::Inbox)
+            ]
+        );
+        // Unlike in a folder, none of them goes without saying.
+        let mut labels = found.messages[2].0.labels.clone();
+        labels.sort();
+        assert_eq!(labels, ["inbox", "work"]);
+        // They can be acted on.
+        let inner = backend.inner().expect("a session");
+        let id = found.messages[0].0.id;
+        let known = inner.runtime.block_on(inner.lookup_message(id));
+        assert_eq!(known.expect("a known message"), "M1");
+
+        let seen = server.join().expect("the server thread to finish");
+        let request: serde_json::Value = serde_json::from_str(&seen[3].body).unwrap();
+        let conditions = &request["methodCalls"][0][1]["filter"]["conditions"];
+        assert_eq!(conditions[0]["text"], "plan");
+        let others = conditions[1]["inMailboxOtherThan"].as_array().unwrap();
+        assert!(others.len() == 2 && others.contains(&"gone".into()));
+    }
+
     #[test]
     fn the_source_of_a_message_is_downloaded_as_it_is() {
         const SOURCE: &str =
@@ -4854,7 +5230,7 @@ mod tests {
     }
 
     fn labels_in(mailbox: MailboxKind, data: &FetchedEmail, cache: &MailboxCache) -> Vec<String> {
-        build_message(1, 1, 1, data, cache, mailbox)
+        build_message(1, 1, 1, data, cache, Some(mailbox))
             .expect("message builds")
             .labels
     }
@@ -4973,12 +5349,26 @@ mod tests {
         let cache = standard_cache();
         let wire = ["mb-inbox", "mb-news", "mb-archive", "mb-sent"];
 
-        let first = build_message(1, 1, 1, &parse_email(&wire), &cache, MailboxKind::Inbox)
-            .expect("message builds");
+        let first = build_message(
+            1,
+            1,
+            1,
+            &parse_email(&wire),
+            &cache,
+            Some(MailboxKind::Inbox),
+        )
+        .expect("message builds");
 
         for poll in 0..64 {
-            let again = build_message(1, 1, 1, &parse_email(&wire), &cache, MailboxKind::Inbox)
-                .expect("message builds");
+            let again = build_message(
+                1,
+                1,
+                1,
+                &parse_email(&wire),
+                &cache,
+                Some(MailboxKind::Inbox),
+            )
+            .expect("message builds");
             assert!(
                 !flags_changed(&first, &again),
                 "poll {poll} reported a change: {:?} -> {:?}",
@@ -5089,7 +5479,7 @@ mod tests {
     fn a_draft_is_told_by_its_keyword_and_not_by_a_mailbox_name() {
         let cache = cache(&[("m1", "RFC drafts", None), ("m2", "Notes", None)]);
         let is_draft = |data: &FetchedEmail| {
-            build_message(1, 1, 1, data, &cache, MailboxKind::Inbox)
+            build_message(1, 1, 1, data, &cache, Some(MailboxKind::Inbox))
                 .unwrap()
                 .draft
         };
@@ -5619,7 +6009,7 @@ mod tests {
             1,
             &data,
             &standard_cache(),
-            MailboxKind::Inbox,
+            Some(MailboxKind::Inbox),
         )
         .expect("message builds");
         StoredMessage {

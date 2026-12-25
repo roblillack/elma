@@ -42,6 +42,10 @@ impl MailBackend for UnavailableBackend {
         self.refuse()
     }
 
+    fn search(&self, _mailbox: MailboxKind, _query: &str) -> Result<Vec<MessageId>> {
+        self.refuse()
+    }
+
     fn apply_actions(&self, _actions: Vec<Action>) -> Result<Receiver<ActionStatus>> {
         self.refuse()
     }

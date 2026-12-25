@@ -11,7 +11,7 @@ offering a modern feature set out-of-the-box.
 Features include:
 
 - Crisp HTML email rendering,
-- Server-side search, spam handling, and draft management,
+- Full-text search on the server, spam handling, and draft management,
 - Threads, drawn the way Mutt does it,
 - Support for special-use mailboxes and labels, like starring and marking as important,
 - Multiple account support,
@@ -135,6 +135,8 @@ there is something better, Elma can do more:
 | --- | --- | --- | --- |
 | [Threads](#threads) in an open message | across folders | across folders | in the open folder |
 | Archive, Sent, Trash and so on | known | named by the server | named by the server, or guessed |
+| [Search](#searching) on the server | with Gmail's search operators | full text | full text, slow on some servers |
+| [Search](#searching) in all folders | yes | yes | no, one folder at a time |
 | Labels | yes | the other folders a message is in | no |
 | Sending | SMTP, already set up | JMAP, nothing to set up | SMTP, to be set up |
 | Copy in Sent | kept by the server | kept by the server | uploaded separately |
@@ -452,6 +454,41 @@ thread_map = true          # false: no map of the thread in an open message
 
 `threads` is only about the message list. The map, and `n` / `p` in an open
 message, work without it, and those keys also work without the map.
+
+### Searching
+
+`/` searches the open folder. While you type, the list is filtered by sender,
+recipients and subject, among the messages that are loaded. `Enter` keeps the
+filter and goes back to the list, and `Esc` ends the search.
+
+`Tab` has the server search the folder instead, before or after `Enter`. That also
+finds what is in the text of the messages, and messages that have not been loaded
+yet. Up to 500 or so of these are loaded right away, the latest first. If there are
+more, they are added to the list as the folder goes on loading.
+
+`Tab` once more has it search all folders except _Spam_ and _Trash_, on `gmail` and
+`jmap` accounts. The results, or the latest 500 of them, take the place of the folder
+in the message list, and the labels say where each one is. They work like any other
+messages: you can open, answer, move, label and archive them, and what a key does
+goes by the folder the message is in. New matches do not show up by themselves;
+`F5` searches again. `Esc` goes back to the folder, which has been kept up to date in
+the meantime. The next `Tab` does so as well, and filters it.
+
+On `imap` accounts, `Tab` goes back to the filter right after the folder. IMAP can only
+search one folder at a time, and going through all of them would take most servers too
+long. To find a message there, open the folder it could be in and search that.
+
+What a query can say is up to the server:
+
+- `gmail` accounts take everything Gmail's own search field does, such as
+  `from:ada has:attachment older_than:1y`.
+- `jmap` accounts look for all of the words, and for `"quoted phrases"`. Servers may
+  support more than that.
+- `imap` accounts look for all of the words and `"quoted phrases"`. A server without
+  an index has to read the whole folder for that, which can take a while.
+
+On Gmail, a search in all folders goes through _All Mail_. If you have hidden that from
+other programs, turn on _Show in IMAP_ for it in the label settings of Gmail.
 
 ### Acting on messages
 

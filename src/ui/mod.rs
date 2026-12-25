@@ -10,7 +10,7 @@ use crate::app::{
     ActiveView, App, AttachmentUse, ComposeButton, ComposeField, ComposeFocus, ComposeState,
     FolderListState, FolderPicker, FolderPurpose, LoadPhase, LoadingState, MessageLayout,
     MessageViewState, PipeState, ProgressMode, SaveAttachmentDialog, SaveAttachmentFocus,
-    SecurityToggle, ShortcutMenu, byte_index_for, expand_tabs,
+    SearchScope, SearchSource, SecurityToggle, ShortcutMenu, byte_index_for, expand_tabs,
 };
 use crate::calendar::{Answer, Invitation};
 use crate::clock;
@@ -758,11 +758,25 @@ fn render_search_panel(
         return None;
     }
 
-    let label = "Find: ";
+    let scope = app.search_scope();
+    let label = match scope {
+        SearchScope::Loaded => "Find: ",
+        SearchScope::Folder => "Find on the server: ",
+        SearchScope::Everywhere => "Find in all folders: ",
+    };
     let label_width = label.width() as u16;
     let (visible, cursor_col) =
         text_field_view(value, cursor, area.width.saturating_sub(label_width));
-    let help = " (input search terms; press <Enter> to activate, <Esc> to cancel)";
+    let enter = match scope {
+        SearchScope::Loaded => "activate",
+        SearchScope::Folder | SearchScope::Everywhere => "search",
+    };
+    let tab = match app.next_search_scope() {
+        SearchScope::Loaded => "filter the list instead",
+        SearchScope::Folder => "search on the server",
+        SearchScope::Everywhere => "search all folders",
+    };
+    let help = format!(" (<Enter> to {enter}, <Tab> to {tab}, <Esc> to cancel)");
 
     let spans = vec![
         Span::raw(label),
@@ -789,15 +803,38 @@ fn render_search_popup(frame: &mut Frame<'_>, area: Rect, app: &App, surface: Su
     let margin_top: u16 = 1;
     let margin_right: u16 = 3;
 
-    let line1 = "Showing results for:";
+    let is_everywhere = app.search_scope() == SearchScope::Everywhere;
+    let line1 = match app.search_source() {
+        SearchSource::Loaded => "Showing results for:".to_string(),
+        SearchSource::Waiting(elapsed) if is_everywhere => {
+            progress_text("Searching all folders for:", elapsed)
+        }
+        SearchSource::Waiting(elapsed) => progress_text("Searching the server for:", elapsed),
+        SearchSource::Server if is_everywhere => "Found in all folders for:".to_string(),
+        SearchSource::Server => "Found on the server for:".to_string(),
+        SearchSource::Failed(_) => "The server did not search for:".to_string(),
+    };
+    let reason = match app.search_source() {
+        SearchSource::Failed(reason) => reason,
+        _ => "",
+    };
     // 1 char padding on each side inside the border
-    let inner_width = (line1.len() as u16).max(value.width() as u16) + 2;
+    let inner_width = text_width(&line1).max(value.width()) as u16 + 2;
 
-    let bottom_label = "/:Change  Esc:Clear";
-    let inner_width = inner_width.max(bottom_label.len() as u16);
+    let toggle = match app.next_search_scope() {
+        SearchScope::Loaded => "Filter list",
+        SearchScope::Folder => "Search server",
+        SearchScope::Everywhere => "Search all folders",
+    };
+    let hints = [("/", "Change"), ("Tab", toggle), ("Esc", "Clear")];
+    let hints_width = surface.key_hints(&hints).width() as u16;
+    let inner_width = inner_width.max(hints_width);
 
     let width = inner_width + 2; // borders only; padding handled by Block
-    let height = 2 + 2; // 2 content lines + 2 border
+    // It is a sentence, so it wraps, with room for the words that do not fit.
+    let reason_width = usize::from(inner_width).saturating_sub(12).max(1);
+    let reason_height = text_width(reason).div_ceil(reason_width).min(6) as u16;
+    let height = 2 + reason_height + 2; // 2 content lines + 2 border
 
     if area.width < width + margin_right || area.height < height + margin_top {
         return;
@@ -807,9 +844,8 @@ fn render_search_popup(frame: &mut Frame<'_>, area: Rect, app: &App, surface: Su
     let y = area.y + margin_top;
     let popup_area = Rect::new(x, y, width, height);
 
-    const HINTS: [(&str, &str); 2] = [("/", "Change"), ("Esc", "Clear")];
     app.clicks().add(popup_area, Click::Nothing);
-    app.clicks().add_hints(popup_area, &HINTS);
+    app.clicks().add_hints(popup_area, &hints);
 
     let popup_style = surface.style();
     let text_style = surface.text_style();
@@ -820,18 +856,24 @@ fn render_search_popup(frame: &mut Frame<'_>, area: Rect, app: &App, surface: Su
         .border_style(surface.border_style())
         .border_type(surface.border_type())
         .title_top(surface.title("Search"))
-        .title_bottom(surface.key_hints(&HINTS))
+        .title_bottom(surface.key_hints(&hints))
         .padding(Padding::horizontal(1));
 
     let value_style = text_style.add_modifier(Modifier::BOLD);
 
-    let lines = vec![
+    let mut lines = vec![
         Line::from(Span::styled(line1, text_style)),
         Line::from(Span::styled(value, value_style)),
     ];
+    if !reason.is_empty() {
+        lines.push(Line::from(Span::styled(reason, surface.warning_style())));
+    }
 
     frame.render_widget(Clear, popup_area);
-    let paragraph = Paragraph::new(lines).style(popup_style).block(block);
+    let paragraph = Paragraph::new(lines)
+        .style(popup_style)
+        .wrap(Wrap { trim: true })
+        .block(block);
     frame.render_widget(paragraph, popup_area);
 }
 

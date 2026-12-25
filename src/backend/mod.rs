@@ -113,6 +113,21 @@ pub struct MailboxSnapshot {
     pub messages: Vec<Message>,
 }
 
+/// How many matches of a search in all folders to list at most.
+pub(crate) const MAX_FOUND: usize = 500;
+
+/// What [`MailBackend::search_everywhere`] came up with.
+#[derive(Clone, Debug, Default)]
+pub struct FoundMessages {
+    /// How many matches there are, of which `messages` may only be the latest.
+    pub total: usize,
+    /// The messages in the order a mailbox lists them, oldest first, each with
+    /// the folder it is in.  Of several, that is the one that says most about
+    /// what can be done to it: the inbox before the archive, and any of the
+    /// standard ones before the account's own.
+    pub messages: Vec<(Message, MailboxKind)>,
+}
+
 /// Data associated with an outgoing message created from the compose view.
 #[derive(Clone, Debug, Default)]
 pub struct OutgoingMessage {
@@ -399,6 +414,36 @@ pub trait MailBackend: Send + Sync {
     /// Called from a worker thread, so blocking here is expected.
     fn load_thread(&self, _message_id: MessageId) -> Result<Vec<Message>> {
         Ok(Vec::new())
+    }
+    /// Search the text and the headers of everything in `mailbox`, the open one,
+    /// and answer with what matches.
+    ///
+    /// Matches that have not been listed yet are announced as
+    /// [`BackendEvent::NewMessage`], the latest of them right away and the rest
+    /// as the mailbox goes on loading.
+    ///
+    /// Called from a worker thread, so blocking here is expected.
+    fn search(&self, _mailbox: MailboxKind, _query: &str) -> Result<Vec<MessageId>> {
+        Err(anyhow::anyhow!("this account cannot be searched"))
+    }
+    /// Whether [`search_everywhere`](MailBackend::search_everywhere) works, as
+    /// far as is known by now.
+    ///
+    /// Called on the UI thread, just like [`Self::own_addresses`].
+    fn searches_everywhere(&self) -> bool {
+        false
+    }
+    /// Search the text and the headers of everything in the account, except for
+    /// spam and what is in the trash.
+    ///
+    /// Everything that takes the id of a message takes those of the matches,
+    /// whichever mailbox is open.
+    ///
+    /// Called from a worker thread, so blocking here is expected.
+    fn search_everywhere(&self, _query: &str) -> Result<FoundMessages> {
+        Err(anyhow::anyhow!(
+            "this account can only be searched folder by folder"
+        ))
     }
     /// Begin processing a batch of actions and return a channel with completion updates.
     fn apply_actions(&self, actions: Vec<Action>) -> Result<Receiver<ActionStatus>>;
