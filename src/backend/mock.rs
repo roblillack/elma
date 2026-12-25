@@ -616,6 +616,7 @@ impl MockBackend {
                 // Everything compose attaches is attached outright; nothing
                 // here is referenced by the body.
                 inline: false,
+                content_id: None,
             });
         }
 
@@ -843,6 +844,7 @@ fn generate_mock_attachments(rng: &mut SimpleRng) -> Vec<MessageAttachment> {
                 data: Some(data),
                 blob_id: None,
                 inline: false,
+                content_id: None,
             });
         }
     }
@@ -860,6 +862,7 @@ fn generate_mock_attachments(rng: &mut SimpleRng) -> Vec<MessageAttachment> {
             data: Some(data),
             blob_id: None,
             inline: true,
+            content_id: None,
         });
     }
 

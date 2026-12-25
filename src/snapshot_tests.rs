@@ -655,6 +655,7 @@ fn save_attachment_dialog_asking_about_a_program() {
         data: Some(b"MZ".to_vec()),
         blob_id: None,
         inline: false,
+        content_id: None,
     });
     let mut app = message_view();
     app.app_mut().show_loaded_message(1, content);

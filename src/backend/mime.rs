@@ -8,7 +8,7 @@
 
 use crate::{
     backend::{
-        LeafPart, OutgoingAttachment, OutgoingMessage, PartRole, compose_address,
+        LeafPart, OutgoingAttachment, OutgoingMessage, PartRole, compose_address, content_id,
         list_post_address, mailer_header,
     },
     model::{
@@ -307,6 +307,7 @@ impl Collector<'_> {
                     data: Some(payload),
                     blob_id: None,
                     inline: false,
+                    content_id: None,
                 });
                 self.security.encryption = Some(EncryptionState::Failed(reason));
                 Ok(())
@@ -341,12 +342,15 @@ impl Collector<'_> {
             DispositionType::Inline => Some("inline"),
             _ => None,
         };
-        let content_id = mail.headers.get_first_value("Content-ID");
+        let content_id = mail
+            .headers
+            .get_first_value("Content-ID")
+            .and_then(|value| content_id(&value));
         let role = LeafPart {
             major_type: mail.ctype.mimetype.split('/').next().unwrap_or_default(),
             has_filename: filename.is_some(),
             disposition: disposition_name,
-            has_content_id: content_id.is_some_and(|id| !id.trim().is_empty()),
+            has_content_id: content_id.is_some(),
         }
         .role();
 
@@ -375,6 +379,7 @@ impl Collector<'_> {
                 data: Some(data.clone()),
                 blob_id: None,
                 inline: role == PartRole::Inline,
+                content_id,
             });
         }
         // An attached file is never body text, whatever type it is of.

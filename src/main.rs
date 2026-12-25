@@ -2,6 +2,7 @@ mod action_bar;
 mod action_menu;
 mod app;
 mod backend;
+mod browser_page;
 mod calendar;
 mod clock;
 mod command_history;

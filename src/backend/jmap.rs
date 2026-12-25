@@ -9,7 +9,7 @@ use super::web::WebAddress;
 use crate::{
     backend::{
         ActionStatus, BackendEvent, FAILURES_BEFORE_REPORT, LeafPart, MailBackend, MailboxSnapshot,
-        OutgoingMessage, PartRole, compose_address, list_post_address,
+        OutgoingMessage, PartRole, compose_address, content_id, list_post_address,
         mime::{
             build_compose_message, build_message_content as build_raw_message_content, header_line,
             looks_protected, unfinished_header,
@@ -3215,6 +3215,7 @@ fn build_message_content(email: &JmapEmail) -> Result<MessageContent> {
                 data: None,
                 blob_id: part.blob_id().map(|id| id.to_string()),
                 inline: role == PartRole::Inline,
+                content_id: part.content_id().and_then(content_id),
             })
         })
         .collect();
@@ -3299,7 +3300,7 @@ fn jmap_part_role(part: &EmailBodyPart) -> PartRole {
         major_type: content_type.split('/').next().unwrap_or_default(),
         has_filename: part.name().is_some_and(|name| !name.trim().is_empty()),
         disposition: part.content_disposition(),
-        has_content_id: part.content_id().is_some_and(|cid| !cid.trim().is_empty()),
+        has_content_id: part.content_id().and_then(content_id).is_some(),
     }
     .role()
 }

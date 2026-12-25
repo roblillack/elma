@@ -199,8 +199,8 @@ target host has to be listed in `redirect_hosts` for the redirect to be
 followed; the host in `url` — plus Fastmail's own hosts, for a Fastmail URL — is
 trusted already.
 
-`o` and `O` open the message and the folder at hand in the web interface. Where
-that is comes with Elma for Fastmail; for any other server, say so in the
+`O` opens the message at hand in the web interface, or the folder if there is
+none. Where that is comes with Elma for Fastmail; for any other server, say so in the
 account:
 
 ```toml
@@ -430,14 +430,15 @@ shows everything as it is.
 ### Key bindings
 
 - `?` or `F1` lists the keys of the current view. While composing, `?` is text in a field, and `F1` works everywhere.
-- `.` opens a menu of everything that can be done with the selected or open message, each with its key. Pick with `Up`/`Down` and `Enter`, or press the key. What is rarely needed has no key and is at the end: the menu also [saves the message as an `.eml` file](#saving-a-message).
+- `.` opens a menu of everything that can be done with the selected or open message, each with its key. Pick with `Up`/`Down` and `Enter`, or press the key. What is rarely needed has no key and is at the end: the menu also [saves the message as an `.eml` file](#saving-a-message) and [opens it in the browser with remote content](#viewing-a-message-in-the-browser).
 - `Ctrl+Q` quits to the shell.
 - `Enter`/`Right` opens the selected message; `Esc`/`Left` closes the viewer.
 - `d`, `Delete`, or `Backspace` schedule the message for deletion.
 - `y` schedules the message for archival.
 - `!` schedules the message to move to spam.
 - `m` schedules the message to move to any folder: type part of its name to narrow the list, and press `Enter`.
-- `o` opens the selected or open message in the web interface of its account, and `O` the current folder. This works for Gmail, for Fastmail, and for [other JMAP servers](#jmap-accounts) whose addresses are configured.
+- `o` opens the selected or open message in the browser, see [Viewing a message in the browser](#viewing-a-message-in-the-browser).
+- `O` opens it in the web interface of its account, or the current folder if there is no message. This works for Gmail, for Fastmail, and for [other JMAP servers](#jmap-accounts) whose addresses are configured.
 - `|` hands the selected or open message to a command, see [Piping a message to a command](#piping-a-message-to-a-command).
 - `u` unschedules a pending action (delete/archive/spam/move), or toggles unread/read state on normal messages.
 - `s` toggles the star flag. In the message list `S` does the same; in the
@@ -571,6 +572,16 @@ silently dropped. Replying does not — a reply carries the quoted text, not the
 files that came with it. Inline images stay behind on a forward as well: the
 quoted body no longer references them, so carrying them over would attach a
 signature logo to every forwarded newsletter.
+
+### Viewing a message in the browser
+
+`o` opens the HTML of a message in the browser, for messages that depend on their
+layout or on images. Images that are part of the message are shown. Scripts never
+run, and nothing is loaded from the internet, since that can tell the sender that
+you have read the message. *View with remote content* in the menu (`.`) allows
+remote images, fonts and style sheets for this one time, after asking.
+
+The page is a file only you can read. It is removed when Elma exits.
 
 ### Saving a message
 

@@ -329,6 +329,7 @@ billed against is the one your auditors will ask for.</p>
                 data: Some(b"%PDF-1.4 demo".to_vec()),
                 blob_id: None,
                 inline: false,
+                content_id: None,
             }],
             ..Default::default()
         },
