@@ -1849,9 +1849,7 @@ fn build_subject_cell(
     if !row.tree.is_empty() {
         let tree = fit_tree(&row.tree, remaining / 2);
         remaining -= text_width(&tree);
-        // Striking out the message is not to strike out the tree.
-        let style = Style::new().remove_modifier(Modifier::CROSSED_OUT);
-        spans.push(Span::styled(tree, style));
+        spans.push(Span::raw(tree));
     }
     let label_render = format_labels(&row.labels, remaining, highlighted, theme);
 

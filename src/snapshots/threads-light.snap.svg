@@ -4,9 +4,7 @@
 <text x="0" y="15" fill="#696969" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">^Q:Quit g:GoToMailbox G:Accounts c:Compose Enter:Open s:Star +/=:Important r:Reply y:Archive d:Delet</text>
 <text x="0" y="35" fill="#2e3436" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">     [Mar 12 09:00] anna@example.com      4.2K  Lunch on Thursday?                                  </text>
 <text x="0" y="55" fill="#2e3436" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">     [Mar 12 12:00] dev-list@ratatui.exa  4.2K  ┌─&gt;Re: Widget layout                                </text>
-<text x="0" y="75" fill="#2e3436" textLength="480" lengthAdjust="spacingAndGlyphs" xml:space="preserve" text-decoration="line-through" opacity="0.6">D    [Mar 12 14:00] anna@example.com      4.2K  </text>
-<text x="480" y="75" fill="#2e3436" textLength="30" lengthAdjust="spacingAndGlyphs" xml:space="preserve" opacity="0.6">└─&gt;</text>
-<text x="510" y="75" fill="#2e3436" textLength="490" lengthAdjust="spacingAndGlyphs" xml:space="preserve" text-decoration="line-through" opacity="0.6">                                                 </text>
+<text x="0" y="75" fill="#2e3436" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve" text-decoration="line-through" opacity="0.6">D    [Mar 12 14:00] anna@example.com      4.2K  └─&gt;                                                 </text>
 <text x="0" y="95" fill="#2e3436" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">     [Mar 12 10:00] mira.tomassi@example  4.2K  Release plan                                        </text>
 <text x="0" y="115" fill="#2e3436" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">     [Mar 12 11:00] anna@example.com      4.2K  ├─&gt;                                                 </text>
 <text x="0" y="135" fill="#cc0000" textLength="530" lengthAdjust="spacingAndGlyphs" xml:space="preserve">N    [Mar 12 13:00] mira.tomassi@example  4.2K  │ ├─&gt;</text>
