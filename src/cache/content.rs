@@ -18,6 +18,9 @@ const CHECKSUM: usize = 32;
 /// How often to try to write a file whose folder another Elma keeps deleting.
 const MAX_ATTEMPTS: usize = 10;
 
+/// Where files are until they are complete.
+const INCOMPLETE: &str = ".tmp";
+
 /// A file that is still incomplete after this long never will be complete.
 const ABANDONED_AFTER: Duration = Duration::from_secs(60 * 60);
 
@@ -110,19 +113,30 @@ impl ContentStore {
     }
 
     fn write(&self, path: &Path, parts: &[&[u8]]) -> io::Result<()> {
-        let folder = path.parent().unwrap_or(&self.folder);
-        crate::private_file::create_folder(folder).map_err(|err| {
-            let cause = err.downcast_ref::<io::Error>();
-            let kind = cause.map_or(io::ErrorKind::Other, io::Error::kind);
-            io::Error::new(kind, format!("{err:#}"))
-        })?;
+        let incomplete = self.folder.join(INCOMPLETE);
+        for folder in [path.parent().unwrap_or(&self.folder), &incomplete] {
+            crate::private_file::create_folder(folder).map_err(|err| {
+                let cause = err.downcast_ref::<io::Error>();
+                let kind = cause.map_or(io::ErrorKind::Other, io::Error::kind);
+                io::Error::new(kind, format!("{err:#}"))
+            })?;
+        }
         // Private from the start: that is how tempfile creates one.
-        let mut file = tempfile::Builder::new().prefix(".").tempfile_in(folder)?;
+        let mut file = tempfile::Builder::new()
+            .prefix(".")
+            .tempfile_in(incomplete)?;
         for part in parts {
             file.write_all(part)?;
         }
         file.persist(path).map_err(|err| err.error)?;
         Ok(())
+    }
+
+    /// Delete what an Elma that was killed has left behind.
+    pub(super) fn remove_abandoned(&self) {
+        for file in files(&self.folder.join(INCOMPLETE)) {
+            let _ = fs::remove_file(file.path);
+        }
     }
 
     /// Delete as much as is over the limit.

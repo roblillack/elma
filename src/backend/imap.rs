@@ -2736,7 +2736,7 @@ impl ImapInner {
         // Messages with another one are other messages.
         let folder = digest(name);
         let version = uid_validity.to_string();
-        cache.retain_content(&[&folder], |other| other == version);
+        cache.retain_content(&[&folder], |other| other == version && selected.exists > 0);
 
         let now = selected.highest_mod_seq;
         let known = cache.folder::<CachedMessage>(name, uid_validity);
@@ -8361,6 +8361,24 @@ mod tests {
         }
         assert_eq!(loads(), 2);
         assert!(!folder.path().join("content").exists());
+    }
+
+    /// Without the headers, there is no telling which messages are gone.
+    #[test]
+    fn nothing_is_left_of_the_messages_in_an_empty_mailbox() {
+        let folder = tempfile::tempdir().unwrap();
+        let server = cached_account(1..=5, Some(1));
+        let open = || open_with_cache(&server, folder.path(), ContentLimit::Everything);
+        let (backend, snapshot, _events) = open();
+        let id = snapshot.messages[2].id;
+        backend.load_message(id).expect("a message");
+        quit(backend);
+        let stored = || walk(&folder.path().join("content"));
+        assert_eq!(stored(), 1);
+        std::fs::remove_dir_all(folder.path().join("headers")).unwrap();
+        server.account().uids.clear();
+        quit(open().0);
+        assert_eq!(stored(), 0);
     }
 
     /// The number of files in `folder`.

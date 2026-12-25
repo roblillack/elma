@@ -88,7 +88,10 @@ impl Cache {
         if let Some(store) = &content {
             // The limit may be a lower one than the last time.
             let store = Arc::clone(store);
-            std::thread::spawn(move || store.enforce_limit());
+            std::thread::spawn(move || {
+                store.remove_abandoned();
+                store.enforce_limit();
+            });
         }
         Self {
             folder,
@@ -217,12 +220,14 @@ impl AccountCache {
     /// Do not use the cache any more, as the server cannot be relied upon for
     /// `reason`.  Nothing it is responsible for is kept.
     pub(crate) fn distrust(&self, reason: &str) {
-        self.with_headers(HeaderStore::delete);
-        *lock(&self.headers) = Headers::Closed;
+        // The headers go last: without them, nobody knows what else there is
+        // to delete, should this be interrupted.
         if let Some(content) = lock(&self.content).take() {
             // What cannot be deleted is not going to be read, either.
             let _ = content.remove(&[&self.name]);
         }
+        self.with_headers(HeaderStore::delete);
+        *lock(&self.headers) = Headers::Closed;
         self.report(reason);
     }
 
@@ -363,13 +368,13 @@ impl AccountCache {
 
     /// Forget everything about the account, to start over.
     pub(crate) fn clear(&self) {
+        self.remove_content(&[]);
         if let Some(path) = self.with_headers(HeaderStore::delete) {
             let mut headers = lock(&self.headers);
             // Lets go of the old file before there is a new one.
             *headers = Headers::Closed;
             *headers = Headers::Unopened(path);
         }
-        self.remove_content(&[]);
     }
 
     /// Whether the messages themselves are kept.
@@ -427,6 +432,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     fn cache(folder: &std::path::Path) -> Cache {
         Cache::new(folder.to_path_buf(), true, ContentLimit::Everything)
@@ -554,6 +560,29 @@ mod tests {
         assert!(!folder.path().join("headers").exists());
         assert!(!none.account("rob", &[]).keeps_headers());
         assert!(!folder.path().join("headers").exists());
+    }
+
+    /// An Elma that was killed leaves files behind that it was still writing.
+    #[test]
+    fn files_that_were_never_finished_are_deleted() {
+        let folder = tempfile::tempdir().unwrap();
+        let unfinished = folder.path().join("content/.tmp");
+        fs::create_dir_all(&unfinished).unwrap();
+        let [recent, old] = ["recent", "old"].map(|name| unfinished.join(format!(".{name}")));
+        fs::write(&recent, "x").unwrap();
+        fs::write(&old, "x").unwrap();
+        let yesterday = std::time::SystemTime::now() - Duration::from_secs(24 * 60 * 60);
+        let file = File::options().write(true).open(&old).unwrap();
+        file.set_modified(yesterday).unwrap();
+        let _cache = cache(folder.path());
+        for _ in 0..500 {
+            if !old.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!old.exists());
+        assert!(recent.exists());
     }
 
     /// Another Elma may be running with other settings.

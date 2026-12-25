@@ -2879,10 +2879,12 @@ impl JmapInner {
                 changed_later.extend(stale.iter().cloned());
             }
 
-            cache.advance(&since, changes.new_state(), &stale);
+            // First, as the server does not mention them again once the cache
+            // has moved on.
             for id in changes.destroyed() {
                 cache.remove_content(&[&digest(id)]);
             }
+            cache.advance(&since, changes.new_state(), &stale);
             self.state.lock().await.changed.extend(stale);
 
             let is_stuck = changes.has_more_changes() && changes.new_state() == since;
