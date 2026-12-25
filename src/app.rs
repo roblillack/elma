@@ -10192,6 +10192,12 @@ fn parse_paste_paths(text: &str) -> Vec<String> {
 #[cfg(any(test, feature = "recorder"))]
 #[cfg_attr(not(test), allow(dead_code))]
 impl App {
+    /// Act as if the backend had found `messages` in the open thread.
+    pub(crate) fn add_to_open_thread(&mut self, messages: Vec<Message>) {
+        self.open_thread.found = messages;
+        self.refresh_open_thread();
+    }
+
     /// Whether any worker thread still owes an answer that would change the
     /// screen.  The harness drives [`Self::poll_backend_events`] until this is
     /// false, the way the main loop polls every frame.

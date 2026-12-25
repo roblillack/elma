@@ -1709,15 +1709,21 @@ fn render_message(frame: &mut Frame<'_>, app: &mut App, theme: Theme) {
     app.clicks().add(layout[1], Click::MessageText);
 
     let map = thread_map(app, layout[1], theme);
+    let text_width = message_text_width(app, layout[1].width);
     let clicks = app.clicks().clone();
     if let Some(view) = app.message_view_mut() {
-        render_message_body(frame, view, layout[1], map, &clicks, theme);
+        render_message_body(frame, view, layout[1], text_width, map, &clicks, theme);
     }
 }
 
+/// How much of a window the text of a message makes use of, however wide that is.
+const FULL_TEXT_WIDTH: u16 = 82;
+
 /// The map of the thread around the open message, ready to be drawn next to
-/// the headers.
+/// the headers or, in a wide window, next to the text below them.
 struct MapPopup {
+    /// Whether it is next to the text.
+    floats: bool,
     title: Line<'static>,
     hints: Vec<(&'static str, &'static str)>,
     /// How much is left out, for the right of the line above and below.
@@ -1731,21 +1737,48 @@ struct MapPopup {
 }
 
 impl MapPopup {
-    /// Between the headers and the popup.
+    /// Between the popup and what is to the left of it.
     const GAP: u16 = 1;
     /// The headers do not get narrower than this.
     const MIN_HEADER_WIDTH: u16 = 40;
+    /// It only floats if there is room for this many columns next to the text.
+    const MIN_FLOATING_WIDTH: u16 = 24;
+    /// What is left free to the right of it, if it floats.
+    const MARGIN: u16 = 1;
+    /// The frame and two messages, which is the least there is to show.
+    const MIN_HEIGHT: usize = 4;
+    /// It does not get wider than this, with its frame.
+    const MAX_WIDTH: u16 = 40;
+    /// The frame and a space inside of it, on both sides.
+    const FRAME_WIDTH: u16 = 4;
+
+    /// How wide it is if it floats, in a window that is wide enough for that.
+    fn floating_width(window: u16) -> Option<u16> {
+        let left = window.checked_sub(FULL_TEXT_WIDTH + Self::GAP + Self::MARGIN)?;
+        (left >= Self::MIN_FLOATING_WIDTH).then(|| left.min(Self::MAX_WIDTH))
+    }
 
     /// How many columns the headers lose.
     fn taken(&self) -> u16 {
         self.width + Self::GAP
     }
 
-    /// Draw it at the right of `area`, from top to bottom.
+    /// How many of `rows` to leave free above it, if it floats.
+    fn top_margin(rows: usize) -> usize {
+        usize::from(rows > Self::MIN_HEIGHT)
+    }
+
+    /// Draw it at the right of `area`: as high as it needs to be if it floats,
+    /// and otherwise from top to bottom.
     fn render(self, frame: &mut Frame<'_>, area: Rect, clicks: &Clicks) {
+        let height = match self.floats {
+            true => area.height.min(self.lines.len() as u16 + 2),
+            false => area.height,
+        };
         let popup = Rect {
             x: area.right() - self.width,
             width: self.width,
+            height,
             ..area
         };
         clicks.add(popup, Click::Nothing);
@@ -1773,21 +1806,59 @@ impl MapPopup {
     }
 }
 
+/// How many columns the text of the open message gets.  A map that floats never
+/// covers any of it.
+///
+/// This does not depend on whether there is a place for the map at the moment, or
+/// the text would change as it scrolls.
+fn message_text_width(app: &App, window: u16) -> u16 {
+    match MapPopup::floating_width(window) {
+        Some(map) if app.thread_map(usize::MAX).is_some() => {
+            window - map - MapPopup::GAP - MapPopup::MARGIN
+        }
+        _ => window,
+    }
+}
+
 /// The map to show in `area`, if the open message is part of a thread and
 /// there is room.
 fn thread_map(app: &App, area: Rect, theme: Theme) -> Option<MapPopup> {
     let surface = theme.covered();
-    // The headers take the rows they need, and the map has to do with those.
-    let (_, header_rows) = message_headers(app.message_view()?, area.width, theme);
-    let map = app.thread_map(header_rows.saturating_sub(2))?;
+    let view = app.message_view()?;
+    let floating_width = MapPopup::floating_width(area.width);
+    let max_width = floating_width.unwrap_or(MapPopup::MAX_WIDTH);
+    // The headers take the rows they need, and the map has to do with those, or
+    // with what they leave of the window.
+    let (_, header_rows) = message_headers(view, area.width, theme);
+    let rows = if floating_width.is_some() {
+        let shown = if has_fixed_headers(view, header_rows, area) {
+            header_rows
+        } else {
+            let text_width = message_text_width(app, area.width);
+            let (_, header_rows) = message_headers(view, text_width, theme);
+            header_rows.saturating_sub(usize::from(view.scroll))
+        };
+        let left = usize::from(area.height).saturating_sub(shown);
+        left - MapPopup::top_margin(left)
+    } else {
+        header_rows
+    };
+    let map = app.thread_map(rows.saturating_sub(2))?;
+    let max_content = usize::from(max_width - MapPopup::FRAME_WIDTH);
 
     let mut lines = Vec::new();
     let mut targets = Vec::new();
     for row in map.rows {
         let (message, is_listed) = app.map_entry(&row);
-        let sender = short_sender(&message.sender);
+        let mut sender = short_sender(&message.sender);
         let id = message.id;
-        let MapRow { tree, open, .. } = row;
+        let MapRow { mut tree, open, .. } = row;
+        if tree.width() + sender.width() > max_content {
+            // A deep thread leaves at least half of the row to the name.
+            let room = max_content.saturating_sub(sender.width());
+            tree = fit_tree(&tree, room.max(max_content / 2));
+            sender = fit_text_with_padding(&sender, max_content - tree.width(), false);
+        }
         let style = if open {
             surface.select_style()
         } else if message.status == MessageStatus::New {
@@ -1813,11 +1884,20 @@ fn thread_map(app: &App, area: Rect, theme: Theme) -> Option<MapPopup> {
         hints.push(("p", "Prev"));
     }
     let content = lines.iter().map(Line::width).max().unwrap_or(0) + 2;
-    let more = |count: usize| match count {
-        0 => Line::raw(""),
-        _ => Line::styled(format!("+{count} more"), surface.muted_style()),
+    // What is on the lines above and below, without the corners.
+    let max_beside = usize::from(max_width) - 2;
+    let more = |count: usize, left: usize| {
+        let mut text = match count {
+            0 => String::new(),
+            _ => format!("+{count} more"),
+        };
+        if left + 1 + text.width() > max_beside {
+            text = format!("+{count}");
+        }
+        Line::styled(text, surface.muted_style())
     };
-    let (more_before, more_after) = (more(map.more_before), more(map.more_after));
+    let more_before = more(map.more_before, title.width());
+    let more_after = more(map.more_after, surface.key_hints(&hints).width());
     // With some of the frame to see between the two.
     let beside = |left: usize, more: &Line<'_>| match more.width() {
         0 => left,
@@ -1825,15 +1905,16 @@ fn thread_map(app: &App, area: Rect, theme: Theme) -> Option<MapPopup> {
     };
     let above = beside(title.width(), &more_before);
     let below = beside(surface.key_hints(&hints).width(), &more_after);
-    let width = content.max(above).max(below) as u16 + 2;
+    let needed = content.max(above).max(below) as u16 + 2;
     let popup = MapPopup {
+        floats: floating_width.is_some(),
         title,
         hints,
         more_before,
         more_after,
         lines,
         targets,
-        width,
+        width: floating_width.unwrap_or(needed.min(max_width)),
         surface,
     };
     (area.width >= popup.taken() + MapPopup::MIN_HEADER_WIDTH).then_some(popup)
@@ -2779,6 +2860,11 @@ fn render_save_attachment_dialog(
     }
 }
 
+/// Whether the headers stay in place while the text scrolls.
+fn has_fixed_headers(view: &MessageViewState, header_rows: usize, area: Rect) -> bool {
+    !view.all_headers && header_rows <= usize::from(area.height / 2)
+}
+
 /// Render the message body pane, including metadata and FTML/HTML content.
 ///
 /// The usual headers stay in place while the text below them scrolls.  All of
@@ -2788,6 +2874,7 @@ fn render_message_body(
     frame: &mut Frame<'_>,
     view: &mut MessageViewState,
     area: Rect,
+    text_width: u16,
     map: Option<MapPopup>,
     clicks: &Clicks,
     theme: Theme,
@@ -2796,16 +2883,24 @@ fn render_message_body(
     let max_fixed_rows = usize::from(area.height / 2);
     let (mut headers, mut header_rows) = message_headers(view, width, theme);
     let layout = MessageLayout {
-        width,
-        fixed_headers: !view.all_headers && header_rows <= max_fixed_rows,
+        width: text_width,
+        fixed_headers: has_fixed_headers(view, header_rows, area),
     };
+    if !layout.fixed_headers {
+        // They are part of the text.
+        (headers, header_rows) = message_headers(view, text_width, theme);
+    }
 
-    // The map is next to the headers, which make room for it, so that it never
-    // covers anything.  Where they scroll away there is no place for it.
+    // The map never covers anything.  Unless it floats, it is next to the
+    // headers, which make room for it, and where they scroll away there is no
+    // place for it.
     let mut header_width = width;
-    let map = map.filter(|_| layout.fixed_headers).filter(|map| {
+    let map = map.filter(|map| {
+        if map.floats {
+            return true;
+        }
         let (narrow, rows) = message_headers(view, width - map.taken(), theme);
-        if rows > max_fixed_rows {
+        if !layout.fixed_headers || rows > max_fixed_rows {
             return false;
         }
         (headers, header_rows) = (narrow, rows);
@@ -2820,7 +2915,7 @@ fn render_message_body(
             reading::position_at(&lines, before.width, view.scroll)
         });
         let lines = message_lines(view, layout, theme);
-        view.restore_position(position, reading::row_of(&lines, width, position));
+        view.restore_position(position, reading::row_of(&lines, layout.width, position));
     }
 
     let fixed_rows = if layout.fixed_headers {
@@ -2833,7 +2928,7 @@ fn render_message_body(
     let text = Paragraph::new(message_lines(view, layout, theme)).wrap(Wrap { trim: false });
 
     // How far there is to scroll only shows once the text is wrapped.
-    view.set_extent(text.line_count(width), layout, text_area.height);
+    view.set_extent(text.line_count(layout.width), layout, text_area.height);
 
     // What is behind the headers comes first, as it goes from edge to edge,
     // past the end of every line.
@@ -2852,10 +2947,28 @@ fn render_message_body(
         ..header_area
     };
     frame.render_widget(headers, beside_map);
+    let beside_floating_map = Rect {
+        width: layout.width,
+        ..text_area
+    };
+    frame.render_widget(text.scroll((view.scroll, 0)), beside_floating_map);
     if let Some(map) = map {
-        map.render(frame, header_area, clicks);
+        let place = if map.floats {
+            // It stays below headers that scroll along, too.
+            let shown = header_rows.saturating_sub(usize::from(scrolled));
+            let left = usize::from(area.height).saturating_sub(shown);
+            let height = (left - MapPopup::top_margin(left)) as u16;
+            Rect {
+                y: area.bottom() - height,
+                width: area.width - MapPopup::MARGIN,
+                height,
+                ..area
+            }
+        } else {
+            header_area
+        };
+        map.render(frame, place, clicks);
     }
-    frame.render_widget(text.scroll((view.scroll, 0)), text_area);
 }
 
 /// The rows of the mark for an answer, all of the same width.
@@ -3062,7 +3175,7 @@ fn invitation_text(
 /// The width that the parts of a message are laid out for in an area of
 /// `area_width`.
 fn message_content_width(area_width: u16) -> u16 {
-    area_width.saturating_sub(2).min(80)
+    area_width.min(FULL_TEXT_WIDTH).saturating_sub(2)
 }
 
 /// The headers of the open message and the verdict on its signature, before

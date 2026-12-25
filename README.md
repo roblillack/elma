@@ -415,7 +415,12 @@ and `In-Reply-To` headers, never guessed from the subject.
 An open message that is part of a thread shows a small map of it next to the
 headers: what the message answers, the answers to it, and the other answers next
 to it. Unread ones stand out. `+3 more` in the frame says how many messages are
-left out: at the top those before the open one, at the bottom those after it. Click a message to open it. The map is left out if the window is too small.
+left out: at the top those before the open one, at the bottom those after it. Click a message to open it.
+
+In a window of 108 columns or more, the map is next to the text, below the
+headers. It takes the room there is, up to 40 columns, and grows as far down as
+the thread needs. In a narrower one, it is only as high as the headers, and left
+out if there is no room next to them. It never covers any text.
 
 With a `gmail` or `jmap` account, the map and `n` / `p` also cover the messages of
 the thread that are in other folders, such as your own answers and what has been

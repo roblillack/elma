@@ -1115,6 +1115,105 @@ fn the_map_shows_the_thread_around_a_message() {
 }
 
 #[test]
+fn the_map_floats_in_a_wide_window() {
+    const WIDE: u16 = 110;
+    let mut app = threaded_inbox();
+    app.resize(WIDE, HEIGHT);
+    app.click("├─>");
+    app.click("├─>");
+    let map_size = |app: &TestApp| {
+        let lines = app.buffer_lines();
+        let top = lines
+            .iter()
+            .find(|line| line.contains("Thread 2/"))
+            .unwrap();
+        let left = top.chars().position(|symbol| symbol == '┌').unwrap();
+        let first = lines.iter().position(|line| line.ends_with("┐ ")).unwrap();
+        let bottom = lines.iter().position(|line| line.ends_with("┘ ")).unwrap();
+        (top.trim_end().chars().count() - left, first, bottom)
+    };
+    // The frame around all five, a row below the headers.
+    let (_, first, bottom) = map_size(&app);
+    assert_eq!((first, bottom), (8, 14));
+    assert!(app.buffer_lines()[first - 2].starts_with("Labels:"));
+    assert!(!app.buffer_lines().join("\n").contains(" more"));
+
+    assert_svg("thread_map_floating", &mut app);
+
+    // It fills what is free beside the text, up to a point.
+    for (width, map_width) in [(108, 24), (110, 26), (124, 40), (150, 40)] {
+        app.resize(width, HEIGHT);
+        assert_eq!(map_size(&app).0, map_width);
+    }
+    // With any less, it is next to the headers.
+    app.resize(107, HEIGHT);
+    assert!(app.buffer_lines()[1].contains("Thread 2/5"));
+    app.resize(WIDE, HEIGHT);
+
+    // Headers that scroll along are not covered either.
+    let view = app.app.message_view_mut().unwrap();
+    view.content.headers = (0..20)
+        .map(|number| (format!("X-Header-{number}"), "value".to_string()))
+        .collect();
+    app.char('h');
+    let below_headers = |app: &TestApp| {
+        let lines = app.buffer_lines();
+        let last = lines.iter().rposition(|line| line.starts_with("X-Header-"));
+        last.unwrap() + 1
+    };
+    assert_eq!(below_headers(&app), 21);
+    assert_eq!(map_size(&app).1, 22);
+    app.resize(WIDE, 24);
+    assert!(!app.buffer_lines().join("\n").contains("Thread 2/5"));
+    // Without room for a margin, it does without.
+    app.key(KeyCode::Down);
+    app.key(KeyCode::Down);
+    assert_eq!(below_headers(&app), 19);
+    assert_eq!(map_size(&app).1, 19);
+    app.key(KeyCode::Down);
+    assert_eq!(below_headers(&app), 18);
+    assert_eq!(map_size(&app).1, 19);
+    app.resize(WIDE, HEIGHT);
+    app.char('h');
+
+    // A long one takes what there is.
+    let mut messages = vec![app.app.message_view().unwrap().message.clone()];
+    for id in 200..240 {
+        let mut next = messages.last().unwrap().clone();
+        next.id = id;
+        next.sender = "somebody.with.a.long.name@example.com".to_string();
+        next.thread.ancestors.extend(next.thread.id.take());
+        next.thread.id = Some(id.to_string());
+        messages.push(next);
+    }
+    app.app.add_to_open_thread(messages);
+    app.draw();
+    assert_eq!(map_size(&app), (26, 8, usize::from(HEIGHT) - 2));
+    assert_on_screen(&app, "somebody");
+    assert_svg("thread_map_long", &mut app);
+
+    // Not even a line without a place to break it gets covered.
+    let view = app.app.message_view_mut().unwrap();
+    view.unformatted = true;
+    let part = &mut view.content.parts[0];
+    part.content = "x".repeat(400).into_bytes();
+    let content = view.content.clone();
+    let id = view.message_id;
+    app.app.show_loaded_message(id, content);
+    app.app.message_view_mut().unwrap().unformatted = true;
+    for width in [108, 110, 124, 150] {
+        app.resize(width, HEIGHT);
+        let lines = app.buffer_lines();
+        assert!(lines.concat().matches('x').count() >= 400, "{width}");
+        let map = lines.iter().filter(|line| line.contains('│'));
+        for line in map {
+            let before = line.split('│').next().unwrap();
+            assert!(before.ends_with(' '), "{width}: {line}");
+        }
+    }
+}
+
+#[test]
 fn the_map_goes_beyond_the_open_folder() {
     let accounts = vec![account("Personal", FixtureBackend::with_whole_threads())];
     let mut app = TestApp::new(WIDTH, HEIGHT, accounts);
