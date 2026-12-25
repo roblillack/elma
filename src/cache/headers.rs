@@ -92,6 +92,12 @@ impl HeaderStore {
         }
     }
 
+    /// Whether somebody has the file at `path` open.
+    pub(super) fn is_in_use(path: &Path) -> bool {
+        let opened = guarded(|| Ok(Database::builder().set_cache_size(MEMORY).open(path)?));
+        opened.is_err_and(|err| is_in_use(&err))
+    }
+
     fn open_compact(path: &Path) -> Result<Self> {
         let mut store = guarded(|| Self::open_as_it_is(path))?;
         if store.compact().is_err() {

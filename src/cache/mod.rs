@@ -33,10 +33,15 @@ use std::{
     io,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
+    time::{Duration, SystemTime},
 };
 use tokio::runtime::{Handle, RuntimeFlavor};
 
 pub(crate) use headers::{Folder, Position};
+
+/// What is left of an account that is not configured any more is deleted after
+/// this long.
+const FORGOTTEN_AFTER: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 /// How much of the messages themselves to keep.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,6 +107,48 @@ impl Cache {
         }
     }
 
+    /// Delete what is left of accounts that are not among those of `users`, once
+    /// nobody has used it for some time.  They may be in the configuration of
+    /// another Elma.
+    ///
+    /// It does not matter which server an account is on: that of a JMAP account
+    /// has to be asked before the name of its files is known.
+    pub fn remove_forgotten(&self, users: &[String]) {
+        let content_folder = self.folder.join("content");
+        let header_folder = self.folder.join("headers");
+        let mut names = HashSet::new();
+        for folder in [&content_folder, &header_folder] {
+            for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+                if let Ok(name) = entry.file_name().into_string() {
+                    names.insert(name.strip_suffix(".redb").unwrap_or(&name).to_string());
+                }
+            }
+        }
+        let users: HashSet<String> = users.iter().map(|user| readable_name(user)).collect();
+        for name in names {
+            if user_of(&name).is_none_or(|user| users.contains(user)) {
+                continue;
+            }
+            let headers = header_folder.join(format!("{name}.redb"));
+            let is_recent = |time: SystemTime| {
+                let age = SystemTime::now().duration_since(time);
+                // It is an error for it to be in the future.
+                age.map_or(true, |age| age < FORGOTTEN_AFTER)
+            };
+            let last_opened = fs::metadata(&headers).and_then(|file| file.modified());
+            if last_opened.is_ok_and(is_recent)
+                || content::last_used(&content_folder.join(&name)).is_some_and(is_recent)
+                || HeaderStore::is_in_use(&headers)
+            {
+                continue;
+            }
+            if let Some(content) = &self.content {
+                let _ = content.remove(&[&name]);
+            }
+            let _ = fs::remove_file(headers);
+        }
+    }
+
     /// The cache of the account that `user` and all of `identity` stand for.
     /// Nothing is read before it is first used.
     pub fn account(&self, user: &str, identity: &[&str]) -> AccountCache {
@@ -156,9 +203,26 @@ fn remove_unclaimed(folder: &Path) {
     }
 }
 
+/// The user in the name of an account's files.  `None` if it is the name of
+/// something else.
+fn user_of(account_name: &str) -> Option<&str> {
+    let (user, digest) = account_name.rsplit_once('-')?;
+    let is_digest = digest.len() == 32 && digest.bytes().all(|it| it.is_ascii_hexdigit());
+    is_digest.then_some(user)
+}
+
 /// What the files of an account are called: something the user recognises, and
 /// something no other account has.
 fn account_name(user: &str, identity: &[&str]) -> String {
+    let mut whole = vec![user];
+    whole.extend(identity);
+    // No part can contain the separator, so no two lists read the same.
+    let digest = digest(&whole.join("\0"));
+    format!("{}-{digest}", readable_name(user))
+}
+
+/// As much of `user` as can be in the name of a file.
+fn readable_name(user: &str) -> String {
     let readable: String = user
         .chars()
         .take(40)
@@ -167,11 +231,7 @@ fn account_name(user: &str, identity: &[&str]) -> String {
             _ => '_',
         })
         .collect();
-    let mut whole = vec![user];
-    whole.extend(identity);
-    // No part can contain the separator, so no two lists read the same.
-    let digest = digest(&whole.join("\0"));
-    format!("{}-{digest}", readable.trim_start_matches('.'))
+    readable.trim_start_matches('.').to_string()
 }
 
 /// A name for `text` that can be used for a file.
@@ -449,7 +509,6 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     fn cache(folder: &std::path::Path) -> Cache {
         Cache::new(folder.to_path_buf(), true, ContentLimit::Everything)
@@ -650,6 +709,67 @@ mod tests {
         without();
         assert!(!folder.path().join("headers").exists());
         assert!(!folder.path().join("content").exists());
+    }
+
+    /// The files of accounts that are not in the configuration any more.
+    #[test]
+    fn what_is_left_of_an_account_is_deleted_after_30_days() {
+        let folder = tempfile::tempdir().unwrap();
+        let of = |user: &str, part: &str, extension: &str| {
+            let name = account_name(user, &["imap"]);
+            folder.path().join(part).join(name + extension)
+        };
+        let headers_of = |user: &str| of(user, "headers", ".redb");
+        let content_of = |user: &str| of(user, "content", "").join("1");
+        let set_age = |path: &Path, days: u64| {
+            let time = SystemTime::now() - Duration::from_secs(days * 24 * 60 * 60);
+            let file = File::options().write(true).open(path).unwrap();
+            file.set_modified(time).unwrap();
+        };
+        let fill = |user: &str| {
+            let account = cache(folder.path()).account(user, &["imap"]);
+            account.begin_folder("INBOX", 1, &Position::default());
+            account.add_content(&["1"], b"one");
+            account
+        };
+        for (user, headers, content) in [
+            ("rob@example.com", 60, 60),
+            ("gone@example.com", 31, 31),
+            ("recent@example.com", 29, 31),
+            ("read@example.com", 31, 29),
+            ("orphan@example.com", 31, 31),
+        ] {
+            drop(fill(user));
+            set_age(&headers_of(user), headers);
+            set_age(&content_of(user), content);
+        }
+        fs::remove_file(headers_of("orphan@example.com")).unwrap();
+        // By an Elma with another configuration, where nothing ever happens.
+        let _open = fill("open@example.com");
+        set_age(&headers_of("open@example.com"), 31);
+        set_age(&content_of("open@example.com"), 31);
+        // Not from here.
+        let other = folder.path().join("headers").join("notes-2026.txt");
+        fs::write(&other, "x").unwrap();
+        set_age(&other, 60);
+
+        // Whatever has become of its server.
+        cache(folder.path()).remove_forgotten(&["rob@example.com".to_string()]);
+
+        for (user, has_headers, has_content) in [
+            ("rob@example.com", true, true),
+            ("gone@example.com", false, false),
+            ("recent@example.com", true, true),
+            ("read@example.com", true, true),
+            ("orphan@example.com", false, false),
+            ("open@example.com", true, true),
+        ] {
+            assert_eq!(headers_of(user).exists(), has_headers, "{user}");
+            let content = content_of(user);
+            assert_eq!(content.exists(), has_content, "{user}");
+            assert_eq!(content.parent().unwrap().exists(), has_content, "{user}");
+        }
+        assert!(other.exists());
     }
 
     #[test]

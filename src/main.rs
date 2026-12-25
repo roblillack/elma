@@ -554,6 +554,15 @@ fn accounts_from_config(config: Option<Config>, cache: Option<&Cache>) -> Result
         return Ok(None);
     };
 
+    // Whether or not they can be used at the moment.
+    let users: Vec<String> = config
+        .accounts
+        .iter()
+        .flatten()
+        .flat_map(|entry| [&entry.email, &entry.username])
+        .flatten()
+        .cloned()
+        .collect();
     let mut accounts = Vec::new();
     let mut first_usable = None;
     let mut errors = Vec::new();
@@ -602,6 +611,9 @@ fn accounts_from_config(config: Option<Config>, cache: Option<&Cache>) -> Result
         } else {
             anyhow!("no account can be used:\n{}", problems.join("\n"))
         });
+    }
+    if let Some(cache) = cache.cloned() {
+        std::thread::spawn(move || cache.remove_forgotten(&users));
     }
     Ok(Some(Accounts {
         accounts,
@@ -1612,6 +1624,46 @@ mod tests {
         let settings = parse_config("threads = false").unwrap().thread_settings();
         assert!(!settings.enabled && settings.map);
         assert!(parse_config("thread_order = \"sideways\"").is_err());
+    }
+
+    /// An account that cannot be used at the moment is still one.
+    #[test]
+    fn only_accounts_that_are_configured_keep_their_cache() {
+        let folder = tempfile::tempdir().unwrap();
+        let cache = open_cache(None, Some(folder.path().to_path_buf()));
+        let cache = cache.unwrap().expect("a cache");
+        for user in ["rob@example.com", "broken@example.com", "gone@example.com"] {
+            assert!(cache.account(user, &[]).keeps_headers());
+        }
+        let headers = folder.path().join("headers");
+        let users = || {
+            let files = fs::read_dir(&headers).unwrap().flatten();
+            let names = files.map(|file| file.file_name().into_string().unwrap());
+            let mut users: Vec<_> = names
+                .map(|name| name.split('@').next().unwrap().to_string())
+                .collect();
+            users.sort_unstable();
+            users
+        };
+        for file in fs::read_dir(&headers).unwrap().flatten() {
+            let last_year = std::time::SystemTime::now() - Duration::from_secs(365 * 24 * 60 * 60);
+            let file = fs::File::options().write(true).open(file.path()).unwrap();
+            file.set_modified(last_year).unwrap();
+        }
+        assert_eq!(users(), ["broken", "gone", "rob"]);
+        let config = parse_config(
+            "[[accounts]]\nbackend = \"gmail\"\nemail = \"rob@example.com\"\npassword = \"x\"\n\
+             [[accounts]]\nbackend = \"gmail\"\nemail = \"broken@example.com\"",
+        );
+        let accounts = accounts_from_config(Some(config.unwrap()), Some(&cache)).unwrap();
+        assert_eq!(accounts.expect("accounts").problems.len(), 1);
+        for _ in 0..500 {
+            if users().len() < 3 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(users(), ["broken", "rob"]);
     }
 
     #[test]

@@ -322,6 +322,11 @@ impl StoredFile {
     }
 }
 
+/// When a file in `folder` was last written, or read if that is noted.
+pub(super) fn last_used(folder: &Path) -> Option<SystemTime> {
+    files(folder).into_iter().map(|file| file.read).max()
+}
+
 /// Every file in `folder`, those that are left from an Elma that was killed
 /// included, but not those that are being written.
 fn files(folder: &Path) -> Vec<StoredFile> {

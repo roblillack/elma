@@ -349,8 +349,10 @@ content = "500 MB"
 
 Over the limit, the messages that you have not opened for the longest time go
 first. So do the oldest ones if the disk is full. What is turned off is deleted
-the next time Elma starts, unless another one that is running still uses it, and
-it is safe to delete the whole folder while Elma is not running.
+the next time Elma starts, unless another one that is running still uses it. What
+is left of an account that you have removed from the configuration is deleted
+once it has not been used for 30 days. It is safe to delete the whole folder
+while Elma is not running.
 
 The server always has the last word. A folder is shown once the server has said
 which messages are in it and what has changed since the last time. For that,
