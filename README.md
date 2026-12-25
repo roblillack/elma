@@ -430,7 +430,7 @@ shows everything as it is.
 ### Key bindings
 
 - `?` or `F1` lists the keys of the current view. While composing, `?` is text in a field, and `F1` works everywhere.
-- `.` opens a menu of everything that can be done with the selected or open message, each with its key. Pick with `Up`/`Down` and `Enter`, or press the key. What is rarely needed has no key and is at the end: the menu also [saves the message as an `.eml` file](#saving-a-message) and [opens it in the browser with remote content](#viewing-a-message-in-the-browser).
+- `.` opens a menu of everything that can be done with the selected or open message, each with its key. Pick with `Up`/`Down` and `Enter`, or press the key. What is rarely needed has no key and is at the end: the menu also [saves the message as an `.eml` file](#saving-a-message), [opens it in the browser with remote content](#viewing-a-message-in-the-browser) and [copies its text as Markdown](#copying-a-message).
 - `Ctrl+Q` quits to the shell.
 - `Enter`/`Right` opens the selected message; `Esc`/`Left` closes the viewer.
 - `d`, `Delete`, or `Backspace` schedule the message for deletion.
@@ -582,6 +582,17 @@ you have read the message. *View with remote content* in the menu (`.`) allows
 remote images, fonts and style sheets for this one time, after asking.
 
 The page is a file only you can read. It is removed when Elma exits.
+
+### Copying a message
+
+*Copy as Markdown* in the menu (`.`) copies the text of the open message, with its
+links and formatting and without the line breaks of the terminal. Plain text is copied as
+it is.
+
+Elma uses the `OSC 52` escape sequence for that, which also works over SSH if
+your terminal supports it. In case it does not, `wl-copy`, `xclip`, `xsel` or
+`pbcopy` get the text as well, if they are installed and you are not connected
+over SSH. In tmux, `tmux load-buffer -w` passes it on to the terminal.
 
 ### Saving a message
 

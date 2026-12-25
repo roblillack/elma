@@ -1095,6 +1095,7 @@ dependencies = [
  "mime_guess",
  "open",
  "pgp",
+ "pulldown-cmark",
  "rand 0.8.8",
  "ratatui",
  "reqwest",

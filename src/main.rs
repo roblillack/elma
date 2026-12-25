@@ -4,6 +4,7 @@ mod app;
 mod backend;
 mod browser_page;
 mod calendar;
+mod clipboard;
 mod clock;
 mod command_history;
 mod compose_body;
