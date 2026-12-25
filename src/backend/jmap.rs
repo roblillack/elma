@@ -18,6 +18,7 @@ use crate::{
         oauth::OAuthCredential,
         retry_backoff,
     },
+    cache::{AccountCache, Cache, digest},
     compose_body::Signature,
     model::{
         Action, ActionType, Folder, MailboxKind, Message, MessageAttachment, MessageContent,
@@ -41,6 +42,7 @@ use jmap_client::{
     mailbox::{Mailbox as JmapMailbox, Property as MailboxProperty, Role as MailboxRole},
 };
 use lettre::{Message as LettreEmail, message::Mailbox as LettreMailbox};
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     sync::{
@@ -59,12 +61,20 @@ const BACKFILL_BATCH_SIZE: usize = 128;
 const ID_PAGE_SIZE: usize = 5000;
 /// How many matches of a search are fetched ahead of the backfill.
 const MAX_FETCHED_AHEAD: usize = 512;
+/// The same as long as all of them are in the cache, and it takes no more than
+/// their ids.
+const CACHED_BATCH_SIZE: usize = 4096;
+/// How many emails from the cache to hold against the server if none of them is
+/// on the page that is loaded.
+const SAMPLE_SIZE: usize = 32;
 /// How much text to take of each part of a message at first.
 ///
 /// This asks for attached text files along with the body, as the server only
 /// tells which is which in the same answer.  The limit is for them; a body
 /// that turns out to be longer is loaded again in full.
 const MAX_BODY_VALUE_BYTES: usize = 512 * 1024;
+/// What the cache has the source of a message under.
+const SOURCE: &str = "source";
 /// How often the server is asked for changes when it does not announce them.
 const EVENT_IDLE_POLL: Duration = Duration::from_secs(45);
 /// How long an event stream is listened to before a new one takes its place.
@@ -618,6 +628,7 @@ pub struct JmapBackend {
     /// the next attempt renews an OAuth token instead of presenting the same
     /// one again.  Once connected, [`JmapInner`] keeps track of this itself.
     refused_before_connecting: AtomicBool,
+    cache: Option<Cache>,
 }
 
 impl JmapBackend {
@@ -637,7 +648,14 @@ impl JmapBackend {
             config,
             inner: Mutex::new(None),
             refused_before_connecting: AtomicBool::new(false),
+            cache: None,
         })
+    }
+
+    /// Keep what is loaded from the server in `cache`.
+    pub fn with_cache(mut self, cache: &Cache) -> Self {
+        self.cache = Some(cache.clone());
+        self
     }
 
     /// The connected session, connecting on the first call.
@@ -673,6 +691,7 @@ impl JmapBackend {
             Arc::clone(&self.runtime),
             self.config.clone(),
             secret,
+            self.cache.as_ref(),
         ));
         self.refused_before_connecting.store(
             result.as_ref().is_err_and(credential_was_refused),
@@ -774,11 +793,15 @@ impl MailBackend for JmapBackend {
     fn load_raw_message(&self, message_id: MessageId) -> Result<Vec<u8>> {
         let inner = self.inner()?;
         inner.noting_refusal(inner.runtime.block_on(async {
+            let jmap_id = inner.lookup_message(message_id).await?;
+            if let Some(source) = inner.cached_content(&jmap_id, SOURCE) {
+                return Ok(source);
+            }
             let email = inner.ids_of(message_id).await?;
             let blob_id = email
                 .blob_id()
                 .ok_or_else(|| anyhow!("the server does not offer the source of the message"))?;
-            inner.download(blob_id).await
+            inner.download_for(&jmap_id, SOURCE, blob_id).await
         }))
     }
 
@@ -903,7 +926,16 @@ impl MailBackend for JmapBackend {
 
     fn fetch_attachment_blob(&self, blob_id: &str) -> Result<Vec<u8>> {
         let inner = self.inner()?;
-        inner.noting_refusal(inner.runtime.block_on(inner.download(blob_id)))
+        let jmap_id = inner.blobs.lock().unwrap().get(blob_id).cloned();
+        inner.noting_refusal(inner.runtime.block_on(async {
+            match jmap_id {
+                Some(jmap_id) => {
+                    let name = digest(blob_id);
+                    inner.download_for(&jmap_id, &name, blob_id).await
+                }
+                None => inner.download(blob_id).await,
+            }
+        }))
     }
 }
 
@@ -939,6 +971,16 @@ struct JmapInner {
     event_cancel: AsyncMutex<Option<Arc<AtomicBool>>>,
     backfill_handle: AsyncMutex<Option<JoinHandle<()>>>,
     backfill_cancel: AsyncMutex<Option<Arc<AtomicBool>>>,
+    /// What is kept from one run to the next.  See [`Self::catch_up`] for how it
+    /// is kept in step with the server.
+    cache: Option<AccountCache>,
+    /// Whether the cache was held against what the server has.
+    is_cache_checked: AtomicBool,
+    /// Held from asking for a part of the mailbox until it is on the list, so
+    /// that a change the server reports meanwhile does not get lost.
+    syncing: AsyncMutex<()>,
+    /// The email that a blob belongs to, as far as they were opened.
+    blobs: Mutex<HashMap<String, String>>,
 }
 
 impl JmapInner {
@@ -946,8 +988,13 @@ impl JmapInner {
         runtime: Arc<Runtime>,
         config: JmapConfig,
         secret: String,
+        cache: Option<&Cache>,
     ) -> Result<Arc<Self>> {
         let client = Arc::new(Self::connect(&config, &secret).await?);
+        let cache = cache.map(|cache| {
+            let identity = ["jmap", &config.base_url, client.default_account_id()];
+            cache.account(&config.username, &identity)
+        });
 
         let mailboxes = Self::load_mailboxes(&client).await?;
         let (identity, own_addresses) = Self::load_identity(&client, &config.username).await?;
@@ -968,6 +1015,10 @@ impl JmapInner {
             event_cancel: AsyncMutex::new(None),
             backfill_handle: AsyncMutex::new(None),
             backfill_cancel: AsyncMutex::new(None),
+            cache,
+            is_cache_checked: AtomicBool::new(false),
+            syncing: AsyncMutex::new(()),
+            blobs: Mutex::default(),
         }))
     }
 
@@ -1070,12 +1121,16 @@ impl JmapInner {
     }
 
     async fn sync_mailbox(&self, mailbox: MailboxKind) -> Result<MailboxSync> {
+        let _syncing = self.syncing.lock().await;
+        let page = self.fetch_mailbox(mailbox).await?;
+        let mut changed = self.fetch_changed(mailbox, &page.emails).await?;
         let FetchedMailbox {
             total,
             emails,
             has_more,
             start_position,
-        } = self.fetch_mailbox(mailbox).await?;
+            ..
+        } = page;
 
         let mut state = self.state.lock().await;
         let switching = state.current_mailbox != Some(mailbox);
@@ -1122,7 +1177,40 @@ impl JmapInner {
             ));
         }
 
-        let removed = state.apply_page(page, &coverage, page_end);
+        let mut removed = state.apply_page(page, &coverage, page_end);
+        let is_gone = |email: &Option<FetchedEmail>| {
+            !email
+                .as_ref()
+                .is_some_and(|email| mailbox_cache.lists(mailbox, email))
+        };
+        let gone = changed
+            .iter()
+            .filter(|(_, email)| is_gone(email))
+            .map(|(id, _)| *id)
+            .collect();
+        removed.extend(state.remove(&gone, page_end));
+        for (index, message_id) in state.current_sequence.clone().into_iter().enumerate() {
+            let Some(data) = changed.remove(&message_id).flatten() else {
+                continue;
+            };
+            let (_, uid) = state.ensure_ids(&data.jmap_id);
+            let seq = total.saturating_sub(index).max(1) as u32;
+            let message =
+                build_message(message_id, uid, seq, &data, &mailbox_cache, Some(mailbox))?;
+            let stored = StoredMessage {
+                message,
+                jmap_id: data.jmap_id,
+                received_at: data.received_at,
+            };
+            if let Some(previous) = state.messages.get(&message_id)
+                && flags_changed(&previous.message, &stored.message)
+            {
+                updated_ids.push(message_id);
+            }
+            state.messages.insert(message_id, stored);
+        }
+        // All of them are on the list as they are now.
+        state.changed.clear();
         let more_available = has_more && state.highest_received_index < total;
         state.set_more_available(more_available);
 
@@ -1152,6 +1240,7 @@ impl JmapInner {
         drop(state);
 
         self.update_mailbox_total(mailbox, total).await;
+        self.tell_cache_trouble();
 
         Ok(MailboxSync {
             total,
@@ -1198,7 +1287,7 @@ impl JmapInner {
         if (is_protected(&email) || is_cut_off(&email))
             && let Some(blob_id) = email.blob_id()
         {
-            let raw = self.download(blob_id).await?;
+            let raw = self.download_for(&jmap_id, SOURCE, blob_id).await?;
             let parsed = mailparse::parse_mail(&raw).context("parsing the raw message")?;
             return build_raw_message_content(&parsed);
         }
@@ -1210,7 +1299,47 @@ impl JmapInner {
             content.parts.extend(calendar);
         }
         content.headers = headers.iter().filter_map(RawHeader::decode).collect();
+        let blobs = content
+            .attachments
+            .iter()
+            .filter_map(|attachment| Some((attachment.blob_id.clone()?, jmap_id.clone())));
+        self.blobs.lock().unwrap().extend(blobs);
         Ok(content)
+    }
+
+    /// What the cache has of the email `jmap_id` under `name`.
+    ///
+    /// Nothing in there ever changes with JMAP, and being on the list means that
+    /// the email is still there.
+    fn cached_content(&self, jmap_id: &str, name: &str) -> Option<Vec<u8>> {
+        self.cache.as_ref()?.content(&[&digest(jmap_id), name])
+    }
+
+    fn cache_content(&self, jmap_id: &str, name: &str, content: &[u8]) {
+        if let Some(cache) = &self.cache
+            && !content.is_empty()
+        {
+            cache.add_content(&[&digest(jmap_id), name], content);
+            self.tell_cache_trouble();
+        }
+    }
+
+    /// The blob `blob_id` of the email `jmap_id`, which the cache has under
+    /// `name`.
+    async fn download_for(&self, jmap_id: &str, name: &str, blob_id: &str) -> Result<Vec<u8>> {
+        if let Some(blob) = self.cached_content(jmap_id, name) {
+            return Ok(blob);
+        }
+        let blob = self.download(blob_id).await?;
+        self.cache_content(jmap_id, name, &blob);
+        Ok(blob)
+    }
+
+    /// Let the user know if the cache is not in use.
+    fn tell_cache_trouble(&self) {
+        if let Some(trouble) = self.cache.as_ref().and_then(AccountCache::take_trouble) {
+            self.emit_status(BackendEvent::CacheTrouble(trouble));
+        }
     }
 
     async fn download(&self, blob_id: &str) -> Result<Vec<u8>> {
@@ -1339,7 +1468,7 @@ impl JmapInner {
         let open = self.current_mailbox();
         let mut messages = Vec::new();
         for ids in ids.chunks(BACKFILL_BATCH_SIZE) {
-            let mut emails = self.fetch_listed(ids).await?;
+            let mut emails = self.fetch_emails(ids).await?;
             let mut state = self.state.lock().await;
             for data in ids.iter().filter_map(|id| emails.remove(id)) {
                 let (id, uid) = state.ensure_ids(&data.jmap_id);
@@ -1405,7 +1534,7 @@ impl JmapInner {
         let mailboxes = self.mailboxes.lock().await.clone();
         for places in places.chunks(BACKFILL_BATCH_SIZE) {
             let ids: Vec<&str> = places.iter().map(|(id, _)| id.as_str()).collect();
-            let mut emails = self.fetch_listed(&ids).await?;
+            let mut emails = self.fetch_emails(&ids).await?;
 
             let mut state = self.state.lock().await;
             if state.current_mailbox != Some(mailbox) {
@@ -1439,11 +1568,7 @@ impl JmapInner {
     /// Everything [`build_message_content`] needs: with `limit`, up to that
     /// many bytes of every text in the message, without one, all of its body.
     async fn fetch_body(&self, jmap_id: &str, limit: Option<usize>) -> Result<LoadedEmail> {
-        let client = self.client();
-        let mut request = client.build();
-        let get = request.get_email();
-        get.ids([jmap_id]);
-        get.properties([
+        let properties = [
             EmailProperty::Id,
             EmailProperty::BlobId,
             EmailProperty::BodyStructure,
@@ -1467,7 +1592,22 @@ impl JmapInner {
             EmailProperty::Header(unfinished("Cc")),
             EmailProperty::Header(unfinished("Bcc")),
             EmailProperty::Other("headers".to_string()),
-        ]);
+        ];
+        // An answer to another question is of no use, so the question is what it
+        // is kept under.
+        let asked: Vec<String> = properties.iter().map(ToString::to_string).collect();
+        let name = digest(&format!("{} {limit:?}", asked.join(" ")));
+        if let Some(cached) = self.cached_content(jmap_id, &name)
+            && let Ok(email) = serde_json::from_slice(&cached)
+        {
+            return Ok(email);
+        }
+
+        let client = self.client();
+        let mut request = client.build();
+        let get = request.get_email();
+        get.ids([jmap_id]);
+        get.properties(properties);
         {
             let args = get.arguments();
             match limit {
@@ -1488,11 +1628,15 @@ impl JmapInner {
             })
             .context("fetching message body")?;
 
-        response
+        let body = response
             .list
             .into_iter()
             .next()
-            .ok_or_else(|| anyhow!("message body not returned by server"))
+            .ok_or_else(|| anyhow!("message body not returned by server"))?;
+        let raw = serde_json::to_vec(&body)?;
+        let email = LoadedEmail::try_from(body).context("reading the message body")?;
+        self.cache_content(jmap_id, &name, &raw);
+        Ok(email)
     }
 
     async fn process_action(self: &Arc<Self>, action: Action) -> Result<()> {
@@ -2350,7 +2494,13 @@ impl JmapInner {
     }
 
     async fn backfill_loop(self: Arc<Self>, mailbox: MailboxKind, cancel: Arc<AtomicBool>) {
+        let mut batch_size = if self.header_cache().is_some_and(|it| it.state().is_some()) {
+            CACHED_BATCH_SIZE
+        } else {
+            BACKFILL_BATCH_SIZE
+        };
         loop {
+            let syncing = self.syncing.lock().await;
             if cancel.load(AtomicOrdering::SeqCst) {
                 break;
             }
@@ -2360,10 +2510,7 @@ impl JmapInner {
                 state.next_cursor_index()
             };
 
-            let page = match self
-                .fetch_mailbox_page(mailbox, cursor, BACKFILL_BATCH_SIZE)
-                .await
-            {
+            let page = match self.fetch_mailbox_page(mailbox, cursor, batch_size).await {
                 Ok(page) => page,
                 Err(err) => {
                     // Backfill is best-effort: the run stops here, and the next
@@ -2378,7 +2525,13 @@ impl JmapInner {
                 emails,
                 has_more,
                 start_position,
+                was_cached,
             } = page;
+            batch_size = if was_cached {
+                CACHED_BATCH_SIZE
+            } else {
+                BACKFILL_BATCH_SIZE
+            };
 
             // The fetch above is a network round-trip, and the cancel flag is
             // otherwise only read at the top of the loop.  Bail out here rather
@@ -2405,9 +2558,10 @@ impl JmapInner {
             let prepared_entries = {
                 let mut state = self.state.lock().await;
                 let mut entries = Vec::new();
+                let listed: HashSet<MessageId> = state.current_sequence.iter().copied().collect();
                 for (offset, data) in emails.into_iter().enumerate() {
                     let (message_id, uid) = state.ensure_ids(&data.jmap_id);
-                    if state.current_sequence.contains(&message_id) {
+                    if listed.contains(&message_id) {
                         continue;
                     }
                     let seq = total.saturating_sub(start_position + offset).max(1) as u32;
@@ -2442,6 +2596,8 @@ impl JmapInner {
                 if !more_pending {
                     break;
                 }
+                drop(state);
+                drop(syncing);
                 // No new entries added but server claims more data; avoid tight loop.
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 continue;
@@ -2474,6 +2630,7 @@ impl JmapInner {
                 break;
             }
         }
+        self.tell_cache_trouble();
     }
 
     async fn fetch_mailbox(&self, mailbox: MailboxKind) -> Result<FetchedMailbox> {
@@ -2498,18 +2655,49 @@ impl JmapInner {
         let total = query_response
             .total()
             .unwrap_or(position + query_response.ids().len());
-        let ids = query_response.take_ids();
+        let mut ids = query_response.take_ids();
 
+        // The cache has to be at least as new as the query: whatever changes
+        // after that is announced.  Further down, that has been taken care of
+        // by the first page.
+        if position == 0
+            && let Some(cache) = self.header_cache()
+        {
+            self.catch_up(cache, &ids).await?;
+        }
         if ids.is_empty() {
             return Ok(FetchedMailbox {
                 total,
                 emails: Vec::new(),
                 has_more: false,
                 start_position: position,
+                was_cached: false,
             });
         }
+        let found = ids.len();
 
-        let mut email_map = self.fetch_listed(&ids).await?;
+        let mut email_map = HashMap::new();
+        if let Some(cache) = self.header_cache() {
+            email_map = cache.emails(&ids);
+        }
+        let mut missing: Vec<String> = ids
+            .iter()
+            .filter(|id| !email_map.contains_key(*id))
+            .cloned()
+            .collect();
+        // No more at once than without a cache.
+        if missing.len() > BACKFILL_BATCH_SIZE {
+            let end = ids
+                .iter()
+                .position(|id| *id == missing[BACKFILL_BATCH_SIZE]);
+            ids.truncate(end.unwrap_or(ids.len()));
+            missing.truncate(BACKFILL_BATCH_SIZE);
+        }
+        let was_cached = missing.is_empty();
+        if !was_cached {
+            email_map.extend(self.fetch_emails(&missing).await?);
+        }
+
         let emails: Vec<FetchedEmail> = ids
             .iter()
             .filter_map(|id| email_map.remove(id.as_str()))
@@ -2518,7 +2706,7 @@ impl JmapInner {
         let has_more = if let Some(total) = query_response.total() {
             position + ids.len() < total
         } else {
-            ids.len() == limit
+            ids.len() < found || found >= limit.min(BACKFILL_BATCH_SIZE)
         };
 
         Ok(FetchedMailbox {
@@ -2526,6 +2714,7 @@ impl JmapInner {
             emails,
             has_more,
             start_position: position,
+            was_cached,
         })
     }
 
@@ -2559,11 +2748,20 @@ impl JmapInner {
         })
     }
 
-    /// What the message list shows of these emails, by their ids.
-    async fn fetch_listed<S: AsRef<str>>(
+    /// The cache, if it has what the message list shows.
+    fn header_cache(&self) -> Option<&AccountCache> {
+        self.cache.as_ref().filter(|cache| cache.keeps_headers())
+    }
+
+    /// Fetch what the message list shows of the emails `ids`, and put it in the
+    /// cache.  Emails that do not exist are left out.
+    async fn fetch_emails<S: AsRef<str>>(
         &self,
         ids: &[S],
     ) -> Result<HashMap<String, FetchedEmail>> {
+        let cache = self.header_cache();
+        let asked_at = cache.and_then(AccountCache::state);
+
         let client = self.client();
         let mut request = client.build();
         let get = request.get_email();
@@ -2578,11 +2776,190 @@ impl JmapInner {
                 format!("emails={}", response.list().len())
             })
             .context("fetching mailbox messages")?;
-        Ok(response
-            .take_list()
+
+        let read_at = response.take_state();
+        let emails = emails_by_id(response.take_list());
+        if let Some(cache) = cache {
+            if asked_at.is_none() {
+                // Nothing says whether they still exist.
+                cache.remove_content(&[]);
+            }
+            let emails: Vec<_> = emails.iter().map(|(id, it)| (id.clone(), it)).collect();
+            cache.add_emails(asked_at.as_deref(), &read_at, &emails);
+        }
+        Ok(emails)
+    }
+
+    /// Bring `cache` up to the state that the account is in now, and add those of
+    /// the emails `ids` that are not in it.
+    ///
+    /// Everything about an email but its keywords and mailboxes is immutable
+    /// (RFC 8621, section 4.1), and the server has a name for the state that
+    /// all emails of the account are in.  The cache knows which one it is in,
+    /// and the server tells which emails have changed since (RFC 8620, section
+    /// 5.2).  Those are forgotten.  A server that does not know that any more
+    /// says so, and then everything is.
+    ///
+    /// The first time, the emails that are in the cache are asked for as well,
+    /// or some others from it if there are none.  If they are not the same,
+    /// there is no relying on the server.
+    async fn catch_up(&self, cache: &AccountCache, ids: &[String]) -> Result<()> {
+        let Some(mut since) = cache.state() else {
+            return Ok(());
+        };
+        let is_check = !self.is_cache_checked.load(AtomicOrdering::SeqCst);
+        let known: HashMap<String, FetchedEmail> = cache.emails(ids);
+        let mut sample = Vec::new();
+        if is_check && known.is_empty() {
+            sample = cache.some_emails(SAMPLE_SIZE);
+        }
+        let wanted: Vec<&String> = ids
+            .iter()
+            .filter(|id| is_check || !known.contains_key(*id))
+            .chain(&sample)
+            .collect();
+
+        let mut fetched = None;
+        // Changes that may have come after what was fetched.
+        let mut changed_later = HashSet::new();
+        let mut is_first = true;
+        loop {
+            let client = self.client();
+            let mut request = client.build();
+            request.changes_email(&since);
+            // After the changes, so that it is at least as new.
+            if is_first && !wanted.is_empty() {
+                let get = request.get_email();
+                get.ids(wanted.iter().copied());
+                get.properties(listed_properties());
+            }
+            let trace = debug_logging::request(
+                "Email/changes",
+                format_args!("sinceState={since} ids={}", wanted.len()),
+            );
+            let answered = request.send().await.and_then(|response| {
+                let mut responses = response.unwrap_method_responses().into_iter();
+                let changes = responses
+                    .next()
+                    .ok_or_else(|| jmap_client::Error::Internal("no answer".to_string()))?
+                    .unwrap_changes_email()?;
+                Ok((changes, responses.next()))
+            });
+            let answered = trace.response(answered, |(changes, _)| {
+                format!(
+                    "newState={} updated={} destroyed={}",
+                    changes.new_state(),
+                    changes.updated().len(),
+                    changes.destroyed().len()
+                )
+            });
+            let (changes, emails) = match answered {
+                Ok(answered) => answered,
+                Err(err) => {
+                    if is_out_of_reach(&err) {
+                        return Err(err).context("asking for changes");
+                    }
+                    if is_too_long_ago(&err) {
+                        cache.clear();
+                    } else {
+                        cache.set_aside(&format!(
+                            "the server does not say what has changed ({})",
+                            err.one_line()
+                        ));
+                    }
+                    self.state.lock().await.distrust_list();
+                    return Ok(());
+                }
+            };
+
+            let stale = [changes.created(), changes.updated(), changes.destroyed()].concat();
+            if is_first {
+                fetched = emails.and_then(|emails| emails.unwrap_get_email().ok());
+            } else {
+                changed_later.extend(stale.iter().cloned());
+            }
+
+            // First, as the server does not mention them again once the cache
+            // has moved on.
+            for id in changes.destroyed() {
+                cache.remove_content(&[&digest(id)]);
+            }
+            cache.advance(&since, changes.new_state(), &stale);
+            self.state.lock().await.changed.extend(stale);
+
+            let is_stuck = changes.has_more_changes() && changes.new_state() == since;
+            since = changes.new_state().to_string();
+            if is_stuck {
+                cache.distrust("the server does not say what has changed");
+                self.state.lock().await.distrust_list();
+                return Ok(());
+            }
+            if !changes.has_more_changes() {
+                break;
+            }
+            is_first = false;
+        }
+
+        let Some(mut fetched) = fetched else {
+            return Ok(());
+        };
+        let read_at = fetched.take_state();
+        let emails = emails_by_id(fetched.take_list());
+        // Otherwise something has changed in between.
+        if is_check && read_at == since {
+            let mut known: HashMap<String, FetchedEmail> = cache.emails(ids);
+            known.extend(cache.emails(&sample));
+            if known
+                .iter()
+                .any(|(id, email)| emails.get(id) != Some(email))
+            {
+                cache.distrust("the server does not report all changes");
+                self.state.lock().await.distrust_list();
+                return Ok(());
+            }
+            self.is_cache_checked
+                .store(!known.is_empty(), AtomicOrdering::SeqCst);
+        }
+        let emails: Vec<_> = emails
             .into_iter()
-            .filter_map(FetchedEmail::from_email)
-            .map(|email| (email.jmap_id.clone(), email))
+            .filter(|(id, _)| !changed_later.contains(id))
+            .collect();
+        cache.add_emails(Some(&since), &read_at, &emails);
+        Ok(())
+    }
+
+    /// The emails on the list of `mailbox` that the server has reported a change
+    /// of, as they are now, apart from those `on_page`.  `None` if one does not
+    /// exist any more.
+    async fn fetch_changed(
+        &self,
+        mailbox: MailboxKind,
+        on_page: &[FetchedEmail],
+    ) -> Result<HashMap<MessageId, Option<FetchedEmail>>> {
+        let mut changed: HashMap<String, MessageId> = {
+            let state = self.state.lock().await;
+            if state.changed.is_empty() || state.current_mailbox != Some(mailbox) {
+                return Ok(HashMap::new());
+            }
+            state
+                .current_sequence
+                .iter()
+                .filter_map(|id| Some((state.messages.get(id)?.jmap_id.clone(), *id)))
+                .filter(|(jmap_id, _)| state.changed.contains(jmap_id))
+                .collect()
+        };
+        for email in on_page {
+            changed.remove(&email.jmap_id);
+        }
+
+        let jmap_ids: Vec<String> = changed.keys().cloned().collect();
+        let mut emails = HashMap::new();
+        for jmap_ids in jmap_ids.chunks(BACKFILL_BATCH_SIZE) {
+            emails.extend(self.fetch_emails(jmap_ids).await?);
+        }
+        Ok(changed
+            .into_iter()
+            .map(|(jmap_id, id)| (id, emails.remove(&jmap_id)))
             .collect())
     }
 
@@ -2884,6 +3261,19 @@ impl MailboxCache {
         self.totals_override.insert(kind, total);
     }
 
+    /// Whether `email` is among those that [`Self::filter_for`] stands for.
+    fn lists(&self, kind: MailboxKind, email: &FetchedEmail) -> bool {
+        let has_keyword = |keyword: &str| {
+            let mut keywords = email.keywords.iter();
+            keywords.any(|it| it.eq_ignore_ascii_case(keyword))
+        };
+        match (kind, self.id_for_kind(kind)) {
+            (MailboxKind::Starred, _) => has_keyword("$flagged"),
+            (MailboxKind::Important, None) => has_keyword("$important"),
+            (_, id) => id.is_some_and(|id| email.mailbox_ids.contains(id)),
+        }
+    }
+
     fn filter_for(&self, kind: MailboxKind) -> Result<Option<email::query::Filter>> {
         Ok(match kind {
             MailboxKind::Starred => Some(email::query::Filter::has_keyword("$flagged")),
@@ -2948,9 +3338,35 @@ struct JmapState {
     next_uid: u32,
     more_available: bool,
     highest_received_index: usize,
+    /// Emails that may not be on the list as they are on the server.
+    changed: HashSet<String>,
 }
 
 impl JmapState {
+    /// There is no telling which messages on the list have changed.
+    fn distrust_list(&mut self) {
+        let listed = self.current_sequence.iter();
+        let listed = listed.filter_map(|id| Some(self.messages.get(id)?.jmap_id.clone()));
+        self.changed.extend(listed);
+    }
+
+    /// Take `gone` off the list, which starts with a page of `page_end`
+    /// messages.  Returns those that were on it.
+    fn remove(&mut self, gone: &HashSet<MessageId>, page_end: usize) -> Vec<MessageId> {
+        if gone.is_empty() {
+            return Vec::new();
+        }
+        let (removed, left) = std::mem::take(&mut self.current_sequence)
+            .into_iter()
+            .partition::<Vec<_>, _>(|id| gone.contains(id));
+        self.current_sequence = left;
+        self.highest_received_index = self
+            .highest_received_index
+            .saturating_sub(removed.len())
+            .max(page_end);
+        removed
+    }
+
     fn ensure_ids(&mut self, jmap_id: &str) -> (MessageId, u32) {
         if let Some(id) = self.jmap_to_id.get(jmap_id).copied() {
             let uid = self
@@ -3023,10 +3439,10 @@ impl JmapState {
 
     fn append_backfill(&mut self, entries: Vec<(MessageId, StoredMessage)>) -> Vec<Message> {
         let mut new_ids = Vec::new();
+        let mut listed: HashSet<MessageId> = self.current_sequence.iter().copied().collect();
         for (id, stored) in entries {
-            let already_present = self.current_sequence.contains(&id);
             self.messages.insert(id, stored);
-            if !already_present {
+            if listed.insert(id) {
                 self.current_sequence.push(id);
                 new_ids.push(id);
             }
@@ -3120,8 +3536,13 @@ struct FetchedMailbox {
     emails: Vec<FetchedEmail>,
     has_more: bool,
     start_position: usize,
+    /// Whether all of the emails were in the cache.
+    was_cached: bool,
 }
 
+/// What the message list is made of, as the cache keeps it.  All but the last
+/// two is immutable.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 struct FetchedEmail {
     jmap_id: String,
     from: Vec<String>,
@@ -3130,10 +3551,19 @@ struct FetchedEmail {
     received_at: Option<i64>,
     sent_at: Option<i64>,
     size: usize,
-    mailbox_ids: Vec<String>,
-    keywords: Vec<String>,
     has_attachments: bool,
     thread: ThreadIds,
+    mailbox_ids: Vec<String>,
+    keywords: Vec<String>,
+}
+
+/// The emails in an answer.
+fn emails_by_id(emails: Vec<JmapEmail>) -> HashMap<String, FetchedEmail> {
+    emails
+        .into_iter()
+        .filter_map(FetchedEmail::from_email)
+        .map(|email| (email.jmap_id.clone(), email))
+        .collect()
 }
 
 impl FetchedEmail {
@@ -3170,11 +3600,12 @@ impl FetchedEmail {
             .map(|id| id.to_string())
             .collect();
         mailbox_ids.sort();
-        let keywords = email
+        let mut keywords: Vec<String> = email
             .keywords()
             .into_iter()
             .map(|k| k.to_string())
             .collect();
+        keywords.sort();
         let has_attachments = email.has_attachment();
         let thread = ThreadIds::new(
             email.message_id().and_then(|ids| ids.first()).cloned(),
@@ -3404,6 +3835,34 @@ fn unlabelled_membership(
     Some(left)
 }
 
+/// Whether there is no talking to the server, rather than that it cannot do
+/// what it was asked for.
+fn is_out_of_reach(err: &JmapError) -> bool {
+    match &err.0 {
+        jmap_client::Error::Transport(_)
+        | jmap_client::Error::Problem(_)
+        | jmap_client::Error::Server(_) => true,
+        // Not even JSON: the login page of a public network, for example.  An
+        // answer that is, but not the one that was asked for, is the server's.
+        jmap_client::Error::Parse(err) => !err.is_data(),
+        jmap_client::Error::Method(method) => matches!(
+            method.error(),
+            MethodErrorType::ServerUnavailable | MethodErrorType::ServerPartialFail
+        ),
+        _ => false,
+    }
+}
+
+/// Whether the server has forgotten about the state it was asked for the
+/// changes since.
+fn is_too_long_ago(err: &JmapError) -> bool {
+    matches!(
+        &err.0,
+        jmap_client::Error::Method(method)
+            if *method.error() == MethodErrorType::CannotCalculateChanges
+    )
+}
+
 /// Whether the server turned a write down because what it was based on has
 /// changed since (`ifInState`).
 fn is_state_mismatch(err: &JmapError) -> bool {
@@ -3546,9 +4005,9 @@ fn is_cut_off(email: &JmapEmail) -> bool {
 }
 
 /// The answer to the `Email/get` that opens a message.
-#[derive(serde::Deserialize)]
+#[derive(Deserialize)]
 struct LoadedEmails {
-    list: Vec<LoadedEmail>,
+    list: Vec<serde_json::Value>,
 }
 
 /// An email with all of its headers.
@@ -3556,7 +4015,7 @@ struct LoadedEmails {
 /// `jmap-client` has no field for the `headers` property, and takes it for a
 /// malformed `header:...` one if it finds it in an email, so it is taken out
 /// before the rest is read.
-#[derive(serde::Deserialize)]
+#[derive(Deserialize)]
 #[serde(try_from = "serde_json::Value")]
 struct LoadedEmail {
     email: JmapEmail,
@@ -3564,7 +4023,7 @@ struct LoadedEmail {
 }
 
 /// A header the way it is written in the message, encoded and folded.
-#[derive(serde::Deserialize)]
+#[derive(Deserialize)]
 struct RawHeader {
     name: String,
     value: String,
@@ -3773,6 +4232,7 @@ fn kind_from_role(role: &MailboxRole) -> Option<MailboxKind> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cache::ContentLimit;
 
     fn basic_auth() -> JmapAuth {
         JmapAuth::Basic {
@@ -4055,8 +4515,11 @@ mod tests {
                     .expect("a blocking connection");
                 let mut reader = BufReader::new(&stream);
 
+                // A backend that is quitting may hang up at any point.
                 let mut line = String::new();
-                reader.read_line(&mut line).expect("a request line");
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    continue;
+                }
                 let mut authorization = None;
                 let mut length = 0;
                 loop {
@@ -4072,7 +4535,9 @@ mod tests {
                     }
                 }
                 let mut body = vec![0; length];
-                reader.read_exact(&mut body).expect("the request body");
+                if reader.read_exact(&mut body).is_err() {
+                    continue;
+                }
                 let body = String::from_utf8_lossy(&body).to_string();
 
                 let refused = line.starts_with("GET /.well-known/jmap ")
@@ -4136,9 +4601,7 @@ mod tests {
                         payload.len()
                     )
                 };
-                (&stream)
-                    .write_all(response.as_bytes())
-                    .expect("the response to go out");
+                let _ = (&stream).write_all(response.as_bytes());
                 seen.push(SeenRequest {
                     line: line.trim_end().to_string(),
                     authorization,
@@ -4270,6 +4733,573 @@ mod tests {
             .map(|(method, arguments)| serde_json::json!([method, arguments, "s0"]))
             .collect();
         serde_json::json!({ "sessionState": "session-1", "methodResponses": answers }).to_string()
+    }
+
+    /// An account with an inbox and an archive, whose emails can change.
+    #[derive(Default)]
+    struct FakeMail {
+        /// The number, the keyword if there is one, and the mailbox of every
+        /// email.  The higher the number, the newer it is.
+        emails: std::collections::BTreeMap<u32, (Option<&'static str>, &'static str)>,
+        /// The emails that have changed.  Their number is the state.
+        changes: Vec<u32>,
+        /// Changes before that one are forgotten.
+        forgotten: usize,
+        /// How many changes to report at once, if that is limited.
+        max_changes: Option<usize>,
+        /// What to say to `Email/changes` instead of answering it.
+        changes_error: Option<&'static str>,
+        /// Report that there are changes, but not which.
+        is_stuck: bool,
+        /// Somebody else answers instead of the server when asked for changes.
+        is_captive: bool,
+        /// Every method that was called, with the number of ids it was given.
+        calls: Vec<(String, usize)>,
+    }
+
+    type SharedMail = Arc<Mutex<FakeMail>>;
+
+    impl FakeMail {
+        fn with(numbers: impl IntoIterator<Item = u32>) -> SharedMail {
+            let emails = numbers.into_iter().map(|number| (number, (None, "inbox")));
+            Arc::new(Mutex::new(Self {
+                emails: emails.collect(),
+                ..Self::default()
+            }))
+        }
+
+        fn set(&mut self, number: u32, keyword: Option<&'static str>, mailbox: &'static str) {
+            self.emails.insert(number, (keyword, mailbox));
+            self.changes.push(number);
+        }
+
+        fn destroy(&mut self, number: u32) {
+            self.emails.remove(&number);
+            self.changes.push(number);
+        }
+
+        /// How many emails were fetched for the list since the last call.
+        fn take_fetched(&mut self) -> usize {
+            let calls = std::mem::take(&mut self.calls);
+            let gets = calls.iter().filter(|(method, _)| method == "Email/get");
+            gets.map(|(_, ids)| ids).sum()
+        }
+
+        fn call(&mut self, method: &str, arguments: &serde_json::Value) -> serde_json::Value {
+            let ids = arguments["ids"].as_array().cloned().unwrap_or_default();
+            self.calls.push((method.to_string(), ids.len()));
+            let state = self.changes.len().to_string();
+            let error = |kind: &str| serde_json::json!(["error", { "type": kind }]);
+            let answer = match method {
+                "Mailbox/get" => serde_json::json!({
+                    "accountId": "u1", "state": "1", "notFound": [],
+                    "list": [
+                        {"id": "inbox", "name": "Inbox", "role": "inbox"},
+                        {"id": "archive", "name": "Archive", "role": "archive"},
+                    ]
+                }),
+                "Identity/get" => serde_json::json!({
+                    "accountId": "u1", "state": "1", "notFound": [],
+                    "list": [{"id": "i1", "email": "rob@example.com", "name": "Rob"}]
+                }),
+                "Email/query" => {
+                    let mailbox = arguments["filter"]["inMailbox"].as_str();
+                    let matching = self.emails.iter().rev();
+                    let matching: Vec<_> = matching
+                        .filter(|(_, (_, it))| Some(*it) == mailbox)
+                        .map(|(number, _)| format!("M{number}"))
+                        .collect();
+                    let position = arguments["position"].as_u64().unwrap_or(0) as usize;
+                    // Servers have a limit of their own.
+                    let limit = arguments["limit"].as_u64().unwrap().min(500) as usize;
+                    let ids: Vec<_> = matching.iter().skip(position).take(limit).collect();
+                    serde_json::json!({
+                        "accountId": "u1", "queryState": state, "canCalculateChanges": false,
+                        "position": position, "total": matching.len(), "ids": ids
+                    })
+                }
+                "Email/changes" => {
+                    if let Some(kind) = self.changes_error {
+                        return error(kind);
+                    }
+                    let since = arguments["sinceState"].as_str().unwrap();
+                    let start: usize = since.parse().unwrap();
+                    if start < self.forgotten {
+                        return error("cannotCalculateChanges");
+                    }
+                    let end = self.max_changes.map_or(self.changes.len(), |max| {
+                        self.changes.len().min(start + max)
+                    });
+                    let end = if self.is_stuck { start } else { end };
+                    let changed: HashSet<u32> = self.changes[start..end].iter().copied().collect();
+                    let (updated, destroyed): (Vec<_>, Vec<_>) = changed
+                        .into_iter()
+                        .partition(|number| self.emails.contains_key(number));
+                    let ids = |numbers: Vec<u32>| -> Vec<String> {
+                        numbers.iter().map(|it| format!("M{it}")).collect()
+                    };
+                    serde_json::json!({
+                        "accountId": "u1", "oldState": since, "newState": end.to_string(),
+                        "hasMoreChanges": self.is_stuck || end < self.changes.len(),
+                        "created": [], "updated": ids(updated), "destroyed": ids(destroyed)
+                    })
+                }
+                "Email/get" => {
+                    let mut list = Vec::new();
+                    for id in &ids {
+                        let id = id.as_str().unwrap();
+                        let number: u32 = id[1..].parse().unwrap();
+                        let Some((keyword, mailbox)) = self.emails.get(&number) else {
+                            continue;
+                        };
+                        let keywords: HashMap<_, _> = keyword.iter().map(|it| (it, true)).collect();
+                        let mut email = serde_json::json!({
+                            "id": id,
+                            "blobId": format!("B{number}"),
+                            "from": [{"name": "Ada", "email": "ada@example.com"}],
+                            "to": [{"name": null, "email": "rob@example.com"}],
+                            "subject": format!("Subject {number}"),
+                            "receivedAt": format!("2026-01-01T{:02}:{:02}:{:02}Z",
+                                number / 3600, number / 60 % 60, number % 60),
+                            "size": 100,
+                            "mailboxIds": {*mailbox: true},
+                            "keywords": keywords,
+                            "hasAttachment": false,
+                            "bodyValues": {"1": {"value": format!("Body {number}")}},
+                            "textBody": [{"partId": "1", "type": "text/plain"}],
+                            "htmlBody": [{"partId": "1", "type": "text/plain"}],
+                            "attachments": [{
+                                "partId": "2", "blobId": format!("A{number}"), "size": 9,
+                                "type": "text/plain", "name": "a.txt",
+                                "disposition": "attachment"
+                            }],
+                        });
+                        let properties = arguments["properties"].as_array().unwrap();
+                        for (property, of) in [("messageId", ""), ("references", "root")] {
+                            if properties.iter().any(|it| it == property) {
+                                email[property] =
+                                    serde_json::json!([format!("{of}{number}@example.com")]);
+                            }
+                        }
+                        list.push(email);
+                    }
+                    serde_json::json!({
+                        "accountId": "u1", "state": state, "list": list, "notFound": []
+                    })
+                }
+                _ => return error("unknownMethod"),
+            };
+            serde_json::json!([method, answer])
+        }
+
+        fn answer(&mut self, line: &str, body: &str) -> Option<String> {
+            if line.contains("/download/") {
+                self.calls.push(("download".to_string(), 1));
+                return Some(format!(
+                    "Content of {}",
+                    line.split('/').nth(3).unwrap_or("")
+                ));
+            }
+            if line.starts_with("GET /events") {
+                return Some(String::new());
+            }
+            if self.is_captive && body.contains("Email/changes") {
+                return Some("<html><body>Welcome to our hotel!</body></html>".to_string());
+            }
+            let request: serde_json::Value = serde_json::from_str(body).ok()?;
+            let calls = request["methodCalls"].as_array()?;
+            let answers: Vec<_> = calls
+                .iter()
+                .map(|call| {
+                    let mut answer = self.call(call[0].as_str().unwrap(), &call[1]);
+                    answer.as_array_mut().unwrap().push(call[2].clone());
+                    answer
+                })
+                .collect();
+            Some(
+                serde_json::json!({ "sessionState": "session-1", "methodResponses": answers })
+                    .to_string(),
+            )
+        }
+    }
+
+    /// A server for `mail`, for as long as there is something to do.
+    fn serve(mail: &SharedMail) -> u16 {
+        let mail = Arc::clone(mail);
+        let answer = move |line: &str, body: &str| mail.lock().unwrap().answer(line, body);
+        fake_jmap_server_with(usize::MAX, 0, answer).0
+    }
+
+    /// Open the inbox of the account at `port` with a cache in `folder`, and
+    /// wait until all of it is there.
+    fn open_with_cache(
+        port: u16,
+        folder: &std::path::Path,
+        limit: ContentLimit,
+    ) -> (JmapBackend, Vec<Message>, mpsc::Receiver<BackendEvent>) {
+        let cache = Cache::new(folder.to_path_buf(), true, limit);
+        let backend = backend_at(port).with_cache(&cache);
+        let (snapshot, events) = backend.load_mailbox(MailboxKind::Inbox).expect("the inbox");
+        let mut messages = snapshot.messages;
+        while messages.len() < snapshot.total {
+            match events.recv_timeout(Duration::from_secs(10)).expect("more") {
+                BackendEvent::NewMessage(message) => messages.push(message),
+                BackendEvent::CacheTrouble(trouble) => panic!("{trouble}"),
+                _ => {}
+            }
+        }
+        messages.sort_by_key(|message| message.seq);
+        (backend, messages, events)
+    }
+
+    fn quit(backend: JmapBackend) {
+        let inner = backend.inner().expect("a connection");
+        inner.runtime.block_on(async {
+            inner.stop_backfill().await;
+            if let Some(cancel) = inner.event_cancel.lock().await.take() {
+                cancel.store(true, AtomicOrdering::SeqCst);
+            }
+            if let Some(handle) = inner.event_handle.lock().await.take() {
+                handle.abort();
+                let _ = handle.await;
+            }
+        });
+        inner.runtime.block_on(inner.stop_backfill());
+    }
+
+    /// Whether `messages` are the inbox of `mail`.
+    fn assert_listed(mail: &SharedMail, messages: &[Message]) {
+        let mail = mail.lock().unwrap();
+        let expected: Vec<_> = mail
+            .emails
+            .iter()
+            .filter(|(_, (_, mailbox))| *mailbox == "inbox")
+            .zip(1..)
+            .map(|((number, (keyword, _)), seq)| {
+                let is_read = *keyword == Some("$seen");
+                let thread = ThreadIds {
+                    id: Some(format!("{number}@example.com")),
+                    ancestors: vec![format!("root{number}@example.com")],
+                };
+                (seq, format!("Subject {number}"), is_read, thread)
+            })
+            .collect();
+        let listed: Vec<_> = messages
+            .iter()
+            .map(|message| {
+                assert_eq!(message.sender, "Ada <ada@example.com>");
+                let is_read = message.status == MessageStatus::Read;
+                let thread = message.thread.clone();
+                (message.seq, message.subject.clone(), is_read, thread)
+            })
+            .collect();
+        assert_eq!(listed, expected);
+    }
+
+    fn cache_trouble(events: &mpsc::Receiver<BackendEvent>) -> Option<String> {
+        events.try_iter().find_map(|event| match event {
+            BackendEvent::CacheTrouble(message) => Some(message),
+            _ => None,
+        })
+    }
+
+    /// Everything that can happen to a mailbox while Elma is not running.
+    #[test]
+    fn a_cached_mailbox_opens_as_it_is_on_the_server() {
+        for max_changes in [None, Some(2)] {
+            let folder = tempfile::tempdir().unwrap();
+            let mail = FakeMail::with(1..=700);
+            mail.lock().unwrap().max_changes = max_changes;
+            let port = serve(&mail);
+            let open = || {
+                let (backend, messages, events) =
+                    open_with_cache(port, folder.path(), ContentLimit::Nothing);
+                assert_listed(&mail, &messages);
+                assert_eq!(cache_trouble(&events), None);
+                quit(backend);
+                mail.lock().unwrap().take_fetched()
+            };
+            assert!(open() >= 700, "nothing is known yet");
+            assert_eq!(open(), 128, "but for the check, all is known");
+
+            {
+                let mut mail = mail.lock().unwrap();
+                mail.set(3, Some("$seen"), "inbox");
+                mail.set(699, Some("$seen"), "inbox");
+                mail.set(4, None, "archive");
+                mail.set(698, None, "archive");
+                mail.destroy(5);
+                mail.destroy(697);
+                mail.set(701, None, "inbox");
+                mail.set(702, Some("$seen"), "inbox");
+            }
+            let fetched = open();
+            assert!((128..=140).contains(&fetched), "{fetched}");
+            assert_eq!(open(), 128);
+
+            // So long that the server does not know any more.
+            {
+                let mut mail = mail.lock().unwrap();
+                mail.set(10, Some("$seen"), "inbox");
+                mail.forgotten = mail.changes.len();
+            }
+            assert!(open() >= 698);
+            assert_eq!(open(), 128);
+        }
+    }
+
+    /// Without the cache, only the newest messages were looked at again.
+    #[test]
+    fn a_change_further_down_the_list_is_noticed() {
+        for is_forgotten in [false, true] {
+            let folder = tempfile::tempdir().unwrap();
+            let mail = FakeMail::with(1..=300);
+            let port = serve(&mail);
+            let (backend, messages, events) =
+                open_with_cache(port, folder.path(), ContentLimit::Nothing);
+            let inner = backend.inner().expect("a connection");
+            {
+                let mut mail = mail.lock().unwrap();
+                mail.set(20, Some("$seen"), "inbox");
+                mail.set(30, None, "archive");
+                mail.destroy(40);
+                mail.set(299, Some("$seen"), "inbox");
+                if is_forgotten {
+                    mail.forgotten = mail.changes.len();
+                }
+            }
+            let refreshed = inner.runtime.block_on(inner.refresh_current_mailbox());
+            refreshed.expect("a refresh");
+
+            let mut messages = messages;
+            for event in events.try_iter() {
+                match event {
+                    BackendEvent::MessageDeleted(id) => {
+                        messages.retain(|message| message.id != id);
+                        for (message, seq) in messages.iter_mut().zip(1..) {
+                            message.seq = seq;
+                        }
+                    }
+                    BackendEvent::MessageFlagsChanged(changed) => {
+                        let index = changed.seq as usize - 1;
+                        assert_eq!(messages[index].id, changed.id);
+                        messages[index] = changed;
+                    }
+                    other => panic!("{other:?}"),
+                }
+            }
+            assert_listed(&mail, &messages);
+            quit(backend);
+        }
+    }
+
+    /// Whatever a server does wrong, the list is right, and the user is told.
+    #[test]
+    fn a_server_that_cannot_be_relied_upon_is_not_cached() {
+        type Change = fn(&mut FakeMail);
+        let cases: [(&str, bool, Change); 4] = [
+            ("the server does not report all changes", true, |mail| {
+                mail.emails.insert(290, (Some("$seen"), "inbox"));
+            }),
+            ("the server does not say what has changed", true, |mail| {
+                mail.set(3, Some("$seen"), "inbox");
+                mail.is_stuck = true;
+            }),
+            (
+                "the server does not say what has changed (",
+                false,
+                |mail| {
+                    mail.set(3, Some("$seen"), "inbox");
+                    mail.changes_error = Some("unknownMethod");
+                },
+            ),
+            (
+                "the server does not say what has changed (",
+                false,
+                |mail| {
+                    mail.set(3, Some("$seen"), "inbox");
+                    mail.changes_error = Some("serverFail");
+                },
+            ),
+        ];
+        for (reason, is_emptied, change) in cases {
+            let folder = tempfile::tempdir().unwrap();
+            let mail = FakeMail::with(1..=300);
+            let port = serve(&mail);
+            quit(open_with_cache(port, folder.path(), ContentLimit::Everything).0);
+
+            change(&mut mail.lock().unwrap());
+            let cache = Cache::new(folder.path().to_path_buf(), true, ContentLimit::Everything);
+            let backend = backend_at(port).with_cache(&cache);
+            let (snapshot, events) = backend.load_mailbox(MailboxKind::Inbox).expect("the inbox");
+            let mut messages = snapshot.messages;
+            let mut troubles = Vec::new();
+            while messages.len() < 300 || troubles.is_empty() {
+                match events.recv_timeout(Duration::from_secs(10)).expect("more") {
+                    BackendEvent::NewMessage(message) => messages.push(message),
+                    BackendEvent::CacheTrouble(trouble) => troubles.push(trouble),
+                    _ => {}
+                }
+            }
+            messages.sort_by_key(|message| message.seq);
+            assert_listed(&mail, &messages);
+            assert!(troubles[0].contains(reason), "{troubles:?}");
+            let inner = backend.inner().expect("a connection");
+            let refreshed = inner.runtime.block_on(inner.refresh_current_mailbox());
+            refreshed.expect("a refresh");
+            assert_eq!(cache_trouble(&events), None, "once is enough");
+            drop(inner);
+            quit(backend);
+
+            let account = cache.account(
+                "rob@example.com",
+                &["jmap", &format!("http://127.0.0.1:{port}"), "u1"],
+            );
+            assert_eq!(account.state().is_none(), is_emptied, "{reason}");
+        }
+    }
+
+    /// However many emails are new, some that are known are looked at.
+    #[test]
+    fn new_mail_does_not_keep_a_server_from_being_checked() {
+        let folder = tempfile::tempdir().unwrap();
+        let mail = FakeMail::with(1..=100);
+        let port = serve(&mail);
+        quit(open_with_cache(port, folder.path(), ContentLimit::Nothing).0);
+        {
+            let mut mail = mail.lock().unwrap();
+            for number in 101..=300 {
+                mail.set(number, None, "inbox");
+            }
+            for (_, (keyword, _)) in mail.emails.range_mut(..=100) {
+                *keyword = Some("$seen");
+            }
+        }
+        let cache = Cache::new(folder.path().to_path_buf(), true, ContentLimit::Nothing);
+        let backend = backend_at(port).with_cache(&cache);
+        let (_, events) = backend.load_mailbox(MailboxKind::Inbox).expect("the inbox");
+        let trouble = cache_trouble(&events).expect("the user to be told");
+        assert!(
+            trouble.contains("the server does not report all changes"),
+            "{trouble}"
+        );
+        quit(backend);
+    }
+
+    /// The other mailboxes may have changed.
+    #[test]
+    fn an_empty_mailbox_brings_the_cache_up_to_date_as_well() {
+        let folder = tempfile::tempdir().unwrap();
+        let mail = FakeMail::with(1..=3);
+        let port = serve(&mail);
+        let open = || open_with_cache(port, folder.path(), ContentLimit::Everything);
+        let (backend, messages, _events) = open();
+        backend.load_message(messages[2].id).expect("a message");
+        quit(backend);
+        {
+            let mut mail = mail.lock().unwrap();
+            mail.set(1, None, "archive");
+            mail.set(2, None, "archive");
+            mail.destroy(3);
+        }
+        let (backend, messages, events) = open();
+        assert!(messages.is_empty());
+        assert_eq!(cache_trouble(&events), None);
+        let inner = backend.inner().expect("a connection");
+        let cache = inner.header_cache().expect("a cache");
+        assert_eq!(cache.state().as_deref(), Some("3"));
+        let accounts = std::fs::read_dir(folder.path().join("content")).unwrap();
+        let left: usize = accounts
+            .flatten()
+            .map(|account| std::fs::read_dir(account.path()).unwrap().count())
+            .sum();
+        assert_eq!(left, 0);
+        drop(inner);
+        quit(backend);
+    }
+
+    /// That says nothing about the cache.
+    #[test]
+    fn a_server_that_cannot_be_reached_for_a_while_stays_cached() {
+        type Change = fn(&mut FakeMail);
+        let cases: [Change; 3] = [
+            |mail| mail.is_captive = true,
+            |mail| mail.changes_error = Some("serverUnavailable"),
+            |mail| mail.changes_error = Some("serverPartialFail"),
+        ];
+        for change in cases {
+            let folder = tempfile::tempdir().unwrap();
+            let mail = FakeMail::with(1..=5);
+            let port = serve(&mail);
+            let (backend, _, events) =
+                open_with_cache(port, folder.path(), ContentLimit::Everything);
+            let inner = backend.inner().expect("a connection");
+            let refresh = || inner.runtime.block_on(inner.refresh_current_mailbox());
+            change(&mut mail.lock().unwrap());
+            refresh().expect_err("no answer");
+            {
+                let mut mail = mail.lock().unwrap();
+                mail.is_captive = false;
+                mail.changes_error = None;
+                mail.set(2, Some("$seen"), "inbox");
+            }
+            refresh().expect("an answer");
+            assert_eq!(cache_trouble(&events), None);
+            let cache = inner.header_cache().expect("a cache");
+            assert_eq!(cache.state().as_deref(), Some("1"));
+            assert!(cache.keeps_content());
+            drop(inner);
+            quit(backend);
+        }
+    }
+
+    #[test]
+    fn a_message_is_only_loaded_once() {
+        let folder = tempfile::tempdir().unwrap();
+        let mail = FakeMail::with(1..=5);
+        let port = serve(&mail);
+        let load = |backend: &JmapBackend, id| {
+            mail.lock().unwrap().calls.clear();
+            let content = backend.load_message(id).expect("a message");
+            assert_eq!(content.parts[0].content, b"Body 3");
+            let blob = content.attachments[0].blob_id.as_deref().expect("a blob");
+            let attachment = backend.fetch_attachment_blob(blob).expect("a file");
+            let source = backend.load_raw_message(id).expect("the source");
+            assert_ne!(attachment, source);
+            let calls = std::mem::take(&mut mail.lock().unwrap().calls);
+            let calls = calls.iter().filter(|(method, ids)| {
+                *ids == 1 && ["Email/get", "download"].contains(&method.as_str())
+            });
+            (calls.count(), attachment, source)
+        };
+        let (backend, messages, _events) =
+            open_with_cache(port, folder.path(), ContentLimit::Everything);
+        let first = load(&backend, messages[2].id);
+        assert_eq!(first.0, 4, "body, attachment, and the source by its id");
+        quit(backend);
+
+        let (backend, messages, events) =
+            open_with_cache(port, folder.path(), ContentLimit::Everything);
+        let again = load(&backend, messages[2].id);
+        assert_eq!(again, (0, first.1, first.2));
+        assert_eq!(cache_trouble(&events), None);
+
+        // Gone from the server is gone from here.
+        let stored = || {
+            let accounts = std::fs::read_dir(folder.path().join("content")).unwrap();
+            accounts
+                .flatten()
+                .flat_map(|account| std::fs::read_dir(account.path()).unwrap())
+                .count()
+        };
+        assert_eq!(stored(), 1);
+        mail.lock().unwrap().destroy(3);
+        let inner = backend.inner().expect("a connection");
+        let refreshed = inner.runtime.block_on(inner.refresh_current_mailbox());
+        refreshed.expect("a refresh");
+        assert_eq!(stored(), 0);
+        drop(inner);
+        quit(backend);
     }
 
     /// The account's Drafts and Sent, as `Mailbox/get` lists them.

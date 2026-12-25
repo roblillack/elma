@@ -357,8 +357,6 @@ struct CommitProgress {
     completed: usize,
 }
 
-const MAILBOX_LOAD_CHUNK: usize = 64;
-
 enum MailboxLoadUpdate {
     Started {
         total: usize,
@@ -4545,15 +4543,12 @@ impl App {
                 if sender.send(MailboxLoadUpdate::Started { total }).is_err() {
                     return;
                 }
-                if !snapshot.messages.is_empty() {
-                    for chunk in snapshot.messages.chunks(MAILBOX_LOAD_CHUNK) {
-                        if sender
-                            .send(MailboxLoadUpdate::Batch(chunk.to_vec()))
-                            .is_err()
-                        {
-                            return;
-                        }
-                    }
+                if !snapshot.messages.is_empty()
+                    && sender
+                        .send(MailboxLoadUpdate::Batch(snapshot.messages))
+                        .is_err()
+                {
+                    return;
                 }
                 let _ = sender.send(MailboxLoadUpdate::Finished {
                     events,
@@ -4898,6 +4893,9 @@ impl App {
     fn merge_backend_events(&mut self) -> Vec<Message> {
         let mut changed = Vec::new();
         let mut refresh = false;
+        // Where each message is.  There can be thousands of them at once, too
+        // many to look through the list for every one.
+        let mut positions: Option<HashMap<MessageId, usize>> = None;
         let current_id = self
             .current_account()
             .message_view
@@ -4920,11 +4918,15 @@ impl App {
                     } else {
                         message.seq.saturating_sub(1) as usize
                     };
-                    if let Some(existing) =
-                        mailbox.messages.iter_mut().find(|msg| msg.id == message.id)
-                    {
+                    let positions = positions.get_or_insert_with(|| {
+                        let messages = mailbox.messages.iter().enumerate();
+                        messages
+                            .map(|(index, message)| (message.id, index))
+                            .collect()
+                    });
+                    if let Some(known) = positions.get(&message.id) {
                         // Announced again: one row per message.
-                        merge_backend_update(existing, message);
+                        merge_backend_update(&mut mailbox.messages[*known], message);
                     } else if index >= mailbox.messages.len()
                         || !mailbox.messages[index].is_placeholder()
                     {
@@ -4936,9 +4938,11 @@ impl App {
                         // the list has already let go of, which nothing would
                         // ever fill.  So the newcomer goes to the end, where
                         // new mail belongs.
+                        positions.insert(message.id, mailbox.messages.len());
                         mailbox.messages.push(message);
                         resequence_messages(&mut mailbox.messages);
                     } else {
+                        positions.insert(message.id, index);
                         mailbox.messages[index] = message;
                     }
                     refresh = true;
@@ -4955,6 +4959,7 @@ impl App {
                     }
                 }
                 Ok(BackendEvent::MessageDeleted(id)) => {
+                    positions = None;
                     if self.remove_message_from_mailbox(id) {
                         let mailbox = self.mailbox_mut();
                         mailbox.event_count += 1;
@@ -4965,6 +4970,9 @@ impl App {
                     let mailbox = self.mailbox_mut();
                     mailbox.sync_trouble = true;
                     mailbox.status_line = Some(message);
+                }
+                Ok(BackendEvent::CacheTrouble(message)) => {
+                    self.mailbox_mut().status_line = Some(message);
                 }
                 Ok(BackendEvent::SyncRecovered) => {
                     let mailbox = self.mailbox_mut();
@@ -5039,11 +5047,7 @@ impl App {
             };
 
             if let Some(update) = update {
-                let should_yield = matches!(update, MailboxLoadUpdate::Batch(_));
                 self.apply_mailbox_loader_update(update);
-                if should_yield {
-                    break;
-                }
             }
         }
     }

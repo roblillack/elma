@@ -15,6 +15,7 @@ use crate::{
         mime::{build_compose_message, build_message_content, message_ids},
         retry_backoff,
     },
+    cache::{AccountCache, Cache, Position, digest},
     model::{
         Action, ActionType, Folder, MailboxKind, Message, MessageContent, MessageId, MessageStatus,
         ThreadIds,
@@ -24,12 +25,12 @@ use anyhow::{Context, Result, anyhow};
 use async_imap::{
     Session,
     extensions::idle::{Handle as IdleHandle, IdleResponse},
-    types::{Flag, Mailbox as SelectedMailbox, UnsolicitedResponse},
+    types::UnsolicitedResponse,
 };
 use futures::TryStreamExt;
 use imap_proto::{
     AttributeValue, BodyContentCommon, BodyContentSinglePart, BodyParams, BodyStructure,
-    MailboxDatum, NameAttribute, Response, Status,
+    MailboxDatum, NameAttribute, Response, ResponseCode, Status,
 };
 use lettre::{
     Message as LettreEmail, SmtpTransport, Transport,
@@ -41,9 +42,11 @@ use lettre::{
 };
 use mailparse;
 use rustls_platform_verifier::ConfigVerifierExt;
+use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow,
     collections::{BTreeMap, HashMap, HashSet},
+    ops::RangeBounds,
     pin::Pin,
     str,
     sync::{
@@ -652,8 +655,17 @@ const DEFAULT_DRAFTS_LABEL: &str = "[Gmail]/Drafts";
 const DEFAULT_TRASH_LABEL: &str = "[Gmail]/Trash";
 const INITIAL_FETCH_LIMIT: u32 = 100;
 const BACKFILL_BATCH_SIZE: u32 = 100;
+/// How many messages to refresh the flags of at once.  Whoever wants to use the
+/// connection meanwhile has to wait for that long.
+const REFRESH_BATCH_SIZE: u32 = 500;
 const FETCH_MESSAGE_QUERY: &str = "(FLAGS INTERNALDATE RFC822.SIZE ENVELOPE UID BODYSTRUCTURE \
      BODY.PEEK[HEADER.FIELDS (REFERENCES)])";
+/// The same for messages that are in the cache.  All that is asked for is what
+/// may have changed, which is a tenth of the whole.
+const CONFIRM_BATCH_SIZE: u32 = 1000;
+/// How often the UIDs of a mailbox are listed until no message is removed in
+/// the meantime.
+const MAX_LISTING_ATTEMPTS: usize = 5;
 /// [`FETCH_MESSAGE_QUERY`] for a message whose BODYSTRUCTURE the parser
 /// cannot read.  The message is listed without an attachment marker, and its
 /// place in a thread comes from the ENVELOPE alone.
@@ -781,6 +793,10 @@ struct Features {
     uid_expunge: bool,
     /// Folders are marked with what they are for (RFC 6154).
     special_use: bool,
+    /// The server can tell which flags have changed since the last time
+    /// (RFC 7162).  Gmail does so for labels as well, but does not say that it
+    /// does.  See [`ImapInner::catch_up`].
+    mod_seq: bool,
 }
 
 impl Features {
@@ -790,6 +806,7 @@ impl Features {
         idle: true,
         uid_expunge: true,
         special_use: true,
+        mod_seq: true,
     };
 }
 
@@ -865,6 +882,9 @@ pub struct ImapBackend {
 /// coordinate through `Arc` and async locks.
 struct ImapInner {
     account: ImapConfig,
+    /// What is kept from one run to the next.  See [`ImapInner::recall`] for
+    /// how it is kept in step with the server.
+    cache: Option<AccountCache>,
     /// What the server said it can do when last connected.
     features: Mutex<Features>,
     runtime: Arc<Runtime>,
@@ -873,6 +893,9 @@ struct ImapInner {
     lookup: AsyncMutex<Option<LookupSession>>,
     state: AsyncMutex<SharedState>,
     labels: AsyncMutex<SpecialMailboxes>,
+    /// Stands for the names of all of Gmail's labels.  Renaming one changes what
+    /// is known of every message that has it.
+    label_names: Mutex<String>,
     /// Every folder the account offers, from the same `LIST` that finds the
     /// special ones.  See [`MailBackend::list_folders`].
     folders: AsyncMutex<Vec<MailboxKind>>,
@@ -921,9 +944,32 @@ struct SharedState {
     mailbox: Option<MailboxKind>,
     /// The `UIDVALIDITY` the UIDs were handed out under.
     uid_validity: Option<u32>,
-    /// Set when a changed mailbox has left older messages to load, for the
-    /// next IDLE to start a backfill.
+    /// Set when a reconnect has left older messages to load or to refresh, for
+    /// the next IDLE to start a backfill.
     backfill_due: bool,
+    /// Messages from this sequence number on have been asked for.  Any that is
+    /// missing nevertheless is one the server does not come up with.
+    backfill_below: Option<u32>,
+    /// Whether the server has refused to hand out some of them, which it may
+    /// not do the next time.
+    was_refused: bool,
+    /// The flags of the messages below this sequence number may have changed
+    /// while there was no connection.
+    refresh_below: Option<u32>,
+    /// Where the list is at once those have been refreshed.
+    refreshed_to: Option<Position>,
+    /// What all flags and labels in here are at least as new as.
+    position: Position,
+    /// The name of the mailbox, if it may be cached.
+    cached_as: Option<String>,
+    /// Messages from the cache by UID, which the server has not confirmed yet.
+    /// They are not shown before it has.
+    unconfirmed: HashMap<u32, CachedMessage>,
+    /// Where the cache is at once the server has confirmed all of them.
+    confirmed_to: Option<Position>,
+    /// Every UID in the mailbox by sequence number, for as long as there is
+    /// anything unconfirmed.
+    uids: Vec<u32>,
 }
 
 /// What [`SharedState::reconcile`] found to have changed.
@@ -933,6 +979,8 @@ struct Reconciled {
     removed: Vec<MessageId>,
     /// Whether any message left has a different sequence number now.
     renumbered: bool,
+    /// Whether none of the messages is the one it was, whatever its UID.
+    starts_over: bool,
 }
 
 /// A session with the current mailbox open, and how that mailbox compares to
@@ -955,7 +1003,198 @@ struct StoredMessage {
     message: Message,
     seq: u32,
     uid: u32,
+    /// When the message arrived on the server, as a Unix timestamp.
+    arrived: Option<i64>,
 }
+
+/// What a server says about a mailbox when it opens it.
+#[derive(Debug, Default)]
+struct SelectedMailbox {
+    exists: u32,
+    uid_validity: Option<u32>,
+    uid_next: Option<u32>,
+    highest_mod_seq: Option<u64>,
+    /// Whether the UIDs are only good until the mailbox is closed.
+    has_temporary_uids: bool,
+}
+
+impl SelectedMailbox {
+    /// Whether the server was restored from a backup since it had a message
+    /// with the UID `newest` and was at `mod_seq`.
+    ///
+    /// Numbers only ever go up, unless that happens.  Then they are given out a
+    /// second time.
+    fn is_restored(&self, newest: u32, mod_seq: Option<u64>) -> bool {
+        self.uid_next.is_some_and(|next| next <= newest)
+            || matches!((mod_seq, self.highest_mod_seq), (Some(then), Some(now)) if now < then)
+    }
+}
+
+/// The messages in a mailbox.
+struct Listing {
+    /// Their UIDs, in the order of the sequence numbers.
+    uids: Vec<u32>,
+    /// How many there are.  Those that are not in `uids` have arrived since.
+    count: u32,
+}
+
+/// What can be changed about a message, going by its flags.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Flags {
+    read: bool,
+    starred: bool,
+    answered: bool,
+    forwarded: bool,
+    important: bool,
+    draft: bool,
+}
+
+impl Flags {
+    fn from_names<'a>(names: impl IntoIterator<Item = &'a str>) -> Self {
+        let (status, starred, answered, forwarded, important, draft) =
+            summarize_flags_from_names(names);
+        Self {
+            read: status == MessageStatus::Read,
+            starred,
+            answered,
+            forwarded,
+            important,
+            draft,
+        }
+    }
+}
+
+/// A message as it is kept in the cache.
+///
+/// Everything but the flags and labels is what RFC 3501 says never changes for a UID.
+/// `size` and `arrived` are there to notice if it does.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct CachedMessage {
+    sent: i64,
+    sender: String,
+    recipients: Vec<String>,
+    subject: String,
+    size: usize,
+    has_attachments: bool,
+    thread: ThreadIds,
+    arrived: Option<i64>,
+    flags: Flags,
+    /// Only Gmail has any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    labels: Vec<String>,
+}
+
+impl CachedMessage {
+    fn of(stored: &StoredMessage) -> Self {
+        let message = &stored.message;
+        Self {
+            sent: message.sent.unix_timestamp(),
+            sender: message.sender.clone(),
+            recipients: message.recipients.clone(),
+            subject: message.subject.clone(),
+            size: message.size,
+            has_attachments: message.has_attachments,
+            thread: message.thread.clone(),
+            arrived: stored.arrived,
+            flags: Flags {
+                read: message.status == MessageStatus::Read,
+                starred: message.starred,
+                answered: message.answered,
+                forwarded: message.forwarded,
+                important: message.important,
+                draft: message.draft,
+            },
+            labels: message.labels.clone(),
+        }
+    }
+
+    /// Take over the flags and labels in `summary`.  Returns whether that makes
+    /// any difference.
+    fn update(&mut self, summary: &Summary, gmail: bool) -> bool {
+        let mut is_changed = false;
+        if let Some(labels) = &summary.labels
+            && !is_same_set(&self.labels, labels)
+        {
+            self.labels.clone_from(labels);
+            is_changed = true;
+        }
+        let mut flags = summary.flags.unwrap_or(self.flags);
+        if gmail {
+            // It is a label there, and never a flag.
+            flags.important = has_important_label(&self.labels);
+        }
+        is_changed |= self.flags != flags;
+        self.flags = flags;
+        is_changed
+    }
+
+    fn into_stored(self, mailbox: MailboxKind, uid: u32, seq: u32) -> StoredMessage {
+        StoredMessage {
+            message: Message {
+                id: message_id(mailbox, uid),
+                sent: OffsetDateTime::from_unix_timestamp(self.sent)
+                    .unwrap_or(OffsetDateTime::UNIX_EPOCH),
+                sender: self.sender,
+                recipients: self.recipients,
+                subject: self.subject,
+                size: self.size,
+                starred: self.flags.starred,
+                important: self.flags.important,
+                answered: self.flags.answered,
+                forwarded: self.flags.forwarded,
+                draft: self.flags.draft,
+                status: if self.flags.read {
+                    MessageStatus::Read
+                } else {
+                    MessageStatus::New
+                },
+                labels: self.labels,
+                uid,
+                seq,
+                has_attachments: self.has_attachments,
+                thread: self.thread,
+            },
+            seq,
+            uid,
+            arrived: self.arrived,
+        }
+    }
+
+    /// Whether this is the message that `summary` is about.  Fails if there is
+    /// another one under its UID.
+    fn is_same(&self, summary: &Summary) -> Result<bool> {
+        if let (Some(known), Some(now)) = (self.arrived, summary.arrived)
+            && known != now
+        {
+            return Err(Unreliable("gives the number of one message to another").into());
+        }
+        Ok(self.arrived == summary.arrived && Some(self.size) == summary.size)
+    }
+}
+
+/// What a `FETCH` for less than a whole message comes up with.
+#[derive(Debug, Default)]
+struct Summary {
+    seq: u32,
+    uid: Option<u32>,
+    flags: Option<Flags>,
+    labels: Option<Vec<String>>,
+    arrived: Option<i64>,
+    size: Option<usize>,
+    mod_seq: Option<u64>,
+}
+
+/// The server does something it must not, for the cache to be of any use.
+#[derive(Debug)]
+struct Unreliable(&'static str);
+
+impl std::fmt::Display for Unreliable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the server {}", self.0)
+    }
+}
+
+impl std::error::Error for Unreliable {}
 
 /// A line of `LIST` output.
 struct ListedMailbox {
@@ -1145,12 +1384,14 @@ impl ImapBackend {
         Ok(Self {
             inner: Arc::new(ImapInner {
                 account,
+                cache: None,
                 features: Mutex::new(features),
                 runtime,
                 session: AsyncMutex::new(None),
                 lookup: AsyncMutex::new(None),
                 state: AsyncMutex::new(SharedState::default()),
                 labels: AsyncMutex::new(labels),
+                label_names: Mutex::new(String::new()),
                 folders: AsyncMutex::new(Vec::new()),
                 current_mailbox: AsyncMutex::new(MailboxKind::Inbox),
                 events: Mutex::new(None),
@@ -1173,6 +1414,15 @@ impl ImapBackend {
         let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
         let inner = Arc::get_mut(&mut self.inner).expect("nothing runs yet");
         inner.account.display_name = (!name.is_empty()).then_some(name);
+        self
+    }
+
+    /// Keep what is loaded from the server in `cache`.
+    pub fn with_cache(mut self, cache: &Cache) -> Self {
+        let inner = Arc::get_mut(&mut self.inner).expect("nothing runs yet");
+        let Server { host, port, .. } = &inner.account.imap;
+        let identity = ["imap", host, &port.to_string()];
+        inner.cache = Some(cache.account(&inner.account.username, &identity));
         self
     }
 }
@@ -1274,7 +1524,6 @@ impl MailBackend for ImapBackend {
                 *guard = Some(sender);
             }
             let selected = self.inner.select_mailbox(mailbox).await?;
-            let exists = selected.exists;
             let messages = self.inner.refresh_selected_mailbox(&selected).await?;
             // Backfill first: when it has work it claims the session, and
             // `start_idle_loop` then declines rather than starting an IDLE the
@@ -1282,6 +1531,7 @@ impl MailBackend for ImapBackend {
             self.inner.start_backfill_if_needed().await?;
             self.inner.start_idle_loop().await?;
 
+            let exists = self.inner.state.lock().await.expected_exists();
             Ok::<_, anyhow::Error>(MailboxSnapshot {
                 total: exists as usize,
                 messages,
@@ -1315,6 +1565,11 @@ impl MailBackend for ImapBackend {
             if location.map(|(folder, _)| folder) != Some(open) {
                 return Err(anyhow!("message {message_id} is not in {open}"));
             }
+            // Being on the list means that the server has it, and what it has
+            // under a UID never changes.
+            if let Some(raw) = self.inner.cached_content(message_id).await {
+                return Ok(raw);
+            }
 
             // Actions pause and restart IDLE as well; one doing so halfway
             // through would take the session away from under the fetch.
@@ -1337,6 +1592,9 @@ impl MailBackend for ImapBackend {
                 }
             }
             .await;
+            if let Ok(raw) = &raw {
+                self.inner.cache_content(message_id, raw).await;
+            }
 
             // Whatever came of it, syncing goes on where it was interrupted.
             self.inner.start_backfill_if_needed().await?;
@@ -1434,7 +1692,7 @@ impl ImapInner {
         let loaded = async {
             let raw = fetch_source(session, uid, size).await?;
 
-            let label_exists = self
+            let (label_exists, _) = self
                 .fetch_labels(session, &format!("UID FETCH {uid}"))
                 .await?;
             self.drain_exists(session, label_exists).await?;
@@ -1450,24 +1708,41 @@ impl ImapInner {
     /// open.
     async fn fetch_archived(&self, uid: u32) -> Result<Vec<u8>> {
         let all_mail = self.mailbox_name(MailboxKind::Archive).await?;
-        self.look_up(async |session| {
-            examine(session, &all_mail).await?;
-            let size = fetch_each(
-                session,
-                &format!("UID FETCH {uid} (RFC822.SIZE)"),
-                |attrs| {
-                    attrs.iter().find_map(|attr| match attr {
-                        AttributeValue::Rfc822Size(size) => Some(*size as usize),
-                        _ => None,
-                    })
-                },
-            )
+        let cache = self.cache.as_ref().filter(|cache| cache.keeps_content());
+        let raw = self
+            .look_up(async |session| {
+                let uid_validity = examine(session, &all_mail).await?;
+                let command = format!("UID FETCH {uid} (INTERNALDATE RFC822.SIZE)");
+                let found = fetch_each(session, &command, |attrs| {
+                    let mut summary = Summary::default();
+                    summary.read(attrs);
+                    summary.size.map(|size| (summary.arrived, size))
+                })
+                .await?;
+                let (arrived, size) = found.first().copied().unwrap_or_default();
+                let kept_at = match (cache, uid_validity, arrived) {
+                    (Some(cache), Some(uid_validity), Some(arrived)) => {
+                        let path = content_path(&all_mail, uid_validity, uid, arrived, size);
+                        Some((cache, path))
+                    }
+                    _ => None,
+                };
+                if let Some((cache, path)) = &kept_at
+                    && let Some(raw) = cache.content(&path.each_ref().map(String::as_str))
+                {
+                    return Ok(Some(raw));
+                }
+                let raw = fetch_source(session, uid, size).await?;
+                if let Some((cache, path)) = &kept_at
+                    && let Some(raw) = raw.as_ref().filter(|raw| !raw.is_empty())
+                {
+                    cache.add_content(&path.each_ref().map(String::as_str), raw);
+                }
+                Ok(raw)
+            })
             .await?;
-            let size = size.first().copied().unwrap_or_default();
-            fetch_source(session, uid, size).await
-        })
-        .await?
-        .ok_or_else(|| anyhow!("message body not returned by server"))
+        self.tell_cache_trouble();
+        raw.ok_or_else(|| anyhow!("message body not returned by server"))
     }
 
     /// Everything in the thread of `message_id` that Gmail has in All Mail,
@@ -1644,7 +1919,7 @@ impl ImapInner {
                     state.insert_ahead(stored);
                 }
             }
-            let label_exists = self.fetch_labels(session, &command).await?;
+            let (label_exists, _) = self.fetch_labels(session, &command).await?;
             self.drain_exists(session, max_exists(exists, label_exists))
                 .await?;
             Ok(ids)
@@ -1760,28 +2035,40 @@ impl ImapInner {
             return Ok(None);
         }
 
-        let mut uids: Vec<u32> = if selected.exists == 0 {
-            Vec::new()
-        } else {
-            let found = bounded(session.uid_search("ALL"))
-                .await
-                .context("listing the messages in the mailbox")?;
-            if found.is_empty() {
-                return Err(anyhow!("the server lists no messages in {open}"));
-            }
-            found.into_iter().collect()
+        let mut listing = Listing {
+            uids: Vec::new(),
+            count: selected.exists,
         };
-        // Within a mailbox UIDs and sequence numbers ascend together (RFC 3501
-        // section 2.3.1.1), so sorting puts each at its sequence number.
-        uids.sort_unstable();
+        self.list_uids(session, &mut listing).await?;
+        let Listing { uids, count } = listing;
+        if uids.is_empty() && count > 0 {
+            return Err(anyhow!("the server lists no messages in {open}"));
+        }
 
-        let (reconciled, recent) = {
+        let now = self.position_of(selected);
+        let (reconciled, recent, since) = {
             let mut state = self.state.lock().await;
-            let reconciled = state.reconcile(&uids, selected.uid_validity);
+            let reconciled = state.reconcile(&uids, selected);
+            if reconciled.starts_over {
+                state.position = now.clone();
+            }
+            if reconciled.starts_over
+                && let Some(cache) = &self.cache
+                && let (Some(name), Some(uid_validity)) = (&state.cached_as, state.uid_validity)
+            {
+                cache.remove_content(&[&digest(name)]);
+                cache.begin_folder(name, uid_validity, &now);
+            }
             let end = state.expected_exists();
             let known = state.messages.len() as u32;
             let start = end + 1 - known.min(INITIAL_FETCH_LIMIT).min(end);
-            (reconciled, (known > 0).then_some((start, end)))
+            let oldest = state.loaded(..).next();
+            let recent = oldest.map(|oldest| (oldest, start, end));
+            let position = &state.position;
+            let since = position
+                .mod_seq
+                .filter(|_| position.label_names == now.label_names);
+            (reconciled, recent, since)
         };
         log_backend_event(
             "BACKEND",
@@ -1795,20 +2082,57 @@ impl ImapInner {
             self.emit_event(BackendEvent::MessageDeleted(*id));
         }
 
-        // Flags and labels as well, for the messages most likely to be looked
-        // at.
-        if let Some((start, end)) = recent {
-            let labels = if self.features().gmail {
-                " X-GM-LABELS"
-            } else {
-                ""
-            };
-            let command = format!("FETCH {start}:{end} (UID FLAGS{labels})");
-            let refreshed = self.run_reading_updates(session, &command).await;
-            tolerate("refreshing flags", refreshed.map(|_| ()))?;
+        // Flags and labels as well: for the messages most likely to be looked
+        // at, and for all others if the server knows which have changed.  If it
+        // does not, the backfill asks for those, as that may take a while.
+        if let Some((oldest, start, end)) = recent {
+            let mut is_complete = start <= oldest;
+            if let Some(since) = since
+                && !is_complete
+            {
+                let labels = self.labels_item();
+                let command = format!("FETCH 1:{end} (UID FLAGS{labels}) (CHANGEDSINCE {since})");
+                let refreshed = self.run_for_outcome(session, &command).await;
+                let refreshed = refreshed.and_then(|(_, outcome)| outcome);
+                is_complete = refreshed.is_ok();
+                tolerate("refreshing changed flags", refreshed)?;
+            }
+            {
+                let mut state = self.state.lock().await;
+                state.refresh_below = (!is_complete).then_some(start);
+                state.backfill_due |= !is_complete;
+            }
+            let refreshed = self.refresh_flags(session, start, end).await;
+            let refreshed = refreshed.and_then(|(_, outcome)| outcome);
+            if refreshed.is_ok() {
+                let mut state = self.state.lock().await;
+                if is_complete {
+                    state.position = now;
+                } else {
+                    state.refreshed_to = Some(now);
+                }
+            }
+            tolerate("refreshing flags", refreshed)?;
         }
 
         Ok(Some((uids, reconciled)))
+    }
+
+    /// Where the mailbox `selected` is at.
+    fn position_of(&self, selected: &SelectedMailbox) -> Position {
+        Position {
+            mod_seq: selected.highest_mod_seq,
+            label_names: self.label_names.lock().unwrap().clone(),
+        }
+    }
+
+    /// What to add to a `FETCH` for flags to get the labels as well.
+    fn labels_item(&self) -> &'static str {
+        if self.features().gmail {
+            " X-GM-LABELS"
+        } else {
+            ""
+        }
     }
 
     /// What the server can do, as far as it has said so.
@@ -1833,6 +2157,7 @@ impl ImapInner {
                 idle: offered.has_str("IDLE"),
                 uid_expunge: offered.has_str("UIDPLUS"),
                 special_use: offered.has_str("SPECIAL-USE"),
+                mod_seq: offered.has_str("CONDSTORE") || offered.has_str("QRESYNC"),
             }
         };
         log_backend_event("BACKEND", &format!("server offers {features:?}"));
@@ -1910,9 +2235,7 @@ impl ImapInner {
         // rejects UID MOVE / UID STORE.
         let mailbox = *self.current_mailbox.lock().await;
         let name = self.mailbox_name(mailbox).await?;
-        let selected = bounded(session.select(&name))
-            .await
-            .with_context(|| format!("selecting mailbox {name}"))?;
+        let selected = self.select(&mut session, &name).await?;
 
         let (uids, renumbered) = match self.reconcile(&mut session, &selected).await? {
             Some((uids, reconciled)) => (Some(uids), reconciled.renumbered),
@@ -1950,10 +2273,15 @@ impl ImapInner {
 
     async fn start_backfill_if_needed(self: &Arc<Self>) -> Result<()> {
         let has_work = {
-            let state = self.state.lock().await;
-            state
-                .next_backfill_range(BACKFILL_BATCH_SIZE as usize)
-                .is_some()
+            let mut state = self.state.lock().await;
+            state.backfill_due = false;
+            if std::mem::take(&mut state.was_refused) {
+                state.backfill_below = Some(state.expected_exists() + 1);
+            }
+            state.next_refresh_range().is_some()
+                || state
+                    .next_backfill_range(BACKFILL_BATCH_SIZE as usize)
+                    .is_some()
         };
 
         if !has_work {
@@ -1984,7 +2312,8 @@ impl ImapInner {
         Ok(())
     }
 
-    /// Work backwards through the mailbox, a batch at a time.
+    /// Work backwards through the mailbox, a batch at a time: once to refresh the
+    /// flags of what is on the list, if need be, and then to load what is not.
     ///
     /// IDLE is stopped once for the whole run instead of around every batch.
     /// Cycling it per batch cost an IDLE/DONE round trip and roughly 340ms of
@@ -2061,16 +2390,20 @@ impl ImapInner {
                 }
             }
 
-            let range = {
+            let (stale, missing) = {
                 let state = self.state.lock().await;
-                state.next_backfill_range(BACKFILL_BATCH_SIZE as usize)
+                (
+                    state.next_refresh_range(),
+                    state.next_backfill_range(BACKFILL_BATCH_SIZE as usize),
+                )
             };
 
-            let Some((start, end)) = range else {
-                return;
+            let done = match (stale, missing) {
+                (Some((start, end)), _) => self.refresh_batch(start, end).await,
+                (None, Some((start, end))) => self.load_backfill_batch(start, end, cancel).await,
+                (None, None) => return,
             };
-
-            let err = match self.load_backfill_batch(start, end, cancel).await {
+            let err = match done {
                 Ok(()) => {
                     failed_reconnects = 0;
                     continue;
@@ -2095,9 +2428,53 @@ impl ImapInner {
             );
             if let Err(err) = self.ensure_connected().await {
                 log_backend_event("BACKEND", &format!("backfill could not reconnect: {err:?}"));
+                // The IDLE task tries for as long as it takes, and starts
+                // another backfill once it gets through.
+                self.state.lock().await.backfill_due = true;
                 return;
             }
         }
+    }
+
+    /// Bring the flags and labels of the messages `start..=end` up to date.
+    async fn refresh_batch(&self, start: u32, end: u32) -> Result<()> {
+        let mut session_guard = self.session.lock().await;
+        let session = session_guard
+            .as_mut()
+            .ok_or_else(|| anyhow!("IMAP session is not available"))?;
+        // Before asking, so that it moves along if messages are removed
+        // meanwhile.  Should the connection fail, all of this starts over.
+        self.state.lock().await.refresh_below = Some(start);
+        let refreshed = async {
+            let (exists, outcome) = self.refresh_flags(session, start, end).await?;
+            {
+                let mut state = self.state.lock().await;
+                if outcome.is_err() {
+                    state.refreshed_to = None;
+                } else if state.next_refresh_range().is_none()
+                    && let Some(position) = state.refreshed_to.take()
+                {
+                    state.position = position;
+                }
+            }
+            tolerate("refreshing flags", outcome)?;
+            self.drain_exists(session, exists).await
+        }
+        .await;
+        retire_if_lost(&mut session_guard, refreshed)
+    }
+
+    /// Ask for the flags and labels of the messages `start..=end`.
+    async fn refresh_flags(
+        &self,
+        session: &mut AsyncSession,
+        start: u32,
+        end: u32,
+    ) -> Result<(Option<u32>, Result<()>)> {
+        let labels = self.labels_item();
+        let range = sequence_range(start, end);
+        let command = format!("FETCH {range} (UID FLAGS{labels})");
+        self.run_for_outcome(session, &command).await
     }
 
     async fn load_backfill_batch(
@@ -2130,8 +2507,8 @@ impl ImapInner {
             }
         }
 
-        let (stored_messages, fetch_exists) = match self
-            .fetch_message_range(session, start, end)
+        let (to_emit_ids, exists) = match self
+            .load_range(session, start, end)
             .await
             .with_context(|| format!("fetching backfill range {start}:{end}"))
         {
@@ -2144,39 +2521,8 @@ impl ImapInner {
             }
         };
 
-        let mut to_emit_ids = Vec::new();
-        {
-            let mut state = self.state.lock().await;
-            for stored in stored_messages {
-                to_emit_ids.push(stored.message.id);
-                state.insert(stored);
-            }
-        }
-
-        let mut label_exists = None;
-        if to_emit_ids.is_empty() {
-            cancel.store(true, Ordering::SeqCst);
-        } else if !cancel.load(Ordering::SeqCst) {
-            let command = format!("FETCH {}", sequence_range(start, end));
-            match self.fetch_labels(session, &command).await {
-                Ok(exists) => label_exists = exists,
-                Err(err) => {
-                    log_backend_event("BACKEND", &format!("backfill label fetch failed: {err:?}"));
-                    // Labels are optional; a dead connection is not.  Carrying
-                    // on here is what sent an IDLE into a closed socket.
-                    if is_connection_lost(&err) {
-                        *session_guard = None;
-                        return Err(err);
-                    }
-                }
-            }
-        }
-
         // Process any EXISTS notifications observed during the FETCH commands.
-        if let Err(err) = self
-            .drain_exists(session, max_exists(fetch_exists, label_exists))
-            .await
-        {
+        if let Err(err) = self.drain_exists(session, exists).await {
             log_backend_event(
                 "BACKEND",
                 &format!("backfill EXISTS handling failed: {err:?}"),
@@ -2199,8 +2545,605 @@ impl ImapInner {
                 }
             }
         }
+        self.tell_cache_trouble();
 
         Ok(())
+    }
+
+    /// Put the messages `start..=end`, none of which is on the list yet, on it:
+    /// from the cache, if they are there and still the same, and otherwise from
+    /// the server.  Returns those that were found, plus the highest EXISTS seen
+    /// on the way.
+    async fn load_range(
+        &self,
+        session: &mut AsyncSession,
+        start: u32,
+        end: u32,
+    ) -> Result<(Vec<MessageId>, Option<u32>)> {
+        let mut loaded = Vec::new();
+        let mut highest_exists = None;
+        if self.state.lock().await.is_unconfirmed(end) {
+            match self.confirm_range(session, start, end).await {
+                Ok((confirmed, exists)) => {
+                    loaded = confirmed;
+                    highest_exists = exists;
+                }
+                Err(err) => self.give_up_cache(err).await?,
+            }
+        }
+
+        let missing = self.state.lock().await.missing_ranges(start, end);
+        for (start, end) in missing {
+            let (stored_messages, exists) = self.fetch_message_range(session, start, end).await?;
+            highest_exists = max_exists(highest_exists, exists);
+            let mut fetched = Vec::with_capacity(stored_messages.len());
+            {
+                let mut state = self.state.lock().await;
+                for stored in stored_messages {
+                    fetched.push(stored.message.id);
+                    state.insert(stored);
+                }
+            }
+            if fetched.is_empty() {
+                continue;
+            }
+            // Labels are optional; a dead connection is not.
+            let command = format!("FETCH {}", sequence_range(start, end));
+            let labelled = self.fetch_labels(session, &command).await;
+            let labelled = labelled.and_then(|(exists, outcome)| {
+                highest_exists = max_exists(highest_exists, exists);
+                outcome
+            });
+            if labelled.is_ok() {
+                self.remember(&fetched).await;
+            } else {
+                // Nobody would ask for the labels again.  What there is in the
+                // cache instead may be another message.
+                self.state.lock().await.confirmed_to = None;
+            }
+            tolerate("fetching labels", labelled)?;
+            loaded.extend(fetched);
+        }
+        // Asked for once.  What did not come now would not the next time.
+        self.state.lock().await.backfill_below = Some(start);
+        self.finish_confirming().await;
+        Ok((loaded, highest_exists))
+    }
+
+    /// If the server has confirmed everything there is in the cache, only what
+    /// changes from then on is of interest the next time.
+    async fn finish_confirming(&self) {
+        let mut state = self.state.lock().await;
+        let mut uids = state.uids.iter();
+        if uids.any(|uid| state.unconfirmed.contains_key(uid)) {
+            return;
+        }
+        let Some(position) = state.confirmed_to.take() else {
+            return;
+        };
+        state.position = position.clone();
+        if let Some(cache) = &self.cache
+            && let (Some(name), Some(uid_validity)) = (&state.cached_as, state.uid_validity)
+        {
+            cache.update_folder::<CachedMessage>(name, uid_validity, &position, &[], &[]);
+        }
+    }
+
+    /// Ask the server for everything that may have changed about the messages
+    /// `start..=end`, and put those on the list that are in the cache.
+    async fn confirm_range(
+        &self,
+        session: &mut AsyncSession,
+        start: u32,
+        end: u32,
+    ) -> Result<(Vec<MessageId>, Option<u32>)> {
+        let labels = self.labels_item();
+        let range = sequence_range(start, end);
+        let command = format!("FETCH {range} (UID FLAGS INTERNALDATE RFC822.SIZE{labels})");
+        let (summaries, exists) = self.fetch_summaries(session, &command, None).await?;
+
+        let gmail = self.features().gmail;
+        let mailbox = *self.current_mailbox.lock().await;
+        let mut state = self.state.lock().await;
+        // All of them before any is put on the list: one that is not what it
+        // was speaks against the others as well.
+        let mut same = Vec::with_capacity(summaries.len());
+        let mut changed = Vec::new();
+        for summary in summaries {
+            let (Some(uid), Some(_)) = (summary.uid, summary.flags) else {
+                continue;
+            };
+            let Some(mut message) = state.unconfirmed.remove(&uid) else {
+                continue;
+            };
+            if message.is_same(&summary)? {
+                let is_changed = message.update(&summary, gmail);
+                let stored = message.into_stored(mailbox, uid, summary.seq);
+                if is_changed {
+                    changed.push(stored.message.id);
+                }
+                same.push(stored);
+            }
+        }
+        let mut confirmed = Vec::with_capacity(same.len());
+        for stored in same {
+            confirmed.push(stored.message.id);
+            state.insert(stored);
+        }
+        // Otherwise, all of this is asked for again the next time anyway.
+        let is_worth_it = state.confirmed_to.is_some() && !changed.is_empty();
+        drop(state);
+        if is_worth_it {
+            self.remember(&changed).await;
+        }
+        Ok((confirmed, exists))
+    }
+
+    /// Run `command`, a `FETCH`, and return what it says about each message,
+    /// plus the highest EXISTS seen.
+    ///
+    /// What else changes in the mailbox meanwhile is applied to `listing`, or
+    /// without one to the list that is shown.
+    async fn fetch_summaries(
+        &self,
+        session: &mut AsyncSession,
+        command: &str,
+        mut listing: Option<&mut Listing>,
+    ) -> Result<(Vec<Summary>, Option<u32>)> {
+        let tag = bounded(session.run_command(command))
+            .await
+            .with_context(|| format!("issuing command `{command}`"))?;
+        let mut found: BTreeMap<u32, Summary> = BTreeMap::new();
+        let mut highest_exists = None;
+        loop {
+            let Some(response) = bounded(session.read_response())
+                .await
+                .with_context(|| format!("reading the response to `{command}`"))?
+            else {
+                return Err(ConnectionLost.into());
+            };
+            match response.parsed() {
+                Response::Fetch(seq, attrs) => {
+                    // A flag that changes meanwhile comes as another response
+                    // about the same message.
+                    let summary = found.entry(*seq).or_default();
+                    summary.seq = *seq;
+                    summary.read(attrs);
+                    if let Some(listing) = &listing
+                        && summary.uid.is_none()
+                    {
+                        let index = (*seq as usize).checked_sub(1);
+                        summary.uid = index.and_then(|it| listing.uids.get(it)).copied();
+                    } else if summary.uid.is_none() {
+                        found.remove(seq);
+                        self.handle_fetch_update(*seq, attrs).await?;
+                    }
+                }
+                // Not allowed here, but there is no harm in being prepared.
+                Response::Expunge(seq) => {
+                    match &mut listing {
+                        Some(listing) => listing.expunge(*seq),
+                        None => self.handle_expunge(*seq).await,
+                    }
+                    let after = found.split_off(seq);
+                    found.extend(after.into_values().filter(|it| it.seq != *seq).map(
+                        |mut summary| {
+                            summary.seq -= 1;
+                            (summary.seq, summary)
+                        },
+                    ));
+                    highest_exists = highest_exists.map(|count: u32| count.saturating_sub(1));
+                }
+                Response::MailboxData(MailboxDatum::Exists(count)) => {
+                    highest_exists = max_exists(highest_exists, Some(*count));
+                    if let Some(listing) = &mut listing {
+                        listing.count = *count;
+                    }
+                }
+                Response::Done {
+                    tag: done,
+                    status,
+                    outcome,
+                } if *done == tag => {
+                    check_outcome(status, outcome.information.as_deref())?;
+                    return Ok((found.into_values().collect(), highest_exists));
+                }
+                Response::Data {
+                    status: Status::Bye,
+                    ..
+                } => return Err(ConnectionLost.into()),
+                _ => {}
+            }
+        }
+    }
+
+    /// Fill in the UIDs of the open mailbox.  What changes on the way is in the
+    /// count even if this fails.
+    async fn list_uids(&self, session: &mut AsyncSession, listing: &mut Listing) -> Result<()> {
+        if listing.count == 0 {
+            return Ok(());
+        }
+        for _ in 0..MAX_LISTING_ATTEMPTS {
+            let mut uids = Vec::new();
+            // The answer may come before or after a message is removed, and
+            // does not say which.
+            let mut has_shrunk = false;
+            // Nor does it have to include one that arrives in the meantime.
+            let mut has_grown = false;
+            let tag = bounded(session.run_command("UID SEARCH ALL")).await?;
+            loop {
+                let Some(response) = bounded(session.read_response())
+                    .await
+                    .context("listing the messages in the mailbox")?
+                else {
+                    return Err(ConnectionLost.into());
+                };
+                match response.parsed() {
+                    Response::MailboxData(MailboxDatum::Search(found)) => uids.extend(found),
+                    Response::MailboxData(MailboxDatum::Exists(exists)) => {
+                        listing.count = *exists;
+                        has_grown = true;
+                    }
+                    Response::Expunge(_) => {
+                        listing.count = listing.count.saturating_sub(1);
+                        has_shrunk = true;
+                    }
+                    Response::Done {
+                        tag: done,
+                        status,
+                        outcome,
+                    } if *done == tag => {
+                        check_outcome(status, outcome.information.as_deref())
+                            .context("listing the messages in the mailbox")?;
+                        break;
+                    }
+                    Response::Data {
+                        status: Status::Bye,
+                        ..
+                    } => return Err(ConnectionLost.into()),
+                    _ => {}
+                }
+            }
+            // Within a mailbox UIDs and sequence numbers ascend together
+            // (RFC 3501 section 2.3.1.1), so sorting puts each at its sequence
+            // number.
+            uids.sort_unstable();
+            uids.dedup();
+            let is_behind = has_grown && uids.len() < listing.count as usize;
+            if !has_shrunk && !is_behind {
+                listing.uids = uids;
+                return Ok(());
+            }
+        }
+        Err(anyhow!("the mailbox does not stop changing"))
+    }
+
+    /// The list of a mailbox that has just been opened, as far as it is in the
+    /// cache.
+    ///
+    /// What IMAP guarantees is that a UID stands for the same message, with the
+    /// same content, for as long as the `UIDVALIDITY` is the same.  So that is
+    /// what the cache holds messages by, and it depends on nothing else:
+    ///
+    /// * Which messages there are, the server is asked every time.
+    /// * Their flags are asked for as well: all of them, or if the server keeps
+    ///   track of when they change, those that are newer than the cache.  The
+    ///   same goes for Gmail's labels.
+    /// * Nothing is shown before its flags are known.
+    ///
+    /// And because servers have bugs, and are restored from backups, the
+    /// answers are held against what the server has said before.
+    ///
+    /// Also returns the number of messages, if more have arrived since the
+    /// mailbox was opened than are accounted for.
+    async fn recall(
+        &self,
+        session: &mut AsyncSession,
+        mailbox: MailboxKind,
+        selected: &SelectedMailbox,
+    ) -> Result<(SharedState, Option<u32>)> {
+        let mut state = SharedState {
+            uid_validity: selected.uid_validity,
+            position: self.position_of(selected),
+            ..SharedState::default()
+        };
+        state.start_at(selected.exists);
+
+        let Some(cache) = &self.cache else {
+            return Ok((state, None));
+        };
+        if !cache.keeps_headers() && !cache.keeps_content() {
+            return Ok((state, None));
+        }
+        let name = self.mailbox_name(mailbox).await?;
+        let Some(uid_validity) = selected.uid_validity else {
+            cache.report("the server does not number its messages for good");
+            return Ok((state, None));
+        };
+        if selected.has_temporary_uids {
+            cache.report(&format!(
+                "the server numbers the messages in {mailbox} anew each time"
+            ));
+            return Ok((state, None));
+        }
+
+        let mut listing = Listing {
+            uids: Vec::new(),
+            count: selected.exists,
+        };
+        let recalled = self
+            .recall_messages(session, cache, &name, uid_validity, selected, &mut listing)
+            .await;
+        match recalled {
+            Ok(Some(recalled)) => state = recalled,
+            Ok(None) => {}
+            Err(err) => {
+                self.give_up_cache(err).await?;
+                state.start_at(listing.count);
+                return Ok((state, None));
+            }
+        }
+        state.cached_as = Some(name);
+        let grown = Some(listing.count).filter(|count| *count > state.expected_exists());
+        Ok((state, grown))
+    }
+
+    /// The messages of the mailbox `name` that are in the cache.  `None` if
+    /// there are none, or none that are of any use.  `listing` follows the
+    /// mailbox, whatever comes of it.
+    async fn recall_messages(
+        &self,
+        session: &mut AsyncSession,
+        cache: &AccountCache,
+        name: &str,
+        uid_validity: u32,
+        selected: &SelectedMailbox,
+        listing: &mut Listing,
+    ) -> Result<Option<SharedState>> {
+        // Messages with another one are other messages.
+        let folder = digest(name);
+        let version = uid_validity.to_string();
+        cache.retain_content(&[&folder], |other| other == version && selected.exists > 0);
+
+        let now = self.position_of(selected);
+        let known = cache.folder::<CachedMessage>(name, uid_validity);
+        let Some(mut known) = known.filter(|known| !known.messages.is_empty()) else {
+            cache.begin_folder(name, uid_validity, &now);
+            return Ok(None);
+        };
+
+        let newest = known.messages.keys().max().copied().unwrap_or(0);
+        let is_restored = selected.is_restored(newest, known.position.mod_seq);
+        // The flags are of no particular time if there was no telling it.
+        let is_undated = known.position.mod_seq.is_none() && now.mod_seq.is_some();
+        if is_restored || is_undated {
+            if is_restored {
+                cache.remove_content(&[&folder]);
+            }
+            cache.begin_folder(name, uid_validity, &now);
+            return Ok(None);
+        }
+
+        self.list_uids(session, listing).await?;
+        let uids = &listing.uids;
+        if uids.len() < listing.count as usize {
+            return Err(Unreliable("does not list all of its messages").into());
+        }
+        let is_listed = |uid: &u32| uids.binary_search(uid).is_ok();
+        cache.retain_content(&[&folder, &version], |name| {
+            let uid = name.split('-').next().unwrap_or(name);
+            uid.parse().is_ok_and(|uid| is_listed(&uid))
+        });
+        let gone: Vec<u32> = known
+            .messages
+            .keys()
+            .filter(|uid| !is_listed(uid))
+            .copied()
+            .collect();
+        for uid in &gone {
+            known.messages.remove(uid);
+        }
+
+        let mailbox = *self.current_mailbox.lock().await;
+        let mut state = SharedState {
+            mailbox: Some(mailbox),
+            uid_validity: Some(uid_validity),
+            ..SharedState::default()
+        };
+
+        let mut changed = Vec::new();
+        if let (Some(then), Some(until)) = (known.position.mod_seq, now.mod_seq) {
+            let mut is_complete = false;
+            // Whether a message has changed if one of its labels is renamed,
+            // Gmail does not say.
+            if known.position.label_names == now.label_names {
+                (changed, is_complete) = self
+                    .catch_up(session, &mut known.messages, listing, then, until)
+                    .await?;
+            }
+            if is_complete {
+                cache.update_folder(name, uid_validity, &now, &gone, &changed);
+                state.start_at(listing.uids.len() as u32);
+                for (seq, uid) in (1..).zip(&listing.uids) {
+                    if let Some(message) = known.messages.remove(uid) {
+                        state.insert(message.into_stored(mailbox, *uid, seq));
+                    }
+                }
+                state.position = now;
+                return Ok(Some(state));
+            }
+            state.confirmed_to = Some(now);
+        }
+
+        cache.update_folder(name, uid_validity, &known.position, &gone, &changed);
+        state.start_at(listing.uids.len() as u32);
+        state.unconfirmed = known.messages;
+        state.uids = listing.uids.clone();
+        Ok(Some(state))
+    }
+
+    /// Bring the flags and labels of `messages` from the mod-sequence `then` to
+    /// `now`, where the mailbox was when it was opened.  Returns the messages
+    /// that have changed, and whether those are all.
+    ///
+    /// The newest of them are asked for in any case.  If one has changed without
+    /// the server having said so, there is no relying on it for the others.
+    /// Gmail gets away with that, as it has not promised anything about labels:
+    /// it is asked for everything then.
+    async fn catch_up(
+        &self,
+        session: &mut AsyncSession,
+        messages: &mut HashMap<u32, CachedMessage>,
+        listing: &mut Listing,
+        then: u64,
+        now: u64,
+    ) -> Result<(Vec<(u32, CachedMessage)>, bool)> {
+        let gmail = self.features().gmail;
+        let labels = self.labels_item();
+        let mut changed = HashSet::new();
+        let mut is_complete = true;
+        let end = listing.uids.len();
+        if now > then && end > 0 {
+            let command = format!("FETCH 1:{end} (UID FLAGS{labels}) (CHANGEDSINCE {then})");
+            let fetched = self.fetch_summaries(session, &command, Some(&mut *listing));
+            for summary in fetched.await?.0 {
+                if let Some(uid) = summary.uid
+                    && let Some(message) = messages.get_mut(&uid)
+                    && message.update(&summary, gmail)
+                {
+                    changed.insert(uid);
+                }
+            }
+        }
+
+        let known = (1..).zip(&listing.uids);
+        let known: Vec<u32> = known
+            .filter(|(_, uid)| messages.contains_key(uid))
+            .map(|(seq, _)| seq)
+            .collect();
+        let newest = known.len().saturating_sub(INITIAL_FETCH_LIMIT as usize);
+        if known.is_empty() {
+            return Ok((Vec::new(), true));
+        }
+        let ranges = sequence_ranges(&known[newest..]);
+        let command = format!("FETCH {ranges} (UID FLAGS{labels} INTERNALDATE RFC822.SIZE MODSEQ)");
+        let fetched = self.fetch_summaries(session, &command, Some(listing));
+        for summary in fetched.await?.0 {
+            let Some(uid) = summary.uid else {
+                continue;
+            };
+            let Some(message) = messages.get_mut(&uid) else {
+                continue;
+            };
+            // News of a message that was not asked about.
+            if summary.size.is_none() && summary.flags.is_some() {
+                message.update(&summary, gmail);
+                changed.insert(uid);
+                continue;
+            }
+            let (Some(_), Some(mod_seq)) = (summary.flags, summary.mod_seq) else {
+                is_complete = false;
+                continue;
+            };
+            if !message.is_same(&summary)? {
+                messages.remove(&uid);
+                continue;
+            }
+            if message.update(&summary, gmail) {
+                changed.insert(uid);
+                if mod_seq > now {
+                    continue;
+                }
+                if !gmail {
+                    return Err(Unreliable("does not report all changes of flags").into());
+                }
+                log_backend_event("BACKEND", &format!("no word of a change to UID {uid}"));
+                is_complete = false;
+            }
+        }
+        let changed = changed
+            .into_iter()
+            .filter_map(|uid| Some((uid, messages.get(&uid)?.clone())))
+            .collect();
+        Ok((changed, is_complete))
+    }
+
+    /// Go on without the cache because of `err`, unless that is about the
+    /// connection.
+    async fn give_up_cache(&self, err: anyhow::Error) -> Result<()> {
+        if is_connection_lost(&err) {
+            return Err(err);
+        }
+        log_backend_event("BACKEND", &format!("not using the cache: {err:?}"));
+        if let Some(cache) = &self.cache {
+            let reason = format!("{err:#}");
+            if err.is::<Unreliable>() {
+                cache.distrust(&reason);
+            } else {
+                cache.set_aside(&reason);
+            }
+        }
+        let mut state = self.state.lock().await;
+        state.cached_as = None;
+        state.unconfirmed.clear();
+        state.confirmed_to = None;
+        state.uids.clear();
+        Ok(())
+    }
+
+    /// Put messages of the open mailbox in the cache.
+    async fn remember(&self, ids: &[MessageId]) {
+        let Some(cache) = &self.cache else {
+            return;
+        };
+        let state = self.state.lock().await;
+        let (Some(name), Some(uid_validity)) = (&state.cached_as, state.uid_validity) else {
+            return;
+        };
+        let messages: Vec<_> = ids
+            .iter()
+            .filter_map(|id| state.messages.get(id))
+            .map(|stored| (stored.uid, CachedMessage::of(stored)))
+            .collect();
+        let name = name.clone();
+        drop(state);
+        cache.add_messages(&name, uid_validity, &messages);
+    }
+
+    /// Where the content of a message on the list is in the cache.
+    async fn content_path(&self, id: MessageId) -> Option<[String; 3]> {
+        let state = self.state.lock().await;
+        let stored = state.messages.get(&id)?;
+        Some(content_path(
+            state.cached_as.as_ref()?,
+            state.uid_validity?,
+            stored.uid,
+            stored.arrived?,
+            stored.message.size,
+        ))
+    }
+
+    async fn cached_content(&self, id: MessageId) -> Option<Vec<u8>> {
+        let cache = self.cache.as_ref().filter(|cache| cache.keeps_content())?;
+        let path = self.content_path(id).await?;
+        cache.content(&path.each_ref().map(String::as_str))
+    }
+
+    async fn cache_content(&self, id: MessageId, raw: &[u8]) {
+        if let Some(cache) = self.cache.as_ref().filter(|cache| cache.keeps_content())
+            && !raw.is_empty()
+            && let Some(path) = self.content_path(id).await
+        {
+            cache.add_content(&path.each_ref().map(String::as_str), raw);
+            self.tell_cache_trouble();
+        }
+    }
+
+    /// Let the user know if the cache is not in use.
+    fn tell_cache_trouble(&self) {
+        if let Some(trouble) = self.cache.as_ref().and_then(AccountCache::take_trouble) {
+            self.emit_event(BackendEvent::CacheTrouble(trouble));
+        }
     }
 
     /// Resolve the IMAP mailbox name for `mailbox`.
@@ -2215,9 +3158,8 @@ impl ImapInner {
         let session = guard
             .as_mut()
             .ok_or_else(|| anyhow!("IMAP session is not available"))?;
-        let selected = bounded(session.select(&name)).await;
-        let mailbox_info = retire_if_lost(&mut guard, selected)
-            .with_context(|| format!("selecting mailbox {name}"))?;
+        let selected = self.select(session, &name).await;
+        let mailbox_info = retire_if_lost(&mut guard, selected)?;
         // Recorded before the session is released, so whoever holds it next
         // sees the folder that is actually open -- even if fetching its
         // contents goes on to fail.
@@ -2225,28 +3167,63 @@ impl ImapInner {
         Ok(mailbox_info)
     }
 
-    /// Refresh the cached state for the currently selected mailbox.
+    /// Open the mailbox `name` on `session`.
+    ///
+    /// async-imap has this as well, but takes a warning for a failure, and what
+    /// it says about UIDs is one.
+    async fn select(&self, session: &mut AsyncSession, name: &str) -> Result<SelectedMailbox> {
+        let has_mod_seq = self.features().mod_seq;
+        let selected = bounded(async {
+            // From now on, the server has to keep track of changes.
+            let parameter = if has_mod_seq { " (CONDSTORE)" } else { "" };
+            let command = format!("SELECT {}{parameter}", quoted(name)?);
+            let tag = session.run_command(command).await?;
+            let mut selected = SelectedMailbox::default();
+            loop {
+                let Some(response) = session.read_response().await? else {
+                    return Err(anyhow::Error::new(ConnectionLost));
+                };
+                match response.parsed() {
+                    Response::MailboxData(MailboxDatum::Exists(count)) => selected.exists = *count,
+                    Response::Data {
+                        status: Status::Bye,
+                        ..
+                    } => return Err(ConnectionLost.into()),
+                    Response::Data { outcome, .. } => match outcome.code {
+                        Some(ResponseCode::UidValidity(value)) => {
+                            selected.uid_validity = Some(value);
+                        }
+                        Some(ResponseCode::UidNext(value)) => selected.uid_next = Some(value),
+                        Some(ResponseCode::HighestModSeq(value)) => {
+                            selected.highest_mod_seq =
+                                Some(value).filter(|value| has_mod_seq && *value > 0);
+                        }
+                        Some(ResponseCode::UidNotSticky) => selected.has_temporary_uids = true,
+                        _ => {}
+                    },
+                    Response::Done {
+                        tag: done,
+                        status,
+                        outcome,
+                    } if *done == tag => {
+                        check_outcome(status, outcome.information.as_deref())?;
+                        return Ok(selected);
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .with_context(|| format!("selecting mailbox {name}"))?;
+        // Whatever is still there is about the mailbox that was open before.
+        while session.unsolicited_responses.try_recv().is_ok() {}
+        Ok(selected)
+    }
+
+    /// Load the newest messages of the currently selected mailbox, plus all
+    /// others the cache can vouch for.
     async fn refresh_selected_mailbox(&self, selected: &SelectedMailbox) -> Result<Vec<Message>> {
-        let exists = selected.exists;
-        let mut messages = Vec::new();
-        let mut new_state = SharedState {
-            mailbox: Some(*self.current_mailbox.lock().await),
-            uid_validity: selected.uid_validity,
-            ..SharedState::default()
-        };
-        new_state.set_expected_exists(exists);
-
-        if exists == 0 {
-            let mut state_guard = self.state.lock().await;
-            *state_guard = new_state;
-            return Ok(messages);
-        }
-
-        let end = exists;
-        let fetch_count = INITIAL_FETCH_LIMIT.min(exists);
-        let start = end - fetch_count + 1;
-
-        let mut message_ids = Vec::new();
+        let mailbox = *self.current_mailbox.lock().await;
         {
             let mut session_guard = self.session.lock().await;
             let session = session_guard
@@ -2254,48 +3231,48 @@ impl ImapInner {
                 .ok_or_else(|| anyhow!("IMAP session is not available"))?;
 
             let refreshed = async {
-                let (stored_messages, fetch_exists) = self
-                    .fetch_message_range(session, start, end)
-                    .await
-                    .context("fetching initial mailbox slice")?;
-                for stored in stored_messages {
-                    message_ids.push(stored.message.id);
-                    new_state.insert(stored);
-                }
+                // What the server says from here on is not about the messages
+                // of the mailbox that was open before.
+                *self.state.lock().await = SharedState::default();
+                let (recalled, mut highest_exists) =
+                    self.recall(session, mailbox, selected).await?;
+                let newest = recalled
+                    .expected_exists()
+                    .saturating_sub(INITIAL_FETCH_LIMIT);
+                *self.state.lock().await = recalled;
 
-                // Install new_state before the label fetch so handle_fetch_update
-                // finds the messages in the correct state.
-                {
-                    let mut state_guard = self.state.lock().await;
-                    *state_guard = new_state;
+                loop {
+                    let range = {
+                        let state = self.state.lock().await;
+                        state.next_backfill_range(BACKFILL_BATCH_SIZE as usize)
+                    };
+                    let Some((start, end)) = range.filter(|(_, end)| *end > newest) else {
+                        break;
+                    };
+                    let (_, exists) = self
+                        .load_range(session, start, end)
+                        .await
+                        .context("fetching initial mailbox slice")?;
+                    highest_exists = max_exists(highest_exists, exists);
                 }
-
-                let mut label_exists = None;
-                if !message_ids.is_empty() {
-                    let command = format!("FETCH {}", sequence_range(start, end));
-                    label_exists = self.fetch_labels(session, &command).await?;
-                }
+                self.state.lock().await.mailbox = Some(mailbox);
 
                 // Mail that landed while we were reading the initial slice sits
                 // above `exists` and would otherwise stay invisible until the
                 // next reconnect.
-                self.drain_exists(session, max_exists(fetch_exists, label_exists))
-                    .await
+                self.drain_exists(session, highest_exists).await
             }
             .await;
             retire_if_lost(&mut session_guard, refreshed)?;
         }
+        self.tell_cache_trouble();
 
-        // Re-read messages from state after labels have been applied.
-        {
-            let state = self.state.lock().await;
-            for id in message_ids {
-                if let Some(stored) = state.messages.get(&id) {
-                    messages.push(stored.message.clone());
-                }
-            }
-        }
-
+        let state = self.state.lock().await;
+        let mut messages: Vec<Message> = state
+            .messages
+            .values()
+            .map(|stored| stored.message.clone())
+            .collect();
         messages.sort_by_key(|msg| msg.seq);
         Ok(messages)
     }
@@ -2431,7 +3408,7 @@ impl ImapInner {
                 .await
                 .context("reading FETCH response")?
             else {
-                return Err(anyhow!("IMAP connection closed during FETCH"));
+                return Err(ConnectionLost.into());
             };
 
             let parsed = response.parsed();
@@ -2460,7 +3437,14 @@ impl ImapInner {
                     highest_exists =
                         Some(highest_exists.map_or(*count, |prev: u32| prev.max(*count)));
                 }
-                Response::Done { tag: done_tag, .. } if done_tag == &tag => break,
+                Response::Done {
+                    tag: done_tag,
+                    status,
+                    ..
+                } if done_tag == &tag => {
+                    self.state.lock().await.was_refused |= !matches!(status, Status::Ok);
+                    break;
+                }
                 Response::Data {
                     status: Status::Bye,
                     ..
@@ -2551,16 +3535,34 @@ impl ImapInner {
             .filter_map(|entry| folder_for_listing(&entry.name, &entry.attributes, &labels))
             .collect();
         *self.labels.lock().await = labels;
+        if features.gmail {
+            let mut names: Vec<&str> = listed.iter().map(|entry| entry.name.as_str()).collect();
+            names.sort_unstable();
+            *self.label_names.lock().unwrap() = digest(&names.join("\n"));
+        }
+
+        if let Some(cache) = &self.cache {
+            let mut names: HashSet<String> = listed.into_iter().map(|entry| entry.name).collect();
+            // Whichever way the server writes it.
+            names.insert("INBOX".to_string());
+            cache.retain_folders(&names);
+        }
         Ok(())
     }
 
     /// Fetch the labels of the messages that `command`, a `FETCH` without its
     /// query, is about.  Without Gmail there are none.
-    async fn fetch_labels(&self, session: &mut AsyncSession, command: &str) -> Result<Option<u32>> {
+    ///
+    /// Returns what [`Self::run_for_outcome`] does.
+    async fn fetch_labels(
+        &self,
+        session: &mut AsyncSession,
+        command: &str,
+    ) -> Result<(Option<u32>, Result<()>)> {
         if !self.features().gmail {
-            return Ok(None);
+            return Ok((None, Ok(())));
         }
-        self.run_reading_updates(session, &format!("{command} (UID X-GM-LABELS)"))
+        self.run_for_outcome(session, &format!("{command} (UID X-GM-LABELS)"))
             .await
     }
 
@@ -2585,6 +3587,17 @@ impl ImapInner {
         session: &mut AsyncSession,
         command: &str,
     ) -> Result<Option<u32>> {
+        let (exists, _) = self.run_for_outcome(session, command).await?;
+        Ok(exists)
+    }
+
+    /// [`Self::run_reading_updates`] for when it matters whether the server did
+    /// what it was told.
+    async fn run_for_outcome(
+        &self,
+        session: &mut AsyncSession,
+        command: &str,
+    ) -> Result<(Option<u32>, Result<()>)> {
         let command_text = command.to_string();
         let tag = bounded(session.run_command(&command_text))
             .await
@@ -2605,7 +3618,14 @@ impl ImapInner {
                 Response::Fetch(seq, attrs) => {
                     let _ = self.handle_fetch_update(*seq, attrs).await?;
                 }
-                Response::Done { tag: done_tag, .. } if done_tag == &tag => break,
+                Response::Done {
+                    tag: done,
+                    status,
+                    outcome,
+                } if *done == tag => {
+                    let outcome = check_outcome(status, outcome.information.as_deref());
+                    return Ok((highest_exists, outcome));
+                }
                 Response::Expunge(seq) => {
                     self.handle_expunge(*seq).await;
                     // Counted before the message went away.
@@ -2622,8 +3642,6 @@ impl ImapInner {
                 _ => {}
             }
         }
-
-        Ok(highest_exists)
     }
 
     async fn send_via_smtp(self: Arc<Self>, outgoing: OutgoingMessage) -> Result<()> {
@@ -3128,7 +4146,7 @@ impl ImapInner {
             .join(",");
         let command = format!("UID FETCH {uid_set}");
         let refreshed = async {
-            let label_exists = self.fetch_labels(session, &command).await?;
+            let (label_exists, _) = self.fetch_labels(session, &command).await?;
             self.drain_exists(session, label_exists).await
         }
         .await;
@@ -3202,7 +4220,7 @@ impl ImapInner {
             return Ok(fetch_exists);
         };
 
-        let label_exists = self
+        let (label_exists, _) = self
             .fetch_labels(session, &format!("FETCH {range}"))
             .await?;
         Ok(max_exists(fetch_exists, label_exists))
@@ -3257,9 +4275,14 @@ impl ImapInner {
             state.set_expected_exists(expected);
         }
 
+        let ids: Vec<MessageId> = to_emit.iter().map(|message| message.id).collect();
+        // Without their labels so far.  They are newer than all the cache is
+        // known to be up to date with, so those are asked for the next time.
+        self.remember(&ids).await;
         for message in to_emit {
             self.emit_event(BackendEvent::NewMessage(message));
         }
+        self.tell_cache_trouble();
 
         Ok((Some(range), fetch_exists))
     }
@@ -3406,9 +4429,7 @@ impl ImapInner {
             .ok_or_else(|| anyhow!("IMAP session is not available"))?;
 
         let result = async {
-            bounded(session.select(&folder_name))
-                .await
-                .with_context(|| format!("selecting mailbox {folder_name}"))?;
+            self.select(session, &folder_name).await?;
             for command in commands {
                 match command {
                     ActionCommand::Move(target) => self.move_uid(session, uid, target).await,
@@ -3435,10 +4456,7 @@ impl ImapInner {
             return result;
         }
 
-        // Whatever that folder announced in the meantime is about that folder.
-        while session.unsolicited_responses.try_recv().is_ok() {}
-
-        match bounded(session.select(&open_name)).await {
+        match self.select(session, &open_name).await {
             // Messages may have come and gone while the other folder was open.
             // Without its list in order the session is no good.
             Ok(mailbox) => {
@@ -3563,59 +4581,27 @@ impl ImapInner {
                 .ok_or_else(|| anyhow!("message {message_id} not found"))?
         };
 
-        let uid_arg = uid.to_string();
-        let mut updated = None;
-
-        {
-            let mut guard = self.session.lock().await;
-            let session = guard
-                .as_mut()
-                .ok_or_else(|| anyhow!("IMAP session is not available"))?;
-            let stored = bounded(async {
-                session
-                    .uid_store(&uid_arg, query)
-                    .await?
-                    .try_collect::<Vec<_>>()
-                    .await
-            })
-            .await;
-
-            for fetch in retire_if_lost(&mut guard, stored)? {
-                let (status, starred, answered, forwarded, important, draft) =
-                    summarize_flags_from_flag_iter(fetch.flags());
-                let mut state = self.state.lock().await;
-                if let Some(message) = state.apply_flag_values(
-                    fetch.uid.unwrap_or(uid),
-                    status,
-                    starred,
-                    answered,
-                    forwarded,
-                    draft,
-                ) {
-                    updated = Some(message);
-                }
-                if !self.features().gmail
-                    && let Some(message) =
-                        state.apply_importance(fetch.uid.unwrap_or(uid), important)
-                {
-                    updated = Some(message);
-                }
-            }
+        let command = format!("UID STORE {uid} {query}");
+        let mut guard = self.session.lock().await;
+        let session = guard
+            .as_mut()
+            .ok_or_else(|| anyhow!("IMAP session is not available"))?;
+        let stored = async {
+            let (exists, outcome) = self.run_for_outcome(session, &command).await?;
+            outcome?;
+            tolerate(
+                "EXISTS handling after a flag change",
+                self.drain_exists(session, exists).await,
+            )
         }
-
-        if let Some(message) = updated {
-            self.emit_event(BackendEvent::MessageFlagsChanged(message));
-        }
-
-        Ok(())
+        .await;
+        retire_if_lost(&mut guard, stored)
     }
 
     /// Update Gmail labels via the X-GM-LABELS extension.
     ///
-    /// Unlike `update_flags` (which operates on standard IMAP FLAGS), this
-    /// sends a raw `UID STORE` command with an X-GM-LABELS query and
-    /// processes the label response through `handle_fetch_update`, which
-    /// updates both `message.labels` and `message.important`.
+    /// The label response goes through `handle_fetch_update`, which updates both
+    /// `message.labels` and `message.important`.
     async fn update_gmail_labels(&self, message_id: MessageId, query: &str) -> Result<()> {
         let uid = {
             let state = self.state.lock().await;
@@ -3666,21 +4652,28 @@ impl ImapInner {
     }
 }
 
+impl Listing {
+    fn expunge(&mut self, seq: u32) {
+        self.count = self.count.saturating_sub(1);
+        if (1..=self.uids.len()).contains(&(seq as usize)) {
+            self.uids.remove(seq as usize - 1);
+        }
+    }
+}
+
 impl SharedState {
+    /// None of the `count` messages of the mailbox is loaded yet.
+    fn start_at(&mut self, count: u32) {
+        self.set_expected_exists(count);
+        self.backfill_below = Some(count + 1);
+    }
+
     fn set_expected_exists(&mut self, count: u32) {
         self.expected_exists = count;
     }
 
     fn expected_exists(&self) -> u32 {
         self.expected_exists
-    }
-
-    /// How far down the backfill has got.
-    fn lowest_loaded_seq(&self) -> Option<u32> {
-        self.seq_to_id
-            .iter()
-            .find(|(_, id)| !self.ahead.contains(id))
-            .map(|(seq, _)| *seq)
     }
 
     /// Those of `uids` that the backfill is going to come across.  New mail is
@@ -3693,20 +4686,94 @@ impl SharedState {
             .collect()
     }
 
+    /// The messages in `range` that are on the list with all there is to know.
+    /// Those that a search was ahead with have yet to be loaded.
+    fn loaded(&self, range: impl RangeBounds<u32>) -> impl DoubleEndedIterator<Item = u32> {
+        let listed = self.seq_to_id.range(range);
+        listed
+            .filter(|(_, id)| !self.ahead.contains(id))
+            .map(|(seq, _)| *seq)
+    }
+
+    /// The next messages to load, working backwards: a range of which none is on
+    /// the list, and either all or none can be [confirmed](Self::unconfirmed).
     fn next_backfill_range(&self, batch_size: usize) -> Option<(u32, u32)> {
-        let lowest = self.lowest_loaded_seq()?;
-        if lowest <= 1 {
+        let below = match self.backfill_below {
+            Some(below) => below,
+            None => self.seq_to_id.keys().next_back().copied()? + 1,
+        };
+        let mut end = below.checked_sub(1)?;
+        let mut loaded = self.loaded(..below).rev();
+        let mut next_loaded = loaded.next();
+        while next_loaded == Some(end) && end > 0 {
+            end -= 1;
+            next_loaded = loaded.next();
+        }
+        if end == 0 {
             return None;
         }
-        let end = lowest - 1;
-        let chunk = batch_size as u32;
-        let start = if end + 1 > chunk { end + 1 - chunk } else { 1 };
+        let is_unconfirmed = self.is_unconfirmed(end);
+        let size = if is_unconfirmed {
+            CONFIRM_BATCH_SIZE
+        } else {
+            batch_size as u32
+        };
+        let lowest = (end + 1)
+            .saturating_sub(size)
+            .max(next_loaded.map_or(1, |seq| seq + 1));
+        let start = (lowest..end)
+            .rev()
+            .take_while(|seq| self.is_unconfirmed(*seq) == is_unconfirmed)
+            .last()
+            .unwrap_or(end);
         Some((start, end))
+    }
+
+    /// The next messages to refresh the flags of, working backwards.
+    fn next_refresh_range(&self) -> Option<(u32, u32)> {
+        let below = self.refresh_below?;
+        let oldest = self.loaded(..).next()?;
+        let start = oldest.max(below.saturating_sub(REFRESH_BATCH_SIZE));
+        (oldest < below).then_some((start, below - 1))
+    }
+
+    /// Whether the message `seq` is in the cache, but not on the list yet.
+    fn is_unconfirmed(&self, seq: u32) -> bool {
+        (seq as usize)
+            .checked_sub(1)
+            .and_then(|index| self.uids.get(index))
+            .is_some_and(|uid| self.unconfirmed.contains_key(uid))
+    }
+
+    /// The parts of `start..=end` that are not on the list.
+    fn missing_ranges(&self, start: u32, end: u32) -> Vec<(u32, u32)> {
+        let mut missing = Vec::new();
+        let mut next = start;
+        for seq in self.loaded(start..=end) {
+            if seq > next {
+                missing.push((next, seq - 1));
+            }
+            next = seq + 1;
+        }
+        if next <= end {
+            missing.push((next, end));
+        }
+        missing
     }
 
     fn expunge(&mut self, seq: u32) -> Option<Message> {
         if self.expected_exists > 0 {
             self.expected_exists -= 1;
+        }
+        if (1..=self.uids.len()).contains(&(seq as usize)) {
+            self.uids.remove(seq as usize - 1);
+        }
+        for below in [&mut self.backfill_below, &mut self.refresh_below] {
+            if let Some(below) = below
+                && seq < *below
+            {
+                *below -= 1;
+            }
         }
         self.remove_by_seq(seq)
     }
@@ -3716,12 +4783,26 @@ impl SharedState {
     ///
     /// Afterwards `expected_exists` counts the messages up to where unknown new
     /// ones begin, so that going on from there fetches exactly those.
-    fn reconcile(&mut self, uids: &[u32], uid_validity: Option<u32>) -> Reconciled {
+    fn reconcile(&mut self, uids: &[u32], selected: &SelectedMailbox) -> Reconciled {
         // Under a new UIDVALIDITY the old UIDs say nothing: one that is in use
         // again belongs to some other message.
-        let reset =
-            matches!((self.uid_validity, uid_validity), (Some(old), Some(new)) if old != new);
+        let uid_validity = selected.uid_validity;
+        let newest = self.uid_to_id.keys().chain(self.unconfirmed.keys()).max();
+        let reset = matches!((self.uid_validity, uid_validity), (Some(old), Some(new)) if old != new)
+            || selected.is_restored(newest.copied().unwrap_or(0), self.position.mod_seq);
         self.uid_validity = uid_validity.or(self.uid_validity);
+        self.backfill_below = None;
+        self.refresh_below = None;
+        self.refreshed_to = None;
+        if reset {
+            self.unconfirmed.clear();
+            self.confirmed_to = None;
+        }
+        self.uids = if self.unconfirmed.is_empty() {
+            Vec::new()
+        } else {
+            uids.to_vec()
+        };
 
         let newest_known = if reset {
             0
@@ -3729,7 +4810,10 @@ impl SharedState {
             self.uid_to_id.keys().max().copied().unwrap_or(0)
         };
         let known = std::mem::take(&mut self.seq_to_id);
-        let mut result = Reconciled::default();
+        let mut result = Reconciled {
+            starts_over: reset,
+            ..Reconciled::default()
+        };
         for (old_seq, id) in known {
             let Some(stored) = self.messages.get_mut(&id) else {
                 continue;
@@ -3894,6 +4978,13 @@ fn gmail_labels(attrs: &[AttributeValue<'_>]) -> Option<Vec<String>> {
     })
 }
 
+/// Whether both are the same labels, in whatever order.
+fn is_same_set(some: &[String], others: &[String]) -> bool {
+    some == others
+        || some.len() == others.len()
+            && some.iter().collect::<HashSet<_>>() == others.iter().collect::<HashSet<_>>()
+}
+
 fn has_important_label(labels: &[String]) -> bool {
     // Gmail may send \Important as either a flag atom (`\Important`,
     // one backslash) or a quoted string (`"\\Important"`, which the IMAP
@@ -3904,12 +4995,32 @@ fn has_important_label(labels: &[String]) -> bool {
     })
 }
 
-/// Open the folder `name` without changing anything in it.
-async fn examine(session: &mut AsyncSession, name: &str) -> Result<()> {
-    bounded(session.examine(name))
+/// Where the content of a message is in the cache: by folder, `UIDVALIDITY` and
+/// UID.
+///
+/// When it arrived and its size are part of the name, so that no other message
+/// is ever taken for it, even if the server confuses the two.
+fn content_path(
+    folder: &str,
+    uid_validity: u32,
+    uid: u32,
+    arrived: i64,
+    size: usize,
+) -> [String; 3] {
+    [
+        digest(folder),
+        uid_validity.to_string(),
+        format!("{uid}-{arrived}-{size}"),
+    ]
+}
+
+/// Open the folder `name` without changing anything in it.  Returns its
+/// `UIDVALIDITY`.
+async fn examine(session: &mut AsyncSession, name: &str) -> Result<Option<u32>> {
+    let mailbox = bounded(session.examine(name))
         .await
         .with_context(|| format!("opening mailbox {name}"))?;
-    Ok(())
+    Ok(mailbox.uid_validity)
 }
 
 /// What there is to list of these messages.  All Mail has to be open.
@@ -4162,6 +5273,15 @@ fn sequence_range(start: u32, end: u32) -> String {
     } else {
         format!("{start}:{end}")
     }
+}
+
+/// The sequence set for `numbers`, which ascend.
+fn sequence_ranges(numbers: &[u32]) -> String {
+    let ranges = numbers.chunk_by(|a, b| a + 1 == *b);
+    let ranges: Vec<_> = ranges
+        .map(|range| sequence_range(range[0], range[range.len() - 1]))
+        .collect();
+    ranges.join(",")
 }
 
 /// The mailbox a line of `LIST` output opens, or `None` for one that cannot
@@ -4452,7 +5572,39 @@ fn build_message_from_attrs(
         thread,
     };
 
-    Ok(Some(StoredMessage { message, seq, uid }))
+    let arrived = internal_date_str
+        .and_then(parse_internal_date)
+        .map(OffsetDateTime::unix_timestamp);
+
+    Ok(Some(StoredMessage {
+        message,
+        seq,
+        uid,
+        arrived,
+    }))
+}
+
+impl Summary {
+    /// Add what a response says about the message.
+    fn read(&mut self, attrs: &[AttributeValue<'_>]) {
+        if let Some(labels) = gmail_labels(attrs) {
+            self.labels = Some(labels);
+        }
+        for attr in attrs {
+            match attr {
+                AttributeValue::Uid(uid) => self.uid = Some(*uid),
+                AttributeValue::Flags(flags) => {
+                    self.flags = Some(Flags::from_names(flags.iter().map(|flag| flag.as_ref())));
+                }
+                AttributeValue::InternalDate(date) => {
+                    self.arrived = parse_internal_date(date).map(OffsetDateTime::unix_timestamp);
+                }
+                AttributeValue::Rfc822Size(size) => self.size = Some(*size as usize),
+                AttributeValue::ModSeq(mod_seq) => self.mod_seq = Some(*mod_seq),
+                _ => {}
+            }
+        }
+    }
 }
 
 /// Whether the message described by this BODYSTRUCTURE carries an attachment.
@@ -4583,6 +5735,26 @@ fn is_unparseable_response(err: &anyhow::Error) -> bool {
 /// The lowest sequence number in `start..=end` that `collected` lacks.
 fn first_missing_seq(collected: &[StoredMessage], start: u32, end: u32) -> Option<u32> {
     (start..=end).find(|seq| !collected.iter().any(|stored| stored.seq == *seq))
+}
+
+/// Whether the server did what it was told.
+fn check_outcome(status: &Status, information: Option<&str>) -> Result<()> {
+    match status {
+        Status::Ok => Ok(()),
+        _ => Err(anyhow!(
+            "the server refuses: {}",
+            information.unwrap_or("no reason given")
+        )),
+    }
+}
+
+/// `name` the way a command takes it.
+fn quoted(name: &str) -> Result<String> {
+    if name.contains(['\r', '\n', '\0']) {
+        return Err(anyhow!("there is a line break in the name {name:?}"));
+    }
+    let escaped = name.replace('\\', "\\\\").replace('"', "\\\"");
+    Ok(format!("\"{escaped}\""))
 }
 
 /// Give one IMAP round trip [`COMMAND_TIMEOUT`] to complete.
@@ -4821,58 +5993,19 @@ where
     (status, starred, answered, forwarded, important, draft)
 }
 
-fn summarize_flags_from_flag_iter<'a, I>(flags: I) -> (MessageStatus, bool, bool, bool, bool, bool)
-where
-    I: IntoIterator<Item = Flag<'a>>,
-{
-    let mut seen = false;
-    let mut starred = false;
-    let mut answered = false;
-    let mut forwarded = false;
-    let mut important = false;
-    let mut draft = false;
-
-    for flag in flags {
-        match flag {
-            Flag::Seen => seen = true,
-            Flag::Flagged => starred = true,
-            Flag::Answered => answered = true,
-            Flag::Draft => draft = true,
-            Flag::Custom(name)
-                if name.eq_ignore_ascii_case("\\Important")
-                    || name.eq_ignore_ascii_case("$Important") =>
-            {
-                important = true
-            }
-            Flag::Custom(name)
-                if name.eq_ignore_ascii_case("\\Forwarded")
-                    || name.eq_ignore_ascii_case("$Forwarded") =>
-            {
-                forwarded = true
-            }
-            _ => {}
-        }
-    }
-
-    let status = if seen {
-        MessageStatus::Read
-    } else {
-        MessageStatus::New
-    };
-
-    (status, starred, answered, forwarded, important, draft)
-}
-
 /// An account on loopback, scripted just far enough to run the backend
 /// against: one mailbox, whose content a test changes behind the client's back.
 #[cfg(test)]
 mod fake_server {
     use std::{
+        collections::HashMap,
         io::{BufRead, BufReader, ErrorKind, Read, Write},
         net::{Shutdown, TcpListener, TcpStream},
         sync::{Arc, Mutex, MutexGuard},
         time::Duration,
     };
+
+    type Happening = fn(&mut Account) -> String;
 
     #[derive(Default)]
     pub(super) struct Account {
@@ -4900,9 +6033,33 @@ mod fake_server {
         pub(super) refuse_backfill: bool,
         /// Refuse to log anyone in.
         pub(super) refuse_logins: bool,
+        /// Refuse to do so once.
+        pub(super) refuse_next_login: bool,
         /// What Gmail has in All Mail, all of it one thread: the UID there,
         /// the number in the Message-ID, and that of the message it answers.
         pub(super) all_mail: Vec<(u32, u32, u32)>,
+        /// What `SELECT` has to say besides the usual.
+        pub(super) on_select: String,
+        /// When messages have arrived, unless it was at ten.
+        pub(super) arrivals: HashMap<u32, &'static str>,
+        /// The mod-sequence of the last change, if there is any such thing, and
+        /// of the last change to each message.
+        pub(super) highest_mod_seq: Option<u64>,
+        pub(super) mod_seqs: HashMap<u32, u64>,
+        /// The labels of the messages that have any, the way Gmail puts them.
+        pub(super) labels: HashMap<u32, &'static str>,
+        /// Commands that begin like this are refused.
+        pub(super) refuse: Option<&'static str>,
+        /// Messages to remove while their UIDs are being listed.
+        pub(super) removed_while_listing: Vec<u32>,
+        /// Messages that arrive right after their UIDs have been listed, the
+        /// last one first.
+        pub(super) arriving_while_listing: Vec<u32>,
+        /// What happens, once, during a `FETCH` that contains the text, and what
+        /// the server says about it before it is done.
+        pub(super) meanwhile: Option<(&'static str, Happening)>,
+        /// A message that is there, but not listed.
+        pub(super) unlisted: Option<u32>,
         /// Every command received, without its tag.
         pub(super) commands: Vec<String>,
         connections: Vec<TcpStream>,
@@ -4912,6 +6069,49 @@ mod fake_server {
     pub(super) struct FakeServer {
         account: Arc<Mutex<Account>>,
         pub(super) port: u16,
+    }
+
+    impl Account {
+        pub(super) fn hang_up(&mut self) {
+            for connection in self.connections.drain(..) {
+                let _ = connection.shutdown(Shutdown::Both);
+            }
+        }
+
+        /// Change whether `uid` is read, and take note of that.
+        pub(super) fn mark(&mut self, uid: u32, is_read: bool) {
+            self.seen.retain(|seen| *seen != uid);
+            if is_read {
+                self.seen.push(uid);
+            }
+            if let Some(highest) = self.highest_mod_seq.as_mut() {
+                *highest += 1;
+                self.mod_seqs.insert(uid, *highest);
+            }
+        }
+
+        /// Give `uid` other labels, and take note of that.
+        pub(super) fn label(&mut self, uid: u32, labels: &'static str) {
+            self.labels.insert(uid, labels);
+            let is_read = self.seen.contains(&uid);
+            self.mark(uid, is_read);
+        }
+
+        /// What was fetched since the last time this was asked: the UIDs that
+        /// came with their headers, and the number of all others.
+        pub(super) fn take_fetched(&mut self) -> (Vec<String>, usize) {
+            let commands = std::mem::take(&mut self.commands);
+            let fetches = commands
+                .iter()
+                .filter_map(|command| command.strip_prefix("FETCH "));
+            let (whole, other): (Vec<_>, Vec<_>) =
+                fetches.partition(|fetch| fetch.contains("ENVELOPE"));
+            let whole = whole
+                .iter()
+                .filter_map(|fetch| Some(fetch.split_once(' ')?.0.to_string()))
+                .collect();
+            (whole, other.len())
+        }
     }
 
     impl FakeServer {
@@ -4954,9 +6154,7 @@ mod fake_server {
         pub(super) fn disconnect(&self, change: impl FnOnce(&mut Account)) {
             let mut account = self.account();
             change(&mut account);
-            for connection in account.connections.drain(..) {
-                let _ = connection.shutdown(Shutdown::Both);
-            }
+            account.hang_up();
         }
 
         /// Wait until the client has nothing left to do but listen.
@@ -5121,7 +6319,12 @@ mod fake_server {
                         references.len()
                     );
                 } else {
-                    out += &format!("* 1 FETCH (UID {uid} RFC822.SIZE 100)\r\n");
+                    let arrived = " INTERNALDATE \"01-Jan-2026 10:00:00 +0000\"";
+                    let arrived = command.contains("INTERNALDATE").then_some(arrived);
+                    out += &format!(
+                        "* 1 FETCH (UID {uid} RFC822.SIZE 100{})\r\n",
+                        arrived.unwrap_or_default()
+                    );
                 }
             }
             out + &ok
@@ -5131,8 +6334,16 @@ mod fake_server {
             let mut account = self.account();
             let count = account.uids.len();
             let ok = format!("{tag} OK done\r\n");
-            if command.starts_with("LOGIN") && account.refuse_logins {
+            if command.starts_with("LOGIN")
+                && (account.refuse_logins | std::mem::take(&mut account.refuse_next_login))
+            {
                 return format!("{tag} NO try again later\r\n");
+            }
+            if account
+                .refuse
+                .is_some_and(|refused| command.starts_with(refused))
+            {
+                return format!("{tag} NO certainly not\r\n");
             }
             if command == "STARTTLS" {
                 return format!("{tag} NO not here\r\n");
@@ -5183,13 +6394,32 @@ mod fake_server {
             if command.starts_with("SELECT") {
                 return format!(
                     "* FLAGS (\\Seen)\r\n* {count} EXISTS\r\n* 0 RECENT\r\n\
-                     * OK [UIDVALIDITY {}] valid\r\n{ok}",
-                    account.uid_validity
+                     * OK [UIDVALIDITY {}] valid\r\n{}{}{ok}",
+                    account.uid_validity,
+                    account
+                        .highest_mod_seq
+                        .map(|highest| format!("* OK [HIGHESTMODSEQ {highest}] yes\r\n"))
+                        .unwrap_or_default(),
+                    account.on_select,
                 );
             }
             if command.starts_with("UID SEARCH") {
-                let uids: String = account.uids.iter().map(|uid| format!(" {uid}")).collect();
-                return format!("* SEARCH{uids}\r\n{ok}");
+                let listed = account.uids.iter();
+                let listed = listed.filter(|uid| account.unlisted != Some(**uid));
+                let uids: String = listed.map(|uid| format!(" {uid}")).collect();
+                let mut removed = String::new();
+                if let Some(uid) = account.removed_while_listing.pop()
+                    && let Some(seq) = account.uids.iter().position(|known| *known == uid)
+                {
+                    account.uids.remove(seq);
+                    removed = format!("* {} EXPUNGE\r\n", seq + 1);
+                }
+                let mut arrived = String::new();
+                if let Some(uid) = account.arriving_while_listing.pop() {
+                    account.uids.push(uid);
+                    arrived = format!("* {} EXISTS\r\n", account.uids.len());
+                }
+                return format!("* SEARCH{uids}\r\n{removed}{arrived}{ok}");
             }
             if command.contains("BODY.PEEK[]") {
                 if account.refuse_bodies {
@@ -5208,42 +6438,77 @@ mod fake_server {
             }
             let by_uid = command.strip_prefix("UID FETCH ");
             if let Some(rest) = by_uid.or(command.strip_prefix("FETCH ")) {
-                let (range, query) = rest.split_once(' ').expect("a query");
-                let mut seqs: Vec<usize> = if by_uid.is_some() {
-                    let uids = range.split(',').map(|uid| uid.parse::<u32>().unwrap());
-                    uids.filter_map(|uid| account.uids.iter().position(|it| *it == uid))
+                let (ranges, query) = rest.split_once(' ').expect("a query");
+                let mut wanted: Vec<usize> = ranges
+                    .split(',')
+                    .flat_map(|range| {
+                        let (start, end) = range.split_once(':').unwrap_or((range, range));
+                        start.parse().unwrap()..=end.parse().unwrap()
+                    })
+                    .collect();
+                if by_uid.is_some() {
+                    let uids = wanted.into_iter();
+                    wanted = uids
+                        .filter_map(|uid| account.uids.iter().position(|it| *it as usize == uid))
                         .map(|index| index + 1)
-                        .collect()
-                } else {
-                    let (start, end) = range.split_once(':').unwrap_or((range, range));
-                    let end = end.parse::<usize>().unwrap();
-                    if account.refuse_backfill && end < count {
-                        return format!("{tag} NO not now\r\n");
-                    }
-                    (start.parse().unwrap()..=end.min(count)).collect()
-                };
-                seqs.sort_unstable();
+                        .collect();
+                } else if account.refuse_backfill && wanted.last().is_some_and(|end| *end < count) {
+                    return format!("{tag} NO not now\r\n");
+                }
+                wanted.retain(|seq| *seq <= count);
+                wanted.sort_unstable();
+                let since = query.split_once("(CHANGEDSINCE ").map(|(_, since)| {
+                    let since = since.trim_end_matches(')').parse::<u64>();
+                    since.expect("a mod-sequence")
+                });
                 let mut out = String::new();
-                for seq in seqs {
+                for seq in wanted {
                     let uid = account.uids[seq - 1];
+                    let mod_seq = account.mod_seqs.get(&uid).copied().unwrap_or(1);
+                    if since.is_some_and(|since| mod_seq <= since) {
+                        continue;
+                    }
                     let mut items = format!("UID {uid}");
+                    if query.contains("MODSEQ") || since.is_some() {
+                        items.push_str(&format!(" MODSEQ ({mod_seq})"));
+                    }
+                    if query.contains("INTERNALDATE") {
+                        let arrived = account.arrivals.get(&uid);
+                        items.push_str(&format!(
+                            " INTERNALDATE \"{}\" RFC822.SIZE 100",
+                            arrived.unwrap_or(&"01-Jan-2026 10:00:00 +0000")
+                        ));
+                    }
                     if query.contains("FLAGS") {
                         let seen = account.seen.contains(&uid);
                         items.push_str(if seen { " FLAGS (\\Seen)" } else { " FLAGS ()" });
                     }
                     if query.contains("X-GM-LABELS") {
-                        items.push_str(" X-GM-LABELS ()");
+                        let labels = account.labels.get(&uid).unwrap_or(&"");
+                        items.push_str(&format!(" X-GM-LABELS ({labels})"));
                     }
                     if query.contains("ENVELOPE") {
                         items.push_str(&format!(
-                            " INTERNALDATE \"01-Jan-2026 10:00:00 +0000\" RFC822.SIZE 100 \
-                             ENVELOPE (\"Thu, 1 Jan 2026 10:00:00 +0000\" \"Subject {uid}\" \
+                            " ENVELOPE (\"Thu, 1 Jan 2026 10:00:00 +0000\" \"Subject {uid}\" \
                              ((\"Ada\" NIL \"ada\" \"example.com\")) NIL NIL NIL NIL NIL NIL \
                              \"<{uid}@example.com>\") \
                              BODYSTRUCTURE (\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 10 1)"
                         ));
                     }
+                    if query.contains("REFERENCES") {
+                        let header = format!("References: <root{uid}@example.com>\r\n\r\n");
+                        items.push_str(&format!(
+                            " BODY[HEADER.FIELDS (REFERENCES)] {{{}}}\r\n{header}",
+                            header.len()
+                        ));
+                    }
                     out.push_str(&format!("* {seq} FETCH ({items})\r\n"));
+                }
+                if let Some((_, happen)) = account
+                    .meanwhile
+                    .take_if(|(during, _)| command.contains(*during))
+                {
+                    out.push_str(&happen(&mut account));
                 }
                 return out + &ok;
             }
@@ -5254,7 +6519,11 @@ mod fake_server {
 
 #[cfg(test)]
 mod tests {
-    use super::{fake_server::FakeServer, *};
+    use super::{
+        fake_server::{Account, FakeServer},
+        *,
+    };
+    use crate::cache::ContentLimit;
     use imap_proto::{ContentDisposition, ContentEncoding, ContentType};
     use mailparse::MailHeaderMap;
     use std::sync::mpsc::Receiver;
@@ -5296,6 +6565,7 @@ mod tests {
             message,
             seq,
             uid: id as u32,
+            arrived: None,
         }
     }
 
@@ -5320,7 +6590,12 @@ mod tests {
             thread: ThreadIds::default(),
         };
 
-        StoredMessage { message, seq, uid }
+        StoredMessage {
+            message,
+            seq,
+            uid,
+            arrived: None,
+        }
     }
 
     // ---------------------------------------------------------------
@@ -6055,7 +7330,6 @@ mod tests {
         let read = |flags: &[&'static str]| summarize_flags_from_names(flags.iter().copied()).5;
         assert!(read(&["\\Seen", "\\Draft"]));
         assert!(!read(&["\\Seen"]));
-        assert!(summarize_flags_from_flag_iter([Flag::Draft]).5);
 
         let updated = state.apply_flag_values(1, MessageStatus::New, false, false, false, true);
         assert!(updated.expect("a change").draft);
@@ -6211,6 +7485,36 @@ mod tests {
         assert!(text(thread[1].id).contains("Archived 41"));
         // Messages of the open folder still come from there.
         assert!(text(snapshot.messages[0].id).contains("Body 5"));
+    }
+
+    /// The rest of a thread is no different from the messages in the folder.
+    #[test]
+    fn a_message_in_all_mail_is_only_loaded_once() {
+        let folder = tempfile::tempdir().unwrap();
+        let server = FakeServer::start([5, 6]);
+        {
+            let mut account = server.account();
+            account.capabilities = "X-GM-EXT-1 IDLE";
+            account.folders = GMAIL_FOLDERS;
+            account.all_mail = vec![(40, 5, 1), (41, 77, 5)];
+        }
+        let loads = || {
+            let commands = std::mem::take(&mut server.account().commands);
+            let loads = commands.iter().filter(|it| it.contains("BODY.PEEK[]"));
+            loads.count()
+        };
+        for expected in [1, 0] {
+            let (backend, snapshot, events) =
+                open_with_cache(&server, folder.path(), ContentLimit::Everything);
+            let thread = backend.load_thread(snapshot.messages[0].id).unwrap();
+            for _ in 0..2 {
+                let raw = backend.load_raw_message(thread[1].id).expect("the source");
+                assert!(raw.ends_with(b"Archived 41"));
+            }
+            assert_eq!(loads(), expected);
+            assert_eq!(cache_trouble(&events), None);
+            quit(backend);
+        }
     }
 
     #[test]
@@ -6779,6 +8083,1060 @@ mod tests {
         }
     }
 
+    /// An account on `server` that keeps its cache in `folder`, with its inbox
+    /// open.  Gmail's, if the server says so.
+    fn open_with_cache(
+        server: &FakeServer,
+        folder: &std::path::Path,
+        limit: ContentLimit,
+    ) -> (ImapBackend, MailboxSnapshot, Receiver<BackendEvent>) {
+        server.account().commands.clear();
+        let cache = Cache::new(folder.to_path_buf(), true, limit);
+        let backend = plain_account(server, server.address()).with_cache(&cache);
+        let (snapshot, events) = backend.load_mailbox(MailboxKind::Inbox).expect("the inbox");
+        (backend, snapshot, events)
+    }
+
+    /// Where the message with `uid` belongs.
+    fn thread_of(uid: u32) -> ThreadIds {
+        ThreadIds {
+            id: Some(format!("{uid}@example.com")),
+            ancestors: vec![format!("root{uid}@example.com")],
+        }
+    }
+
+    /// The UIDs in `snapshot`, and those of the messages that are read.  Every
+    /// message has to be where the server has it.
+    fn listed(server: &FakeServer, snapshot: &MailboxSnapshot) -> (Vec<u32>, Vec<u32>) {
+        for message in &snapshot.messages {
+            let uid = server.account().uids[message.seq as usize - 1];
+            assert_eq!(message.uid, uid);
+            assert_eq!(message.subject, format!("Subject {uid}"));
+            assert_eq!(message.sender, "Ada <ada@example.com>");
+            assert_eq!(message.sent.unix_timestamp(), 1_767_261_600);
+            assert_eq!(message.size, 100);
+            assert_eq!(message.thread, thread_of(uid));
+        }
+        let uids = snapshot.messages.iter().map(|message| message.uid);
+        let read = snapshot
+            .messages
+            .iter()
+            .filter(|message| message.status == MessageStatus::Read)
+            .map(|message| message.uid);
+        (uids.collect(), read.collect())
+    }
+
+    /// Wait until the whole mailbox is on the list and in the cache.
+    fn wait_for_backfill(server: &FakeServer, backend: &ImapBackend) {
+        for _ in 0..1000 {
+            let count = server.account().uids.len();
+            let is_done = backend.inner.runtime.block_on(async {
+                backend.inner.state.lock().await.messages.len() == count
+                    && !backend.inner.backfill_active.load(Ordering::SeqCst)
+            });
+            if is_done {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("the mailbox was never loaded");
+    }
+
+    /// End Elma.  Its tasks would otherwise go on, and keep the cache open.
+    fn quit(backend: ImapBackend) {
+        backend.inner.runtime.block_on(async {
+            backend.inner.stop_backfill_task().await;
+            backend.inner.pause_idle().await.expect("an end to IDLE");
+        });
+        while Arc::strong_count(&backend.inner) > 1 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Which servers can say what has changed, and which cannot.
+    const WITH_AND_WITHOUT_MOD_SEQ: [Option<u64>; 2] = [None, Some(10)];
+
+    fn cached_account(uids: impl IntoIterator<Item = u32>, mod_seq: Option<u64>) -> FakeServer {
+        let server = FakeServer::start(uids);
+        {
+            let mut account = server.account();
+            account.capabilities = "IDLE CONDSTORE";
+            account.highest_mod_seq = mod_seq;
+        }
+        server
+    }
+
+    /// Everything that can happen to a mailbox while Elma is not running.
+    #[test]
+    fn a_cached_mailbox_opens_as_it_is_on_the_server() {
+        for mod_seq in WITH_AND_WITHOUT_MOD_SEQ {
+            let folder = tempfile::tempdir().unwrap();
+            let server = cached_account(1..=250, mod_seq);
+            server.account().mark(3, true);
+            let open = || open_with_cache(&server, folder.path(), ContentLimit::Nothing);
+
+            let (backend, snapshot, _events) = open();
+            assert_eq!(snapshot.messages.len(), 100, "nothing is known yet");
+            wait_for_backfill(&server, &backend);
+            assert_eq!(
+                server.account().take_fetched().0,
+                ["151:250", "51:150", "1:50"]
+            );
+            quit(backend);
+
+            // Nothing.
+            let (backend, snapshot, _events) = open();
+            assert_eq!(snapshot.total, 250);
+            assert_eq!(listed(&server, &snapshot), ((1..=250).collect(), vec![3]));
+            assert_eq!(server.account().take_fetched(), (vec![], 1));
+            quit(backend);
+
+            // Old and new messages are read or not any more, some are gone, and
+            // others are new.
+            {
+                let mut account = server.account();
+                account.mark(3, false);
+                account.mark(4, true);
+                account.mark(249, true);
+                account.uids.retain(|uid| ![1, 100, 250].contains(uid));
+                account.uids.extend([251, 252]);
+                account.mark(252, true);
+            }
+            let (backend, snapshot, _events) = open();
+            assert_eq!(snapshot.total, 249);
+            let uids = server.account().uids.clone();
+            assert_eq!(listed(&server, &snapshot), (uids, vec![4, 249, 252]));
+            assert_eq!(server.account().take_fetched().0, ["248:249"]);
+            quit(backend);
+
+            // And it is remembered like that.
+            let (backend, snapshot, _events) = open();
+            let uids = server.account().uids.clone();
+            assert_eq!(listed(&server, &snapshot), (uids, vec![4, 249, 252]));
+            assert_eq!(server.account().take_fetched().0, Vec::<String>::new());
+            quit(backend);
+
+            // All of it.
+            server.account().uids.clear();
+            let (backend, snapshot, _events) = open();
+            assert_eq!(snapshot.total, 0);
+            assert!(snapshot.messages.is_empty());
+            quit(backend);
+        }
+    }
+
+    /// Put the messages `uids` in the cache, the way they were at first.
+    fn fill_cache(
+        server: &FakeServer,
+        folder: &std::path::Path,
+        uids: impl IntoIterator<Item = u32>,
+    ) {
+        let cache = Cache::new(folder.to_path_buf(), true, ContentLimit::Nothing);
+        let account = cache.account("rob", &["imap", "127.0.0.1", &server.port.to_string()]);
+        let position = Position {
+            mod_seq: server.account().highest_mod_seq,
+            ..Position::default()
+        };
+        account.begin_folder("INBOX", 1, &position);
+        let messages = uids.into_iter().map(|uid| {
+            let message = CachedMessage {
+                sent: 1_767_261_600,
+                sender: "Ada <ada@example.com>".to_string(),
+                recipients: Vec::new(),
+                subject: format!("Subject {uid}"),
+                size: 100,
+                has_attachments: false,
+                thread: thread_of(uid),
+                arrived: Some(1_767_261_600),
+                flags: Flags::default(),
+                labels: Vec::new(),
+            };
+            (uid, message)
+        });
+        account.add_messages("INBOX", 1, &messages.collect::<Vec<_>>());
+    }
+
+    /// Quitting before all of a mailbox is loaded leaves holes in the cache once
+    /// there is new mail.
+    #[test]
+    fn holes_in_the_cache_are_filled() {
+        for mod_seq in WITH_AND_WITHOUT_MOD_SEQ {
+            let folder = tempfile::tempdir().unwrap();
+            let server = cached_account(1..=1500, mod_seq);
+            // As if it had been left at various points.
+            let known = [1..=50, 700..=900, 1200..=1390].into_iter().flatten();
+            fill_cache(&server, folder.path(), known);
+            server.account().mark(20, true);
+            server.account().mark(60, true);
+            server.account().mark(1300, true);
+
+            let (backend, snapshot, events) =
+                open_with_cache(&server, folder.path(), ContentLimit::Nothing);
+            assert_eq!(snapshot.total, 1500);
+            let (_, read) = listed(&server, &snapshot);
+            wait_for_backfill(&server, &backend);
+            let mut all = snapshot;
+            all.messages
+                .extend(events.try_iter().map(|event| match event {
+                    BackendEvent::NewMessage(message) => message,
+                    other => panic!("{other:?}"),
+                }));
+            all.messages.sort_by_key(|message| message.seq);
+            assert_eq!(
+                listed(&server, &all),
+                ((1..=1500).collect(), vec![20, 60, 1300])
+            );
+            assert!(mod_seq.is_none() || read == [20, 1300]);
+            let fetched: u32 = server
+                .account()
+                .take_fetched()
+                .0
+                .iter()
+                .map(|range| {
+                    let (start, end) = range.split_once(':').unwrap_or((range, range));
+                    end.parse::<u32>().unwrap() + 1 - start.parse::<u32>().unwrap()
+                })
+                .sum();
+            assert_eq!(fetched, 1500 - 50 - 201 - 191, "none is loaded twice");
+        }
+    }
+
+    /// A new `UIDVALIDITY` makes everything that is known worthless.  So does a
+    /// server that has been set back, only that it does not say so.
+    #[test]
+    fn a_mailbox_that_starts_over_is_loaded_again() {
+        for mod_seq in WITH_AND_WITHOUT_MOD_SEQ {
+            for is_restored in [false, true] {
+                let folder = tempfile::tempdir().unwrap();
+                let server = cached_account(1..=20, mod_seq);
+                let open = || open_with_cache(&server, folder.path(), ContentLimit::Everything);
+                let (backend, snapshot, _events) = open();
+                backend
+                    .load_message(snapshot.messages[4].id)
+                    .expect("a message");
+                quit(backend);
+
+                {
+                    let mut account = server.account();
+                    account.uids.truncate(10);
+                    account.mark(5, true);
+                    if is_restored {
+                        account.on_select = "* OK [UIDNEXT 11] next\r\n".to_string();
+                    } else {
+                        account.uid_validity = 2;
+                    }
+                }
+                let (backend, snapshot, events) = open();
+                assert_eq!(listed(&server, &snapshot), ((1..=10).collect(), vec![5]));
+                assert_eq!(server.account().take_fetched().0, ["1:10"]);
+                backend
+                    .load_message(snapshot.messages[4].id)
+                    .expect("a message");
+                assert!(
+                    server
+                        .account()
+                        .commands
+                        .iter()
+                        .any(|command| command.contains("BODY.PEEK[]")),
+                    "it is not the one from before"
+                );
+                assert!(events.try_iter().next().is_none(), "nothing to report");
+            }
+        }
+    }
+
+    #[test]
+    fn a_message_removed_while_its_mailbox_is_opened_shifts_the_others() {
+        for mod_seq in WITH_AND_WITHOUT_MOD_SEQ {
+            let folder = tempfile::tempdir().unwrap();
+            let server = cached_account(1..=20, mod_seq);
+            let open = || open_with_cache(&server, folder.path(), ContentLimit::Nothing);
+            quit(open().0);
+            server.account().removed_while_listing = vec![7, 3];
+            let (_backend, snapshot, _events) = open();
+            let uids: Vec<u32> = (1..=20).filter(|uid| ![3, 7].contains(uid)).collect();
+            assert_eq!(snapshot.total, 18);
+            assert_eq!(listed(&server, &snapshot), (uids, vec![]));
+            assert_eq!(server.account().take_fetched().0, Vec::<String>::new());
+        }
+    }
+
+    /// The server has already put together the list when the message arrives,
+    /// but announces it before it is done.
+    #[test]
+    fn mail_that_arrives_while_a_mailbox_is_opened_is_no_reason_for_distrust() {
+        for mod_seq in WITH_AND_WITHOUT_MOD_SEQ {
+            let folder = tempfile::tempdir().unwrap();
+            let server = cached_account(1..=20, mod_seq);
+            let open = || open_with_cache(&server, folder.path(), ContentLimit::Nothing);
+            quit(open().0);
+            server.account().arriving_while_listing = vec![22, 21];
+            let (_backend, snapshot, events) = open();
+            assert_eq!(cache_trouble(&events), None);
+            assert_eq!(snapshot.total, 22);
+            assert_eq!(listed(&server, &snapshot), ((1..=22).collect(), vec![]));
+            assert_eq!(server.account().take_fetched().0, ["21:22"]);
+        }
+    }
+
+    /// The commands that bring the flags in the cache up to date.
+    const CATCHING_UP: [&str; 2] = ["CHANGEDSINCE", "SIZE MODSEQ"];
+
+    /// 3 is removed, 5 is read, and 21 and 22 arrive.
+    fn change_a_lot(account: &mut fake_server::Account) -> String {
+        account.uids.retain(|uid| *uid != 3);
+        account.uids.extend([21, 22]);
+        account.mark(5, true);
+        let mod_seq = account.highest_mod_seq.unwrap();
+        format!("* 3 EXPUNGE\r\n* 21 EXISTS\r\n* 4 FETCH (FLAGS (\\Seen) MODSEQ ({mod_seq}))\r\n")
+    }
+
+    #[test]
+    fn what_happens_while_catching_up_is_not_missed() {
+        for during in CATCHING_UP {
+            let folder = tempfile::tempdir().unwrap();
+            let server = cached_account(1..=20, Some(10));
+            let open = || open_with_cache(&server, folder.path(), ContentLimit::Nothing);
+            quit(open().0);
+            server.account().mark(7, true);
+            server.account().meanwhile = Some((during, change_a_lot));
+            let (backend, snapshot, events) = open();
+            assert_eq!(cache_trouble(&events), None);
+            let uids = server.account().uids.clone();
+            assert_eq!(snapshot.total, 21);
+            assert_eq!(listed(&server, &snapshot), (uids, vec![5, 7]), "{during}");
+            quit(backend);
+
+            let (_backend, snapshot, events) = open();
+            assert_eq!(cache_trouble(&events), None);
+            assert_eq!(listed(&server, &snapshot).1, [5, 7]);
+            assert_eq!(server.account().take_fetched().0, Vec::<String>::new());
+        }
+    }
+
+    /// Nor if that is where the server is found out.
+    #[test]
+    fn what_happens_before_the_cache_is_given_up_is_not_missed() {
+        for during in CATCHING_UP {
+            let folder = tempfile::tempdir().unwrap();
+            let server = cached_account(1..=20, Some(10));
+            let open = || open_with_cache(&server, folder.path(), ContentLimit::Nothing);
+            quit(open().0);
+            {
+                let mut account = server.account();
+                account.mark(7, true);
+                account.arrivals.insert(9, "02-Jan-2026 10:00:00 +0000");
+                account.meanwhile = Some((during, change_a_lot));
+            }
+            let (_backend, snapshot, events) = open();
+            assert!(cache_trouble(&events).is_some());
+            let uids = server.account().uids.clone();
+            assert_eq!(snapshot.total, 21);
+            assert_eq!(listed(&server, &snapshot), (uids, vec![5, 7]), "{during}");
+            assert_eq!(server.account().take_fetched().0, ["1:21"]);
+        }
+    }
+
+    /// The numbers of messages in one mailbox mean nothing in the next.
+    #[test]
+    fn opening_a_mailbox_does_not_change_the_one_before() {
+        for during in CATCHING_UP {
+            let folder = tempfile::tempdir().unwrap();
+            let server = cached_account(1..=20, Some(10));
+            server.account().folders = PLAIN_FOLDERS;
+            let (backend, _, _) = open_with_cache(&server, folder.path(), ContentLimit::Nothing);
+            backend.load_mailbox(MailboxKind::Sent).expect("sent");
+            backend.load_mailbox(MailboxKind::Inbox).expect("the inbox");
+            server.account().mark(7, true);
+            server.account().meanwhile = Some((during, change_a_lot));
+            let (_, events) = backend.load_mailbox(MailboxKind::Sent).expect("sent");
+            for event in events.try_iter() {
+                let id = match event {
+                    BackendEvent::NewMessage(message)
+                    | BackendEvent::MessageFlagsChanged(message) => message.id,
+                    BackendEvent::MessageDeleted(id) => id,
+                    other => panic!("{other:?}"),
+                };
+                let folder = message_location(id).map(|(folder, _)| folder);
+                assert_eq!(folder, Some(MailboxKind::Sent), "{during}");
+            }
+        }
+    }
+
+    fn cache_trouble(events: &Receiver<BackendEvent>) -> Option<String> {
+        events.try_iter().find_map(|event| match event {
+            BackendEvent::CacheTrouble(message) => Some(message),
+            _ => None,
+        })
+    }
+
+    /// Whatever a server does wrong, the list is right, the user is told, and
+    /// nothing of what the cache is wrong about survives.
+    #[test]
+    fn a_server_that_cannot_be_relied_upon_is_not_cached() {
+        type Change = fn(&mut fake_server::Account);
+        let cases: [(&str, Option<u64>, Change); 7] = [
+            (
+                "the server numbers the messages in Inbox anew each time",
+                None,
+                |account| {
+                    account.on_select = "* NO [UIDNOTSTICKY] sorry\r\n".to_string();
+                },
+            ),
+            (
+                "the server gives the number of one message to another",
+                None,
+                |account| {
+                    account.arrivals.insert(5, "02-Jan-2026 10:00:00 +0000");
+                },
+            ),
+            (
+                "the server gives the number of one message to another",
+                Some(10),
+                |account| {
+                    account.arrivals.insert(5, "02-Jan-2026 10:00:00 +0000");
+                },
+            ),
+            (
+                "the server does not report all changes of flags",
+                Some(10),
+                |account| account.seen.push(5),
+            ),
+            (
+                "the server does not report all changes of flags",
+                Some(10),
+                |account| {
+                    account.mark(7, true);
+                    account.seen.push(5);
+                },
+            ),
+            (
+                "the server does not list all of its messages",
+                None,
+                |account| account.unlisted = Some(5),
+            ),
+            ("the server refuses: certainly not", None, |account| {
+                account.refuse = Some("UID SEARCH");
+            }),
+        ];
+        for (reason, mod_seq, change) in cases {
+            let folder = tempfile::tempdir().unwrap();
+            let server = cached_account(1..=20, mod_seq);
+            let open = || open_with_cache(&server, folder.path(), ContentLimit::Everything);
+            let (backend, snapshot, events) = open();
+            assert_eq!(cache_trouble(&events), None);
+            let id = snapshot.messages[4].id;
+            backend.load_message(id).expect("a message");
+            quit(backend);
+
+            change(&mut server.account());
+            let (backend, snapshot, events) = open();
+            let trouble = cache_trouble(&events).expect("the user to be told");
+            assert!(
+                trouble.starts_with("Not using the cache: ") && trouble.contains(reason),
+                "{trouble}"
+            );
+            let seen = server.account().seen.clone();
+            let (uids, mut read) = listed(&server, &snapshot);
+            assert_eq!(uids, (1..=20).collect::<Vec<_>>());
+            read.sort_by_key(|uid| seen.iter().position(|seen| seen == uid));
+            assert_eq!(read, seen, "{reason}");
+            // The message is loaded, and so is it the second time.
+            for _ in 0..2 {
+                server.account().commands.clear();
+                backend.load_message(id).expect("a message");
+                assert!(!server.account().commands.is_empty(), "{reason}");
+            }
+        }
+    }
+
+    /// The messages that were confirmed before the server was found out are not
+    /// to be trusted, either, and must not be missing from the list.
+    #[test]
+    fn a_server_found_out_halfway_through_leaves_nothing_behind() {
+        let folder = tempfile::tempdir().unwrap();
+        let server = cached_account(1..=1300, None);
+        fill_cache(&server, folder.path(), 1..=1300);
+        // Too far down to be among what is confirmed at first.
+        server
+            .account()
+            .arrivals
+            .insert(200, "02-Jan-2026 10:00:00 +0000");
+
+        let (backend, snapshot, events) =
+            open_with_cache(&server, folder.path(), ContentLimit::Nothing);
+        assert_eq!(snapshot.messages.len(), 1000);
+        wait_for_backfill(&server, &backend);
+        let mut all = snapshot;
+        let mut trouble = Vec::new();
+        for event in events.try_iter() {
+            match event {
+                BackendEvent::NewMessage(message) => all.messages.push(message),
+                BackendEvent::CacheTrouble(message) => trouble.push(message),
+                other => panic!("{other:?}"),
+            }
+        }
+        all.messages.sort_by_key(|message| message.seq);
+        assert_eq!(listed(&server, &all), ((1..=1300).collect(), vec![]));
+        assert_eq!(trouble.len(), 1, "{trouble:?}");
+        // All of them came from the server.
+        assert_eq!(server.account().take_fetched().0, ["1:300"]);
+    }
+
+    /// However many messages are new, some that are known are looked at.
+    #[test]
+    fn new_mail_does_not_keep_a_server_from_being_checked() {
+        let folder = tempfile::tempdir().unwrap();
+        let server = cached_account(1..=20, Some(10));
+        let open = || open_with_cache(&server, folder.path(), ContentLimit::Nothing);
+        quit(open().0);
+        {
+            let mut account = server.account();
+            account.uids.retain(|uid| *uid != 8);
+            account.uids.extend(21..=140);
+            account.seen.push(5);
+        }
+        let (_backend, _snapshot, events) = open();
+        let trouble = cache_trouble(&events).expect("the user to be told");
+        assert!(
+            trouble.contains("does not report all changes of flags"),
+            "{trouble}"
+        );
+    }
+
+    /// Once the server has said that a message is there, it need not be asked
+    /// for the content again, nor be there at all.
+    #[test]
+    fn a_message_is_only_loaded_once() {
+        let folder = tempfile::tempdir().unwrap();
+        let server = cached_account(1..=5, Some(1));
+        let open = |limit| open_with_cache(&server, folder.path(), limit);
+        let loads = || {
+            let mut account = server.account();
+            let commands = std::mem::take(&mut account.commands);
+            commands
+                .iter()
+                .filter(|command| command.contains("BODY.PEEK[]"))
+                .count()
+        };
+
+        let (backend, snapshot, _events) = open(ContentLimit::Everything);
+        let id = snapshot.messages[2].id;
+        let first = backend.load_raw_message(id).expect("a message");
+        assert_eq!(backend.load_raw_message(id).expect("a message"), first);
+        assert_eq!(loads(), 1);
+        quit(backend);
+
+        let (backend, _snapshot, _events) = open(ContentLimit::Everything);
+        server.wait_for_idle();
+        server.disconnect(|account| account.refuse_logins = true);
+        let content = backend.load_message(id).expect("a message");
+        assert_eq!(content.parts[0].content, b"Body 3");
+        assert_eq!(loads(), 0);
+        server.account().refuse_logins = false;
+        quit(backend);
+
+        // Gone from the server is gone from here.
+        server.account().uids.retain(|uid| *uid != 3);
+        let stored = || walk(&folder.path().join("content"));
+        assert_eq!(stored(), 1);
+        quit(open(ContentLimit::Everything).0);
+        assert_eq!(stored(), 0);
+
+        // Not to be kept.
+        let (backend, snapshot, _events) = open(ContentLimit::Nothing);
+        for _ in 0..2 {
+            backend
+                .load_raw_message(snapshot.messages[0].id)
+                .expect("a message");
+        }
+        assert_eq!(loads(), 2);
+        assert!(!folder.path().join("content").exists());
+    }
+
+    /// Without the headers, there is no telling which messages are gone.
+    #[test]
+    fn nothing_is_left_of_the_messages_in_an_empty_mailbox() {
+        let folder = tempfile::tempdir().unwrap();
+        let server = cached_account(1..=5, Some(1));
+        let open = || open_with_cache(&server, folder.path(), ContentLimit::Everything);
+        let (backend, snapshot, _events) = open();
+        let id = snapshot.messages[2].id;
+        backend.load_message(id).expect("a message");
+        quit(backend);
+        let stored = || walk(&folder.path().join("content"));
+        assert_eq!(stored(), 1);
+        std::fs::remove_dir_all(folder.path().join("headers")).unwrap();
+        server.account().uids.clear();
+        quit(open().0);
+        assert_eq!(stored(), 0);
+    }
+
+    /// The number of files in `folder`.
+    fn walk(folder: &std::path::Path) -> usize {
+        let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
+        entries
+            .map(|entry| match entry.path() {
+                path if path.is_dir() => walk(&path),
+                _ => 1,
+            })
+            .sum()
+    }
+
+    /// A flag that is changed in Elma is as good as any other change.
+    #[test]
+    fn a_flag_changed_here_is_not_lost_on_the_cache() {
+        for mod_seq in WITH_AND_WITHOUT_MOD_SEQ {
+            let folder = tempfile::tempdir().unwrap();
+            let server = cached_account(1..=5, mod_seq);
+            let open = || open_with_cache(&server, folder.path(), ContentLimit::Nothing);
+            let (backend, snapshot, _events) = open();
+            let action = Action::new(ActionType::MarkAsRead, snapshot.messages[1].id);
+            apply(&backend, action).expect("marked");
+            server.account().mark(2, true);
+            quit(backend);
+            let (backend, snapshot, events) = open();
+            assert_eq!(listed(&server, &snapshot).1, [2]);
+            assert_eq!(cache_trouble(&events), None);
+
+            server.account().refuse = Some("UID STORE");
+            let action = Action::new(ActionType::MarkAsUnread, snapshot.messages[1].id);
+            let error = apply(&backend, action).expect_err("a refusal");
+            assert!(error.contains("certainly not"), "{error}");
+        }
+    }
+
+    /// After a reconnect, too, flags are as they are on the server, however far
+    /// down the message is.
+    #[test]
+    fn a_reconnect_finds_every_flag_that_has_changed() {
+        let folder = tempfile::tempdir().unwrap();
+        let server = cached_account(1..=250, Some(10));
+        let (backend, _snapshot, events) =
+            open_with_cache(&server, folder.path(), ContentLimit::Nothing);
+        wait_for_backfill(&server, &backend);
+        server.wait_for_idle();
+        while events.try_recv().is_ok() {}
+        server.disconnect(|account| {
+            account.mark(2, true);
+            account.mark(240, true);
+        });
+        let expect_read = |uid| {
+            let changed = wait_for(&events, |event| match event {
+                BackendEvent::MessageFlagsChanged(message) => Some(message),
+                _ => None,
+            });
+            assert_eq!((changed.uid, changed.status), (uid, MessageStatus::Read));
+        };
+        expect_read(2);
+        expect_read(240);
+
+        // The next time, only what has changed since is of interest.
+        server.wait_for_idle();
+        server.disconnect(|account| account.mark(3, true));
+        expect_read(3);
+        let account = server.account();
+        let asked = account.commands.iter();
+        let asked: Vec<_> = asked
+            .filter_map(|command| command.split_once("CHANGEDSINCE "))
+            .map(|(_, since)| since)
+            .collect();
+        assert_eq!(asked, ["10)", "12)"]);
+    }
+
+    /// Also from a server that cannot say which have changed, or will not.
+    #[test]
+    fn a_reconnect_asks_for_all_flags_if_it_has_to() {
+        let cases = [
+            ("IDLE", None, None),
+            ("IDLE X-GM-EXT-1", None, None),
+            (
+                "IDLE CONDSTORE",
+                Some(10),
+                Some("FETCH 1:250 (UID FLAGS) (CHANGEDSINCE"),
+            ),
+        ];
+        for (capabilities, mod_seq, refuse) in cases {
+            let folder = tempfile::tempdir().unwrap();
+            let server = cached_account(1..=250, mod_seq);
+            server.account().capabilities = capabilities;
+            let (backend, _snapshot, events) =
+                open_with_cache(&server, folder.path(), ContentLimit::Nothing);
+            wait_for_backfill(&server, &backend);
+            server.wait_for_idle();
+            while events.try_recv().is_ok() {}
+            server.disconnect(|account| {
+                account.refuse = refuse;
+                account.mark(2, true);
+                account.mark(240, true);
+            });
+            for uid in [240, 2] {
+                let changed = wait_for(&events, |event| match event {
+                    BackendEvent::MessageFlagsChanged(message) => Some(message),
+                    _ => None,
+                });
+                assert_eq!(
+                    (changed.uid, changed.status),
+                    (uid, MessageStatus::Read),
+                    "{capabilities}"
+                );
+            }
+        }
+    }
+
+    /// Nobody wants to wait for the flags of a large mailbox to read a message.
+    #[test]
+    fn all_flags_are_refreshed_a_few_at_a_time() {
+        let folder = tempfile::tempdir().unwrap();
+        let server = cached_account(1..=1800, None);
+        fill_cache(&server, folder.path(), 1..=1800);
+        let (backend, snapshot, events) =
+            open_with_cache(&server, folder.path(), ContentLimit::Nothing);
+        wait_for_backfill(&server, &backend);
+        server.wait_for_idle();
+        while events.try_recv().is_ok() {}
+        server.disconnect(|account| {
+            account.commands.clear();
+            account.mark(2, true);
+        });
+        let id = snapshot.messages.last().expect("a message").id;
+        backend.load_raw_message(id).expect("a message");
+        wait_for(&events, |event| match event {
+            BackendEvent::MessageFlagsChanged(message) => (message.uid == 2).then_some(()),
+            _ => None,
+        });
+        let account = server.account();
+        let mut refreshed = vec![0; 1801];
+        for command in &account.commands {
+            let Some(range) = command
+                .strip_prefix("FETCH ")
+                .and_then(|command| command.strip_suffix(" (UID FLAGS)"))
+            else {
+                continue;
+            };
+            let (start, end) = range.split_once(':').unwrap_or((range, range));
+            let (start, end): (usize, usize) = (start.parse().unwrap(), end.parse().unwrap());
+            assert!(end - start < 500, "{range}");
+            refreshed[start..=end].iter_mut().for_each(|it| *it += 1);
+        }
+        assert!(refreshed[1..].iter().all(|count| *count > 0));
+    }
+
+    /// The mailbox may also start over while it is open.
+    #[test]
+    fn a_mailbox_that_starts_over_during_a_reconnect_is_loaded_again() {
+        for mod_seq in WITH_AND_WITHOUT_MOD_SEQ {
+            for is_restored in [false, true] {
+                let folder = tempfile::tempdir().unwrap();
+                let server = cached_account(1..=20, mod_seq);
+                let open = || open_with_cache(&server, folder.path(), ContentLimit::Everything);
+                let (backend, snapshot, events) = open();
+                backend
+                    .load_message(snapshot.messages[4].id)
+                    .expect("a message");
+                let stored = || walk(&folder.path().join("content"));
+                assert_eq!(stored(), 1);
+                server.wait_for_idle();
+                server.disconnect(|account| {
+                    account.uids.truncate(10);
+                    account.mark(5, true);
+                    if is_restored {
+                        account.on_select = "* OK [UIDNEXT 11] next\r\n".to_string();
+                    } else {
+                        account.uid_validity = 2;
+                    }
+                });
+                let seen = events_until(&events, 10);
+                let gone = seen.iter().filter(|event| event.starts_with("gone"));
+                assert_eq!(gone.count(), 20, "{seen:?}");
+                server.wait_for_idle();
+                assert_eq!(stored(), 0, "it was another message");
+                quit(backend);
+
+                // What was loaded after that is in the cache.
+                let (_backend, snapshot, events) = open();
+                assert_eq!(cache_trouble(&events), None);
+                assert_eq!(listed(&server, &snapshot), ((1..=10).collect(), vec![5]));
+                assert_eq!(server.account().take_fetched().0, Vec::<String>::new());
+            }
+        }
+    }
+
+    const FAMILY_LABEL: &str = "* LIST () \"/\" \"Family\"\r\n";
+    const RENAMED_LABEL: &str = "* LIST () \"/\" \"Relatives\"\r\n";
+
+    /// Gmail with `uids`, one old and one new message of which have a label, and
+    /// another one of each is important.
+    fn labelled_account(uids: impl IntoIterator<Item = u32>) -> FakeServer {
+        let server = cached_account(uids, Some(10));
+        {
+            let mut account = server.account();
+            account.capabilities = "IDLE CONDSTORE X-GM-EXT-1";
+            account.folders = FAMILY_LABEL;
+            account.label(3, "Family");
+            account.label(4, r#""\\Important""#);
+            account.label(240, r#"Family "Entw&APw-rfe""#);
+            account.label(241, r#""\\Important" "\\Starred""#);
+        }
+        server
+    }
+
+    /// What `backend` shows has to be what `server` has, labels included.
+    fn assert_labels(server: &FakeServer, backend: &ImapBackend) {
+        let state = backend.inner.runtime.block_on(backend.inner.state.lock());
+        let account = server.account();
+        assert_eq!(state.messages.len(), account.uids.len());
+        for stored in state.messages.values() {
+            let uid = stored.uid;
+            let labels = account.labels.get(&uid).copied().unwrap_or_default();
+            let labels = labels.split_whitespace();
+            let mut labels: Vec<_> = labels
+                .map(|it| decode_mailbox_name(&unescape(it.trim_matches('"'))))
+                .collect();
+            labels.sort_unstable();
+            let mut shown = stored.message.labels.clone();
+            shown.sort_unstable();
+            assert_eq!(shown, labels, "{uid}");
+            let is_important = labels.iter().any(|it| it.ends_with("Important"));
+            assert_eq!(stored.message.important, is_important, "{uid}");
+            let is_read = stored.message.status == MessageStatus::Read;
+            assert_eq!(is_read, account.seen.contains(&uid), "{uid}");
+        }
+    }
+
+    /// Whether the server has been asked about every message again.
+    fn has_confirmed_all(server: &FakeServer) -> bool {
+        let account = server.account();
+        let mut commands = account.commands.iter();
+        commands.any(|it| it.contains("RFC822.SIZE X-GM-LABELS)"))
+    }
+
+    /// Labels are part of what may have changed.
+    #[test]
+    fn gmail_only_says_which_flags_and_labels_have_changed() {
+        let folder = tempfile::tempdir().unwrap();
+        let server = labelled_account(1..=250);
+        let open = || open_with_cache(&server, folder.path(), ContentLimit::Nothing);
+        let (backend, _snapshot, events) = open();
+        wait_for_backfill(&server, &backend);
+        assert_labels(&server, &backend);
+        // New mail comes with labels as well.
+        server.wait_for_idle();
+        while events.try_recv().is_ok() {}
+        server.account().label(251, "Work");
+        server.account().uids.push(251);
+        wait_for(&events, |event| match event {
+            BackendEvent::MessageFlagsChanged(message) => (message.uid == 251).then_some(()),
+            _ => None,
+        });
+        quit(backend);
+
+        let changes: [fn(&mut Account); 3] = [
+            |_| {},
+            |account| {
+                account.label(3, "");
+                account.label(4, "Work");
+                account.label(5, r#""\\Important""#);
+                account.label(240, "Work");
+                account.mark(6, true);
+                account.mark(241, true);
+            },
+            // The same ones.
+            |account| {
+                account.labels.insert(241, r#""\\Starred" "\\Important""#);
+            },
+        ];
+        for change in changes {
+            change(&mut server.account());
+            let (backend, snapshot, events) = open();
+            assert_eq!(snapshot.messages.len(), 251, "all at once");
+            assert_labels(&server, &backend);
+            assert_eq!(cache_trouble(&events), None);
+            assert!(!has_confirmed_all(&server));
+            assert_eq!(server.account().take_fetched().0, Vec::<String>::new());
+            quit(backend);
+        }
+    }
+
+    /// Nobody knows whether Gmail takes that for a change of the messages.
+    #[test]
+    fn a_label_that_is_renamed_is_so_for_all_messages() {
+        let folder = tempfile::tempdir().unwrap();
+        let server = labelled_account(1..=250);
+        let open = || open_with_cache(&server, folder.path(), ContentLimit::Nothing);
+        let (backend, _snapshot, _events) = open();
+        wait_for_backfill(&server, &backend);
+        quit(backend);
+        {
+            let mut account = server.account();
+            account.folders = RENAMED_LABEL;
+            account.labels.insert(3, "Relatives");
+            // Elma ends before it gets to all of them.
+            account.refuse = Some("FETCH 1:250 (UID FLAGS INTERNALDATE");
+        }
+        let (backend, _snapshot, _events) = open();
+        wait_for_backfill(&server, &backend);
+        quit(backend);
+        server.account().refuse = None;
+
+        for is_known in [false, true] {
+            let (backend, _snapshot, events) = open();
+            wait_for_backfill(&server, &backend);
+            assert_labels(&server, &backend);
+            assert_eq!(cache_trouble(&events), None);
+            assert_eq!(has_confirmed_all(&server), !is_known);
+            assert_eq!(server.account().take_fetched().0, Vec::<String>::new());
+            quit(backend);
+        }
+    }
+
+    /// A search lists messages without everything there is to know about them.
+    #[test]
+    fn what_a_search_was_ahead_with_ends_up_in_the_cache_as_well() {
+        let folder = tempfile::tempdir().unwrap();
+        let server = labelled_account(1..=250);
+        server.account().refuse_backfill = true;
+        server.account().matches = vec![3, 40];
+        let open = || open_with_cache(&server, folder.path(), ContentLimit::Nothing);
+        let (backend, _snapshot, _events) = open();
+        let found = backend.search(MailboxKind::Inbox, "plan").expect("matches");
+        assert_eq!(found.len(), 2);
+        let state = || backend.inner.runtime.block_on(backend.inner.state.lock());
+        assert_eq!(state().messages.len(), 102);
+        assert_eq!(state().ahead.len(), 2);
+
+        server.account().refuse_backfill = false;
+        backend.load_message(found[0]).expect("a message");
+        wait_for_backfill(&server, &backend);
+        assert!(state().ahead.is_empty());
+        assert_labels(&server, &backend);
+        quit(backend);
+
+        let (backend, snapshot, events) = open();
+        assert_eq!(snapshot.messages.len(), 250);
+        assert_labels(&server, &backend);
+        assert_eq!(cache_trouble(&events), None);
+        assert_eq!(server.account().take_fetched().0, Vec::<String>::new());
+        quit(backend);
+    }
+
+    /// If Gmail does not say so about one message, others may have changed, too.
+    #[test]
+    fn labels_that_change_in_silence_are_noticed() {
+        let folder = tempfile::tempdir().unwrap();
+        let server = labelled_account(1..=250);
+        let open = || open_with_cache(&server, folder.path(), ContentLimit::Nothing);
+        let (backend, _snapshot, _events) = open();
+        wait_for_backfill(&server, &backend);
+        quit(backend);
+        server.account().labels.insert(3, "Work");
+        server.account().labels.insert(240, "Work");
+        server.account().mark(7, true);
+        for is_known in [false, true] {
+            let (backend, _snapshot, events) = open();
+            wait_for_backfill(&server, &backend);
+            assert_labels(&server, &backend);
+            assert_eq!(cache_trouble(&events), None);
+            assert_eq!(has_confirmed_all(&server), !is_known);
+            quit(backend);
+        }
+    }
+
+    /// Without its labels, a message is not what it is on the server.
+    #[test]
+    fn messages_are_not_kept_without_their_labels() {
+        let folder = tempfile::tempdir().unwrap();
+        let server = labelled_account(1..=250);
+        let open = || open_with_cache(&server, folder.path(), ContentLimit::Nothing);
+        server.account().refuse = Some("FETCH 1:50 (UID X-GM-LABELS)");
+        let (backend, _snapshot, _events) = open();
+        wait_for_backfill(&server, &backend);
+        quit(backend);
+        server.account().refuse = None;
+        let (backend, _snapshot, _events) = open();
+        wait_for_backfill(&server, &backend);
+        assert_labels(&server, &backend);
+        assert_eq!(server.account().take_fetched().0, ["1:50"]);
+    }
+
+    #[test]
+    fn a_reconnect_catches_up_with_labels() {
+        for is_renamed in [false, true] {
+            let folder = tempfile::tempdir().unwrap();
+            let server = labelled_account(1..=250);
+            let (backend, _snapshot, events) =
+                open_with_cache(&server, folder.path(), ContentLimit::Nothing);
+            wait_for_backfill(&server, &backend);
+            // The second time, there is nothing left of the first.
+            for round in 0..2 {
+                server.wait_for_idle();
+                while events.try_recv().is_ok() {}
+                let is_renamed = is_renamed && round == 0;
+                let uid = 3 + round;
+                server.disconnect(|account| {
+                    account.commands.clear();
+                    if is_renamed {
+                        account.folders = RENAMED_LABEL;
+                        account.labels.insert(uid, "Relatives");
+                    } else {
+                        account.label(uid, "Work");
+                    }
+                });
+                wait_for(&events, |event| match event {
+                    BackendEvent::MessageFlagsChanged(message) => {
+                        (message.uid == uid).then_some(())
+                    }
+                    _ => None,
+                });
+                server.wait_for_idle();
+                assert_labels(&server, &backend);
+                let account = server.account();
+                let mut asked = account.commands.iter();
+                assert_eq!(asked.any(|it| it.contains("CHANGEDSINCE")), !is_renamed);
+            }
+        }
+    }
+
+    #[test]
+    fn the_backfill_works_around_what_is_there() {
+        let mut state = SharedState {
+            uids: (1..=20).collect(),
+            backfill_below: Some(21),
+            ..SharedState::default()
+        };
+        for seq in [20, 19, 12, 3] {
+            state.insert(make_message(u64::from(seq), seq));
+        }
+        let cached = CachedMessage::of(&make_message(1, 1));
+        for uid in [18, 17, 8, 7, 6, 5] {
+            state.unconfirmed.insert(uid, cached.clone());
+        }
+        let mut ranges = Vec::new();
+        while let Some((start, end)) = state.next_backfill_range(3) {
+            assert_eq!(state.missing_ranges(start, end), [(start, end)]);
+            ranges.push((start, end));
+            state.backfill_below = Some(start);
+        }
+        assert_eq!(
+            ranges,
+            [
+                (17, 18),
+                (14, 16),
+                (13, 13),
+                (9, 11),
+                (5, 8),
+                (4, 4),
+                (1, 2)
+            ]
+        );
+        assert_eq!(state.missing_ranges(2, 13), [(2, 2), (4, 11), (13, 13)]);
+
+        // Everything moves down by one.
+        state.backfill_below = Some(9);
+        state.expunge(2);
+        assert_eq!(state.next_backfill_range(3), Some((4, 7)));
+    }
+
     /// What happened while the connection was down shows once it is back.
     #[test]
     fn a_reconnect_catches_up_with_the_mailbox() {
@@ -6802,6 +9160,20 @@ mod tests {
         // And carries on from there.
         server.account().uids.push(11);
         assert_eq!(events_until(&events, 11), ["new 11"]);
+    }
+
+    /// The machine goes to sleep with only part of the mailbox loaded.
+    #[test]
+    fn loading_a_mailbox_goes_on_once_the_connection_is_back() {
+        let server = cached_account(1..=450, None);
+        server.account().meanwhile = Some(("FETCH 151:250 ", |account| {
+            account.refuse_next_login = true;
+            account.hang_up();
+            String::new()
+        }));
+        let backend = plain_account(&server, server.address());
+        let (_snapshot, _events) = backend.load_mailbox(MailboxKind::Inbox).expect("the inbox");
+        wait_for_backfill(&server, &backend);
     }
 
     /// The same number of messages as before is no sign of nothing having
@@ -6844,12 +9216,16 @@ mod tests {
         }
         state.set_expected_exists(5);
         let uids: Vec<u32> = (1..=5).collect();
-        assert_eq!(state.reconcile(&uids, Some(1)), Reconciled::default());
+        let selected = SelectedMailbox {
+            uid_validity: Some(1),
+            ..SelectedMailbox::default()
+        };
+        assert_eq!(state.reconcile(&uids, &selected), Reconciled::default());
         assert_eq!(state.expected_exists(), 5);
         assert_eq!(state.next_backfill_range(100), Some((1, 2)));
 
         // One of the two that were never loaded is gone.
-        let changes = state.reconcile(&uids[1..], Some(1));
+        let changes = state.reconcile(&uids[1..], &selected);
         assert!(changes.removed.is_empty());
         assert!(changes.renumbered);
         assert_eq!(state.expected_exists(), 4);

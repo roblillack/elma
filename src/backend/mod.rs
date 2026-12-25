@@ -61,6 +61,9 @@ pub enum BackendEvent {
     /// Background synchronisation is working again, after a
     /// [`BackendEvent::SyncTrouble`] said it was not.
     SyncRecovered,
+    /// The cache is not in use, with a line for the status bar.  Everything
+    /// works as it does without one.
+    CacheTrouble(String),
 }
 
 /// How many consecutive failures a backend absorbs before it reports the
