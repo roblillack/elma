@@ -19,6 +19,7 @@ use crate::links::{Link, LinkPicker};
 use crate::model::{MailboxKind, MessageAttachment, SecurityInfo, SecurityLevel, format_size};
 use crate::mouse::{Click, Clicks};
 use crate::signatures;
+use crate::threads::MapRow;
 use crate::viewer;
 use crate::welcome::{self, Section};
 use ratatui::{
@@ -1704,9 +1705,129 @@ fn render_message(frame: &mut Frame<'_>, app: &mut App, theme: Theme) {
     frame.render_widget(info_bar, layout[2]);
     app.clicks().add(layout[1], Click::MessageText);
 
+    let map = thread_map(app, layout[1], theme);
+    let clicks = app.clicks().clone();
     if let Some(view) = app.message_view_mut() {
-        render_message_body(frame, view, layout[1], theme);
+        render_message_body(frame, view, layout[1], map, &clicks, theme);
     }
+}
+
+/// The map of the thread around the open message, ready to be drawn next to
+/// the headers.
+struct MapPopup {
+    title: Line<'static>,
+    hints: Vec<(&'static str, &'static str)>,
+    /// How much is left out, for the right of the line above and below.
+    more_before: Line<'static>,
+    more_after: Line<'static>,
+    lines: Vec<Line<'static>>,
+    /// Which message each line stands for.
+    targets: Vec<Option<usize>>,
+    width: u16,
+    surface: Surface,
+}
+
+impl MapPopup {
+    /// Between the headers and the popup.
+    const GAP: u16 = 1;
+    /// The headers do not get narrower than this.
+    const MIN_HEADER_WIDTH: u16 = 40;
+
+    /// How many columns the headers lose.
+    fn taken(&self) -> u16 {
+        self.width + Self::GAP
+    }
+
+    fn height(&self) -> u16 {
+        self.lines.len() as u16 + 2
+    }
+
+    fn render(self, frame: &mut Frame<'_>, area: Rect, clicks: &Clicks) {
+        let popup = Rect::new(area.right() - self.width, area.y, self.width, self.height());
+        clicks.add(popup, Click::Nothing);
+        clicks.add_hints(popup, &self.hints);
+
+        let surface = self.surface;
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .style(surface.style())
+            .border_style(surface.border_style())
+            .border_type(surface.border_type())
+            .title_top(self.title)
+            .title_top(self.more_before.right_aligned())
+            .title_bottom(surface.key_hints(&self.hints))
+            .title_bottom(self.more_after.right_aligned())
+            .padding(Padding::horizontal(1));
+        let inner = block.inner(popup);
+        for (row, target) in inner.rows().zip(self.targets) {
+            if let Some(index) = target {
+                clicks.add(row, Click::InThread(index));
+            }
+        }
+        frame.render_widget(Clear, popup);
+        frame.render_widget(Paragraph::new(self.lines).block(block), popup);
+    }
+}
+
+/// The map to show in `area`, if the open message is part of a thread and
+/// there is room.
+fn thread_map(app: &App, area: Rect, theme: Theme) -> Option<MapPopup> {
+    let surface = theme.covered();
+    // The headers take the rows they need, and the map has to do with those.
+    let (_, header_rows) = message_headers(app.message_view()?, area.width, theme);
+    let map = app.thread_map(header_rows.saturating_sub(2))?;
+
+    let mut lines = Vec::new();
+    let mut targets = Vec::new();
+    for MapRow { tree, index, open } in map.rows {
+        let (sender, unread) = app.map_entry(index);
+        let style = if open {
+            surface.select_style()
+        } else if unread {
+            surface.label_style()
+        } else {
+            surface.text_style()
+        };
+        lines.push(Line::from(vec![
+            Span::styled(tree, surface.text_style()),
+            Span::styled(sender, style),
+        ]));
+        targets.push((!open).then_some(index));
+    }
+
+    let title = surface.title(&format!("Thread {}/{}", map.place, map.count));
+    let mut hints = Vec::new();
+    if map.place < map.count {
+        hints.push(("n", "Next"));
+    }
+    if map.place > 1 {
+        hints.push(("p", "Prev"));
+    }
+    let content = lines.iter().map(Line::width).max().unwrap_or(0) + 2;
+    let more = |count: usize| match count {
+        0 => Line::raw(""),
+        _ => Line::styled(format!("+{count} more"), surface.muted_style()),
+    };
+    let (more_before, more_after) = (more(map.more_before), more(map.more_after));
+    // With some of the frame to see between the two.
+    let beside = |left: usize, more: &Line<'_>| match more.width() {
+        0 => left,
+        more => left + 1 + more,
+    };
+    let above = beside(title.width(), &more_before);
+    let below = beside(surface.key_hints(&hints).width(), &more_after);
+    let width = content.max(above).max(below) as u16 + 2;
+    let popup = MapPopup {
+        title,
+        hints,
+        more_before,
+        more_after,
+        lines,
+        targets,
+        width,
+        surface,
+    };
+    (area.width >= popup.taken() + MapPopup::MIN_HEADER_WIDTH).then_some(popup)
 }
 
 /// Build the inbox table, handling scrolling and selection.
@@ -2658,16 +2779,30 @@ fn render_message_body(
     frame: &mut Frame<'_>,
     view: &mut MessageViewState,
     area: Rect,
+    map: Option<MapPopup>,
+    clicks: &Clicks,
     theme: Theme,
 ) {
     let width = area.width;
-    let headers =
-        Paragraph::new(message_header_lines(view, width, theme)).wrap(Wrap { trim: false });
-    let header_rows = headers.line_count(width);
+    let max_fixed_rows = usize::from(area.height / 2);
+    let (mut headers, mut header_rows) = message_headers(view, width, theme);
     let layout = MessageLayout {
         width,
-        fixed_headers: !view.all_headers && header_rows <= usize::from(area.height / 2),
+        fixed_headers: !view.all_headers && header_rows <= max_fixed_rows,
     };
+
+    // The map is next to the headers, which make room for it, so that it never
+    // covers anything.  Where they scroll away there is no place for it.
+    let mut header_width = width;
+    let map = map.filter(|_| layout.fixed_headers).filter(|map| {
+        let (narrow, rows) = message_headers(view, width - map.taken(), theme);
+        if rows > max_fixed_rows {
+            return false;
+        }
+        (headers, header_rows) = (narrow, rows);
+        header_width = width - map.taken();
+        true
+    });
 
     // Another layout puts another part of the text at the same scroll position.
     if let Some((position, before)) = view.position_before_resize(layout) {
@@ -2703,7 +2838,14 @@ fn render_message_body(
         frame.buffer_mut().set_style(row, style);
     }
 
-    frame.render_widget(headers, header_area);
+    let beside_map = Rect {
+        width: header_width,
+        ..header_area
+    };
+    frame.render_widget(headers, beside_map);
+    if let Some(map) = map {
+        map.render(frame, header_area, clicks);
+    }
     frame.render_widget(text.scroll((view.scroll, 0)), text_area);
 }
 
@@ -2916,6 +3058,18 @@ fn message_content_width(area_width: u16) -> u16 {
 
 /// The headers of the open message and the verdict on its signature, before
 /// they are wrapped to `area_width`.
+/// The headers wrapped to `width`, and how many rows that takes.
+fn message_headers(
+    view: &MessageViewState,
+    width: u16,
+    theme: Theme,
+) -> (Paragraph<'static>, usize) {
+    let lines = message_header_lines(view, width, theme);
+    let headers = Paragraph::new(lines).wrap(Wrap { trim: false });
+    let rows = headers.line_count(width);
+    (headers, rows)
+}
+
 fn message_header_lines(
     view: &MessageViewState,
     area_width: u16,

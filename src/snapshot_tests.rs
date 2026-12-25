@@ -1065,6 +1065,52 @@ fn threads_in_the_message_list() {
 }
 
 #[test]
+fn the_map_shows_the_thread_around_a_message() {
+    let mut app = threaded_inbox();
+    app.click("├─>");
+    app.click("├─>");
+    assert_on_screen(&app, "Thread 2/5");
+    assert_svg("thread_map", &mut app);
+    assert_mono_svg("mono_thread_map", &mut app);
+
+    assert_on_screen(&app, "+1 more┘");
+    let text_row = |app: &TestApp| {
+        let lines = app.buffer_lines();
+        lines.iter().position(|line| line.contains("Are you free"))
+    };
+    let with_map = text_row(&app);
+
+    app.click("mira.tomassi ");
+    assert_on_screen(&app, "Thread 1/5");
+    app.key(KeyCode::Char('q'));
+    app.click("┌─>");
+    app.click("┌─>");
+    // It is in the corner, however small.
+    let lines = app.buffer_lines();
+    assert!(lines[1].contains("Thread 1/2") && lines[1].ends_with('┐'));
+    app.char('q');
+    app.click("Release plan");
+    app.key(KeyCode::Enter);
+    assert_on_screen(&app, "Thread 1/5");
+    app.click("n:Next");
+    assert_on_screen(&app, "Thread 2/5");
+
+    // It only shows up where it does not cover the text.
+    app.resize(60, HEIGHT);
+    assert!(!app.buffer_lines().join("\n").contains("Thread 2/5"));
+    app.resize(WIDTH, 12);
+    assert!(!app.buffer_lines().join("\n").contains("Thread 2/5"));
+    app.resize(WIDTH, HEIGHT);
+    app.char('h');
+    app.char('q');
+    app.click("Lunch on Thursday?");
+    app.click("Lunch on Thursday?");
+    assert_on_screen(&app, "Subject: Lunch on Thursday?");
+    assert!(!app.buffer_lines().join("\n").contains("Thread "));
+    assert_eq!(text_row(&app), with_map, "the map takes no room of its own");
+}
+
+#[test]
 fn a_deep_thread_leaves_room_for_the_subject() {
     let mut app = threaded_inbox();
     app.resize(56, 12);

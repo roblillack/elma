@@ -22,6 +22,8 @@ pub(crate) enum Click {
     Key(KeyEvent),
     /// A row of the message list.
     Message(usize),
+    /// A message in the map of the thread, by its place in the mailbox.
+    InThread(usize),
     /// The text of the open message.
     MessageText,
     /// An entry of the action menu.

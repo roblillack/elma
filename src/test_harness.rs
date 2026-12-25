@@ -701,6 +701,10 @@ impl FixtureBackend {
         backend
             .mailboxes
             .insert(MailboxKind::Inbox, mailbox(&thread_fixtures()));
+        for id in [51, 52, 53, 54, 55, 61, 62] {
+            let content = backend.contents[&4].clone();
+            backend.contents.insert(id, content);
+        }
         backend
     }
 

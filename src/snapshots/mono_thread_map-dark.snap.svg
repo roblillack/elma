@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="640" viewBox="0 0 1000 640" font-family="'DejaVu Sans Mono', Menlo, Consolas, monospace" font-size="16px">
+<rect width="100%" height="100%" fill="#2e3436"/>
+<rect x="0" y="0" width="1000" height="20" fill="#d3d7cf"/>
+<text x="0" y="15" fill="#2e3436" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">q:Close s:Star +/=:Important -:NotImportant r:Reply f:Forward y:Archive d:Delete !:Spam m:Move Up/Do</text>
+<text x="0" y="35" fill="#d3d7cf" textLength="730" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-style="italic">Date:    2026-03-12 11:00:00 +0000                                       </text>
+<text x="760" y="35" fill="#d3d7cf" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve" opacity="0.6">┌</text>
+<text x="770" y="35" fill="#d3d7cf" textLength="120" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold" opacity="0.6"> Thread 2/5 </text>
+<text x="890" y="35" fill="#d3d7cf" textLength="110" lengthAdjust="spacingAndGlyphs" xml:space="preserve" opacity="0.6">──────────┐</text>
+<text x="0" y="55" fill="#d3d7cf" textLength="730" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-style="italic">From:    anna@example.com                                                </text>
+<text x="760" y="55" fill="#d3d7cf" textLength="240" lengthAdjust="spacingAndGlyphs" xml:space="preserve" opacity="0.6">│ mira.tomassi         │</text>
+<text x="0" y="75" fill="#d3d7cf" textLength="730" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-style="italic">To:      rob@example.com                                                 </text>
+<text x="760" y="75" fill="#d3d7cf" textLength="50" lengthAdjust="spacingAndGlyphs" xml:space="preserve" opacity="0.6">│ ├─&gt;</text>
+<rect x="810" y="60" width="40" height="20" fill="#d3d7cf"/>
+<text x="810" y="75" fill="#2e3436" textLength="40" lengthAdjust="spacingAndGlyphs" xml:space="preserve" opacity="0.6">anna</text>
+<text x="850" y="75" fill="#d3d7cf" textLength="150" lengthAdjust="spacingAndGlyphs" xml:space="preserve" opacity="0.6">              │</text>
+<text x="0" y="95" fill="#d3d7cf" textLength="730" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-style="italic">Subject: Re: Release plan                                                </text>
+<text x="760" y="95" fill="#d3d7cf" textLength="70" lengthAdjust="spacingAndGlyphs" xml:space="preserve" opacity="0.6">│ │ ├─&gt;</text>
+<text x="830" y="95" fill="#d3d7cf" textLength="120" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold" opacity="0.6">mira.tomassi</text>
+<text x="950" y="95" fill="#d3d7cf" textLength="50" lengthAdjust="spacingAndGlyphs" xml:space="preserve" opacity="0.6">    │</text>
+<text x="0" y="115" fill="#d3d7cf" textLength="730" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-style="italic">Mailer:  Apple Mail (16.0)                                               </text>
+<text x="760" y="115" fill="#d3d7cf" textLength="240" lengthAdjust="spacingAndGlyphs" xml:space="preserve" opacity="0.6">│ └─&gt;billing           │</text>
+<text x="0" y="135" fill="#d3d7cf" textLength="730" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-style="italic" text-decoration="underline">Labels:  (none)                                                          </text>
+<text x="730" y="135" fill="#d3d7cf" textLength="30" lengthAdjust="spacingAndGlyphs" xml:space="preserve" text-decoration="underline">   </text>
+<text x="760" y="135" fill="#d3d7cf" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve" opacity="0.6">└</text>
+<text x="770" y="135" fill="#d3d7cf" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold" opacity="0.6">n</text>
+<text x="780" y="135" fill="#d3d7cf" textLength="70" lengthAdjust="spacingAndGlyphs" xml:space="preserve" opacity="0.6">:Next  </text>
+<text x="850" y="135" fill="#d3d7cf" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold" opacity="0.6">p</text>
+<text x="860" y="135" fill="#d3d7cf" textLength="140" lengthAdjust="spacingAndGlyphs" xml:space="preserve" opacity="0.6">:Prev─+1 more┘</text>
+<text x="0" y="175" fill="#d3d7cf" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Are you free for lunch on Thursday? There is a new place by the river.                              </text>
+<text x="0" y="215" fill="#d3d7cf" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">---                                                                                                 </text>
+<text x="0" y="235" fill="#d3d7cf" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Message parts:                                                                                      </text>
+<text x="0" y="255" fill="#d3d7cf" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">- text/plain: 70 bytes                                                                              </text>
+<rect x="0" y="620" width="1000" height="20" fill="#d3d7cf"/>
+</svg>

@@ -37,6 +37,15 @@ impl ActionItem {
         }
     }
 
+    /// What `Ctrl` and `letter` do.
+    pub(crate) fn control(letter: char, label: &'static str) -> Self {
+        let key = KeyEvent::new(KeyCode::Char(letter), KeyModifiers::CONTROL);
+        Self {
+            label,
+            trigger: Trigger::Key(key),
+        }
+    }
+
     pub(crate) fn without_key(command: MenuCommand, label: &'static str) -> Self {
         Self {
             label,
@@ -48,16 +57,24 @@ impl ActionItem {
         self.trigger
     }
 
-    fn key(&self) -> Option<KeyCode> {
+    fn key(&self) -> Option<KeyEvent> {
         match self.trigger {
-            Trigger::Key(key) => Some(key.code),
+            Trigger::Key(key) => Some(key),
             Trigger::Command(_) => None,
         }
     }
 
     /// Empty if there is no key.
     pub(crate) fn key_name(&self) -> String {
-        self.key().map(|key| key.to_string()).unwrap_or_default()
+        match self.key() {
+            Some(KeyEvent {
+                code: KeyCode::Char(ch),
+                modifiers: KeyModifiers::CONTROL,
+                ..
+            }) => format!("^{}", ch.to_ascii_uppercase()),
+            Some(key) => key.code.to_string(),
+            None => String::new(),
+        }
     }
 }
 
@@ -95,12 +112,16 @@ impl ActionMenu {
 
     /// The item that `key` stands for: the selected one for Enter, and for
     /// everything else the one with that key.
-    pub(crate) fn chosen(&self, key: KeyCode) -> Option<&ActionItem> {
+    pub(crate) fn chosen(&self, key: &KeyEvent) -> Option<&ActionItem> {
         // Enter opens a message, too, and that item is the first one.
-        if key == KeyCode::Enter {
+        if key.code == KeyCode::Enter {
             return self.items.get(self.selected);
         }
-        self.items.iter().find(|item| item.key() == Some(key))
+        let is_control = |key: &KeyEvent| key.modifiers.contains(KeyModifiers::CONTROL);
+        self.items.iter().find(|item| {
+            item.key()
+                .is_some_and(|own| own.code == key.code && is_control(&own) == is_control(key))
+        })
     }
 }
 
@@ -115,7 +136,10 @@ mod tests {
             ActionItem::new(KeyCode::Char('s'), "Star"),
             ActionItem::new(KeyCode::Char('S'), "Save"),
         ]);
-        let label = |menu: &ActionMenu, key| menu.chosen(key).map(|item| item.label);
+        let label = |menu: &ActionMenu, key: KeyCode| {
+            let item = menu.chosen(&KeyEvent::from(key));
+            item.map(|item| item.label)
+        };
         assert_eq!(label(&menu, KeyCode::Enter), Some("Open"));
         assert_eq!(label(&menu, KeyCode::Char('S')), Some("Save"));
         assert_eq!(label(&menu, KeyCode::Char('x')), None);
@@ -125,5 +149,17 @@ mod tests {
         assert_eq!(menu.selected(), 0);
         menu.select(9);
         assert_eq!(menu.selected(), 2);
+    }
+
+    #[test]
+    fn a_letter_with_control_is_an_item_of_its_own() {
+        let menu = ActionMenu::new(vec![
+            ActionItem::new(KeyCode::Char('d'), "Delete"),
+            ActionItem::control('d', "Delete the thread"),
+        ]);
+        for item in menu.items() {
+            assert_eq!(menu.chosen(&item.key().unwrap()), Some(item));
+        }
+        assert_eq!(menu.items()[1].key_name(), "^D");
     }
 }

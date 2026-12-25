@@ -23,14 +23,14 @@ use crate::mailto::{Mailto, percent_decode};
 use crate::model::{
     Action, ActionType, MailboxKind, Message, MessageAttachment, MessageContent,
     MessageContentPart, MessageId, MessageStatus, SecurityInfo, ThreadIds, format_size,
-    padded_sender,
+    padded_sender, short_sender,
 };
 use crate::mouse::{CaptureMouse, Click, Clicks, ReleaseMouse, WHEEL_STEP};
 use crate::openpgp::prompt::{PassphraseQueue, PassphraseRequest, PendingPassphrase};
 use crate::scroll::Scroll;
 use crate::shell::{self, Outcome};
 use crate::signatures;
-use crate::threads::{self, ListRow, ThreadSettings};
+use crate::threads::{self, ListRow, ThreadMap, ThreadSettings};
 use crate::unsubscribe::{self, Unsubscribe};
 use anyhow::{Context, Result, anyhow};
 use crossterm::{
@@ -3490,6 +3490,7 @@ impl App {
                 return self.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
             }
             Click::Nothing | Click::MessageText => {}
+            Click::InThread(index) => self.open_message_at(index),
             Click::Message(index) => {
                 self.leave_search_field()?;
                 if self.mailbox.selected == Some(index) {
@@ -3921,6 +3922,36 @@ impl App {
             add(KeyCode::Char('O'), "Open in the web interface");
         }
         add(KeyCode::Char('|'), "Pipe to a command...");
+        let thread = self.shown_thread();
+        if self.threads.enabled && thread.len() > 1 {
+            let is_scheduled = |index: &usize| {
+                let id = self.mailbox.messages[*index].id;
+                self.scheduled_actions
+                    .iter()
+                    .any(|action| action.message_id == id)
+            };
+            let is_unread =
+                |index: &usize| self.mailbox.messages[*index].status == MessageStatus::New;
+            let archive = match self.current_mailbox {
+                MailboxKind::Archive => "Move the thread back to the Inbox",
+                _ => "Archive the thread",
+            };
+            let delete = match self.current_mailbox {
+                MailboxKind::Trash => "Move the thread back to the Inbox",
+                _ => "Delete the thread",
+            };
+            let undo = if thread.iter().any(is_scheduled) {
+                "Take back what is scheduled for the thread"
+            } else if thread.iter().any(is_unread) {
+                "Mark the thread as read"
+            } else {
+                "Mark the thread as unread"
+            };
+            items.push(ActionItem::control('y', archive));
+            items.push(ActionItem::control('d', delete));
+            items.push(ActionItem::control('u', undo));
+        }
+        let mut add = |key: KeyCode, label| items.push(ActionItem::new(key, label));
         if !self.scheduled_actions.is_empty() {
             add(KeyCode::Char('$'), "Commit everything scheduled");
         }
@@ -3995,11 +4026,11 @@ impl App {
             self.request_quit();
             return Ok(());
         }
-        if is_modified_char(&key) {
-            return Ok(());
-        }
         // A key does what it says in the menu before it does anything else.
-        if let Some(item) = menu.chosen(key.code) {
+        let is_control = key.modifiers == KeyModifiers::CONTROL;
+        if (is_control || !is_modified_char(&key))
+            && let Some(item) = menu.chosen(&key)
+        {
             let trigger = item.trigger();
             self.action_menu = None;
             match trigger {
@@ -4010,6 +4041,9 @@ impl App {
                 }
                 Trigger::Command(MenuCommand::SaveMessage) => self.ask_where_to_save_message(),
             }
+            return Ok(());
+        }
+        if is_modified_char(&key) {
             return Ok(());
         }
         match key.code {
@@ -5352,12 +5386,6 @@ impl App {
         if self.message_beside(view, -1).is_some() {
             entries.push("k:Prev");
         }
-        if self.message_in_thread(view.message_index, 1).is_some() {
-            entries.push("n:NextInThread");
-        }
-        if self.message_in_thread(view.message_index, -1).is_some() {
-            entries.push("p:PrevInThread");
-        }
 
         if !entries.is_empty() {
             text.push_str(" — ");
@@ -5678,6 +5706,9 @@ impl App {
             self.select_adjacent_thread(forward);
             return Ok(());
         }
+        if self.handle_thread_action(&key)? {
+            return Ok(());
+        }
         if is_modified_char(&key) {
             return Ok(());
         }
@@ -5727,6 +5758,9 @@ impl App {
 
         if let Some(forward) = thread_direction(&key) {
             return self.open_adjacent_thread(forward);
+        }
+        if self.handle_thread_action(&key)? {
+            return Ok(());
         }
 
         if is_modified_char(&key) {
@@ -8525,6 +8559,169 @@ impl App {
         true
     }
 
+    /// Everything in the thread of the open or selected message, as far as the
+    /// list shows it: folded messages count, those that are no match of a
+    /// search do not.
+    fn shown_thread(&self) -> Vec<usize> {
+        let index = match &self.message_view {
+            Some(view) => Some(view.message_index),
+            None => self.real_selected_index(),
+        };
+        let Some(index) = index.filter(|index| {
+            let message = self.mailbox.messages.get(*index);
+            message.is_some_and(|message| !message.is_placeholder())
+        }) else {
+            return Vec::new();
+        };
+        let row = self.row_of(index);
+        let (Some(rows), Some(row)) = (&self.mailbox.rows, row) else {
+            return vec![index];
+        };
+        let thread = rows[row].thread;
+        rows.iter()
+            .filter(|row| row.thread == thread)
+            .flat_map(|row| std::iter::once(row.index).chain(row.folded.iter().copied()))
+            .collect()
+    }
+
+    /// The keys that do to a whole thread what the same letter does to a
+    /// message.  Answers whether `key` is one of them.
+    fn handle_thread_action(&mut self, key: &KeyEvent) -> Result<bool> {
+        let KeyCode::Char(letter @ ('d' | 'u' | 'y')) = key.code else {
+            return Ok(false);
+        };
+        if key.modifiers != KeyModifiers::CONTROL {
+            return Ok(false);
+        }
+        let thread = self.shown_thread();
+        if !self.threads.enabled {
+            self.report(THREADS_ARE_OFF.to_string());
+        } else if thread.is_empty() {
+            self.report("Message is still loading.".to_string());
+        } else {
+            match letter {
+                'd' => self.schedule_thread(&thread, MailboxKind::Trash)?,
+                'y' => self.schedule_thread(&thread, MailboxKind::Archive)?,
+                _ => self.toggle_thread_unread(&thread),
+            }
+        }
+        Ok(true)
+    }
+
+    /// Schedule all of `thread` to go to `target`, or back to the inbox if that
+    /// is where it is, and move on to the next thread.
+    fn schedule_thread(&mut self, thread: &[usize], target: MailboxKind) -> Result<()> {
+        let is_there = self.current_mailbox == target;
+        for &index in thread {
+            let message = &self.mailbox.messages[index];
+            let (id, current) = (message.id, message.status);
+            let (action_type, status) = match target {
+                _ if is_there && current == MessageStatus::New => {
+                    (ActionType::MoveToInboxUnread, MessageStatus::PendingInbox)
+                }
+                // It is on its way already, read or not.
+                _ if is_there && current == MessageStatus::PendingInbox => continue,
+                _ if is_there => (ActionType::MoveToInboxRead, MessageStatus::PendingInbox),
+                MailboxKind::Archive => (ActionType::Archive, MessageStatus::Archived),
+                _ => (ActionType::Delete, MessageStatus::Deleted),
+            };
+            if self.schedule_action(action_type, id, current) != ScheduleOutcome::AlreadyScheduled {
+                self.mailbox.messages[index].status = status;
+            }
+        }
+        self.sync_message_view_state();
+
+        let what = match target {
+            _ if is_there => "moved to the inbox",
+            MailboxKind::Archive => "archived",
+            _ => "deleted",
+        };
+        let status = match thread.len() {
+            1 => format!("1 message will be {what}. $ commits."),
+            count => format!("{count} messages will be {what}. $ commits."),
+        };
+        self.mailbox.status_line = Some(status.clone());
+
+        let row = match &self.message_view {
+            Some(view) => self.row_of_view(view),
+            None => self.mailbox.selected,
+        };
+        let next = row.and_then(|row| self.adjacent_thread(row, true));
+        if let Some(next) = next {
+            self.mailbox.selected = Some(next);
+        }
+        if let Some(view) = self.message_view.as_mut() {
+            // Reading it any longer does not change what is going to happen.
+            view.read_at = None;
+            view.info_line = Some(status);
+            if next.is_some() {
+                self.open_selected_message()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Take back what is scheduled for `thread`.  If nothing is, mark all of
+    /// it as read or, if it is, as unread.
+    fn toggle_thread_unread(&mut self, thread: &[usize]) {
+        let mut taken_back = 0;
+        for &index in thread {
+            let id = self.mailbox.messages[index].id;
+            let position = self
+                .scheduled_actions
+                .iter()
+                .position(|action| action.message_id == id);
+            if let Some(position) = position {
+                let action = self.scheduled_actions.remove(position);
+                self.mailbox.messages[index].status =
+                    action.original_status.unwrap_or(MessageStatus::Read);
+                taken_back += 1;
+            }
+        }
+        let status = if taken_back > 0 {
+            "Took back what was scheduled for the thread."
+        } else {
+            let has = |app: &Self, status| {
+                let mut messages = thread.iter().map(|&index| &app.mailbox.messages[index]);
+                messages.any(|message| message.status == status)
+            };
+            let (from, to, action_type, status) = if has(self, MessageStatus::New) {
+                (
+                    MessageStatus::New,
+                    MessageStatus::Read,
+                    ActionType::MarkAsRead,
+                    "Marked the thread as read.",
+                )
+            } else {
+                (
+                    MessageStatus::Read,
+                    MessageStatus::New,
+                    ActionType::MarkAsUnread,
+                    "Marked the thread as unread.",
+                )
+            };
+            if let Some(view) = self.message_view.as_mut() {
+                view.read_at = None;
+            }
+            for &index in thread {
+                let message = &mut self.mailbox.messages[index];
+                if message.status == from {
+                    message.status = to;
+                    let id = message.id;
+                    self.change_flag(Action::new(action_type, id));
+                    if self.mailbox.status_line.is_some() {
+                        // It says what went wrong.
+                        self.sync_message_view_state();
+                        return;
+                    }
+                }
+            }
+            status
+        };
+        self.sync_message_view_state();
+        self.report(status.to_string());
+    }
+
     /// Open the message after the one just scheduled for `action_type`, the way the
     /// cursor moves on in the list.  Behind the last one there is nowhere to
     /// go, so that one stays and says what is going to happen to it.
@@ -8970,20 +9167,44 @@ impl App {
         Ok(())
     }
 
+    /// Open a message by its place in the mailbox, whether or not the list
+    /// shows it.
+    fn open_message_at(&mut self, index: usize) {
+        let Some(message) = self.mailbox.messages.get(index).cloned() else {
+            return;
+        };
+        if let Some(row) = self.row_of(index) {
+            self.mailbox.selected = Some(row);
+        }
+        self.begin_message_load(message, MessageLoadPurpose::View, None);
+    }
+
+    /// What is around the open message in its thread, in `max_rows` or less.
+    pub(crate) fn thread_map(&self, max_rows: usize) -> Option<ThreadMap> {
+        let index = self.message_view.as_ref()?.message_index;
+        ThreadMap::new(self.thread_of(index), index, max_rows)
+    }
+
+    /// Who wrote a message, in short, and whether it is unread.
+    pub(crate) fn map_entry(&self, index: usize) -> (String, bool) {
+        self.mailbox
+            .messages
+            .get(index)
+            .map(|message| {
+                let unread = message.status == MessageStatus::New;
+                (short_sender(&message.sender), unread)
+            })
+            .unwrap_or_default()
+    }
+
     /// Open the message `offset` further on in the thread of the open one,
     /// whether or not the list shows threads, or that message.
     fn open_in_thread(&mut self, offset: isize) {
         let Some(view) = self.message_view.as_ref() else {
             return;
         };
-        let next = self
-            .message_in_thread(view.message_index, offset)
-            .and_then(|index| Some((index, self.mailbox.messages.get(index)?.clone())));
-        if let Some((index, message)) = next {
-            if let Some(row) = self.row_of(index) {
-                self.mailbox.selected = Some(row);
-            }
-            self.begin_message_load(message, MessageLoadPurpose::View, None);
+        if let Some(index) = self.message_in_thread(view.message_index, offset) {
+            self.open_message_at(index);
         } else if let Some(view) = self.message_view.as_mut() {
             view.info_line = Some(if offset > 0 {
                 "This is the last message in the thread.".to_string()
@@ -11640,6 +11861,10 @@ mod tests {
                 KeyModifiers::ALT | KeyModifiers::SHIFT,
             ] {
                 for ch in "sSyYuUcCaAfFdD#!$+=-/.jJkKgG ".chars() {
+                    // These are for the whole thread.
+                    if modifiers == KeyModifiers::CONTROL && "duy".contains(ch) {
+                        continue;
+                    }
                     app.handle_key(KeyEvent::new(KeyCode::Char(ch), modifiers))
                         .unwrap();
                 }
@@ -15444,5 +15669,118 @@ mod tests {
         press(&mut app, KeyCode::Char('q'));
         press(&mut app, KeyCode::Esc);
         assert_eq!(rows_shown(&app), [2, 5, 1, 3, 4]);
+    }
+
+    fn statuses(app: &App) -> Vec<MessageStatus> {
+        let messages = app.mailbox.messages.iter();
+        messages.map(|message| message.status).collect()
+    }
+
+    #[test]
+    fn a_thread_is_deleted_and_taken_back_as_a_whole() {
+        use MessageStatus::{Archived, Deleted, New, Read};
+        let mut app = threaded_app();
+        app.mailbox.messages[2].status = New;
+        select_id(&mut app, 5);
+        press(&mut app, KeyCode::Up);
+        ctrl(&mut app, 'y');
+        assert_eq!(app.selected_message_id(), Some(5), "on to the next thread");
+        // From anywhere in the thread, folded or not.
+        select_id(&mut app, 3);
+        ctrl(&mut app, 'd');
+        assert_eq!(statuses(&app), [Deleted, Archived, Deleted, Read, Deleted]);
+        assert_eq!(app.scheduled_actions.len(), 4);
+        press(&mut app, KeyCode::Char('v'));
+        ctrl(&mut app, 'u');
+        assert_eq!(statuses(&app), [Read, Archived, New, Read, Read]);
+        assert_eq!(app.scheduled_actions.len(), 1);
+
+        ctrl(&mut app, 'd');
+        press(&mut app, KeyCode::Char('$'));
+        assert_eq!(rows_shown(&app), [5]);
+    }
+
+    #[test]
+    fn a_thread_is_marked_as_read_or_unread() {
+        use MessageStatus::{New, Read};
+        let mut app = threaded_app();
+        app.mailbox.messages[2].status = New;
+        select_id(&mut app, 4);
+        ctrl(&mut app, 'u');
+        assert_eq!(statuses(&app), [Read; 5]);
+        ctrl(&mut app, 'u');
+        assert_eq!(statuses(&app), [New, Read, New, Read, New]);
+        assert!(app.scheduled_actions.is_empty());
+    }
+
+    #[test]
+    fn deleting_the_thread_in_the_viewer_opens_the_next_one() {
+        let mut app = threaded_app();
+        view(&mut app, 5);
+        ctrl(&mut app, 'd');
+        assert_eq!(loading_id(&app), Some(1));
+        assert_eq!(app.scheduled_actions.len(), 1);
+
+        app.message_loader = None;
+        view(&mut app, 3);
+        ctrl(&mut app, 'd');
+        assert_eq!(loading_id(&app), None);
+        assert_eq!(app.scheduled_actions.len(), 4);
+        let info = app.message_view.as_ref().unwrap().info_line.as_deref();
+        assert_eq!(info, Some("3 messages will be deleted. $ commits."));
+    }
+
+    #[test]
+    fn thread_actions_leave_alone_what_is_not_shown() {
+        let mut app = threaded_app();
+        press(&mut app, KeyCode::Char('t'));
+        ctrl(&mut app, 'd');
+        assert!(app.scheduled_actions.is_empty());
+        assert_eq!(app.mailbox.status_line.as_deref(), Some(THREADS_ARE_OFF));
+        press(&mut app, KeyCode::Char('t'));
+
+        app.mailbox.messages[4].subject = "lunch".to_string();
+        press(&mut app, KeyCode::Char('/'));
+        for ch in "lunch".chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        press(&mut app, KeyCode::Enter);
+        ctrl(&mut app, 'd');
+        let scheduled: Vec<_> = app.scheduled_actions.iter().map(|a| a.message_id).collect();
+        assert_eq!(scheduled, [4]);
+    }
+
+    #[test]
+    fn a_thread_in_the_trash_is_moved_back() {
+        let mut app = threaded_app();
+        app.accounts[0].current_mailbox = MailboxKind::Trash;
+        app.mailbox.messages[2].status = MessageStatus::New;
+        select_id(&mut app, 1);
+        for _ in 0..2 {
+            ctrl(&mut app, 'd');
+            let actions: Vec<_> = app
+                .scheduled_actions
+                .iter()
+                .map(|a| a.action_type)
+                .collect();
+            assert_eq!(
+                actions,
+                [
+                    ActionType::MoveToInboxRead,
+                    ActionType::MoveToInboxUnread,
+                    ActionType::MoveToInboxRead
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn the_menu_offers_what_can_be_done_with_the_thread() {
+        let mut app = threaded_app();
+        select_id(&mut app, 3);
+        press(&mut app, KeyCode::Char('.'));
+        ctrl(&mut app, 'd');
+        assert!(app.action_menu().is_none());
+        assert_eq!(app.scheduled_actions.len(), 3);
     }
 }

@@ -379,11 +379,20 @@ that started a thread is not in the mailbox, the answers to it are still kept
 together, starting with `┌─>`. What answers what is taken from the `References`
 and `In-Reply-To` headers, never guessed from the subject.
 
+An open message that is part of a thread shows a small map of it next to the
+headers: what the message answers, the answers to it, and the other answers next
+to it. Unread ones stand out. `+3 more` in the frame says how many messages are
+left out: at the top those before the open one, at the bottom those after it. Click a message to open it. The map is left out if the window is too small.
+
 `t` switches between threads and messages in the order they arrived. `v` folds
 the selected thread into its first message, or unfolds it, and `V` does so with
 all threads. `[+4]` says that four more messages are folded into the row.
-Whatever you do with a folded thread applies to its first message only. Opening
-it unfolds it.
+Opening a folded thread unfolds it.
+
+`Ctrl+Y` archives and `Ctrl+D` deletes the whole thread, once you commit with
+`$`. `Ctrl+U` takes that back or, if nothing is scheduled, marks the thread as
+read or unread. In a search, only the matches are affected. All other keys apply
+to a single message, which is the first one in a folded thread.
 
 These are the defaults in `~/.config/elma/config.toml`:
 
@@ -488,6 +497,7 @@ shows everything as it is.
 - While a message is open, `j` / `k` jump to the next/previous message and `u` toggles raw HTML.
 - `n` / `p` in an open message go to the next/previous message of its thread, also if the list does not show threads or, in a search, that message.
 - `Ctrl+N` / `Ctrl+P` go to the next/previous thread, in the list and in an open message.
+- `Ctrl+Y` archives the whole [thread](#threads), `Ctrl+D` deletes it, and `Ctrl+U` takes that back or marks it as read or unread.
 - `t` shows threads or messages as they arrived, `v` folds the selected [thread](#threads), and `V` all of them.
   `d`, `y`, `!`, `m` and `$` work as in the list: scheduling an action opens the next message.
 - `h` in an open message shows all of its headers.

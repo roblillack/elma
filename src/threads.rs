@@ -46,6 +46,8 @@ pub(crate) struct ListRow {
     pub(crate) index: usize,
     /// Counts the threads in the list.
     pub(crate) thread: usize,
+    /// The message above it in the thread, by its place in the mailbox.
+    pub(crate) parent: Option<usize>,
     /// The branch that leads to the message.
     pub(crate) tree: String,
     /// Whether the subject is that of the row above, in the same thread.
@@ -94,6 +96,7 @@ pub(crate) fn arrange(messages: &[Message], shown: &[usize], order: ThreadOrder)
 
     // From here on, a message is its position in `shown`.
     let mut children: Vec<Vec<usize>> = vec![Vec::new(); shown.len()];
+    let mut parents: Vec<Option<usize>> = Vec::with_capacity(shown.len());
     let mut threads: Vec<Thread> = Vec::new();
     let mut thread_of_top: HashMap<usize, usize> = HashMap::new();
     for (position, &node) in own.iter().enumerate() {
@@ -108,6 +111,7 @@ pub(crate) fn arrange(messages: &[Message], shown: &[usize], order: ThreadOrder)
             threads.len() - 1
         });
         threads[thread].last = position;
+        parents.push(parent.map(|parent| shown[parent]));
         match parent {
             Some(parent) => children[parent].push(position),
             None => threads[thread].tops.push(position),
@@ -137,6 +141,7 @@ pub(crate) fn arrange(messages: &[Message], shown: &[usize], order: ThreadOrder)
             rows.push(ListRow {
                 index,
                 thread,
+                parent: parents[position],
                 tree,
                 same_subject: above.is_some_and(|above| above.eq_ignore_ascii_case(subject)),
                 folded: Vec::new(),
@@ -178,6 +183,104 @@ struct Thread {
     /// The messages that answer none of the others.
     tops: Vec<usize>,
     last: usize,
+}
+
+/// The open message with what is around it in its thread.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ThreadMap {
+    /// Where in the thread the message is, counting from one.
+    pub(crate) place: usize,
+    pub(crate) count: usize,
+    pub(crate) rows: Vec<MapRow>,
+    /// How many messages before the open one are left out, and how many after.
+    pub(crate) more_before: usize,
+    pub(crate) more_after: usize,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct MapRow {
+    pub(crate) tree: String,
+    /// The message, by its place in the mailbox.
+    pub(crate) index: usize,
+    /// Whether it is the open one.
+    pub(crate) open: bool,
+}
+
+impl ThreadMap {
+    /// The map for the message `index` in its `thread`, in `max_rows` or less.
+    /// There is none for a message on its own, or without room for another.
+    pub(crate) fn new(thread: &[ListRow], index: usize, max_rows: usize) -> Option<Self> {
+        let place = thread.iter().position(|row| row.index == index)?;
+        let count = thread.len();
+        if count < 2 || max_rows < 2 {
+            return None;
+        }
+        let mut shown: Vec<usize> = if count <= max_rows {
+            (0..count).collect()
+        } else {
+            let mut nearest = nearest(thread, place);
+            nearest.truncate(max_rows);
+            nearest
+        };
+        shown.sort_unstable();
+
+        // What all of them are indented by says nothing here, and neither does
+        // the branch to a message that has the others below it.
+        let depth = |place: usize| thread[place].tree.chars().count() / 2;
+        let top = shown.iter().map(|&place| depth(place)).min().unwrap_or(0);
+        let is_alone = shown.iter().filter(|&&place| depth(place) == top).count() == 1;
+        let indent = if is_alone { top } else { top.saturating_sub(1) } * 2;
+        let rows = shown
+            .iter()
+            .map(|&at| MapRow {
+                tree: if is_alone && depth(at) == top {
+                    String::new()
+                } else {
+                    thread[at].tree.chars().skip(indent).collect()
+                },
+                index: thread[at].index,
+                open: at == place,
+            })
+            .collect();
+        Some(Self {
+            place: place + 1,
+            count,
+            rows,
+            more_before: place - shown.iter().filter(|&&at| at < place).count(),
+            more_after: count - place - shown.iter().filter(|&&at| at >= place).count(),
+        })
+    }
+}
+
+/// The places in `thread` of a message and those right around it: what it
+/// answers, the answers to it and the other answers next to it, starting with
+/// what matters most.
+fn nearest(thread: &[ListRow], place: usize) -> Vec<usize> {
+    let row = &thread[place];
+    let parent_of = |row: &ListRow| {
+        let parent = row.parent?;
+        thread.iter().position(|row| row.index == parent)
+    };
+    let parent = parent_of(row);
+    let grandparent = parent.and_then(|parent| parent_of(&thread[parent]));
+    let mut children = (0..thread.len()).filter(|&at| thread[at].parent == Some(row.index));
+    let is_sibling = |at: &usize| thread[*at].parent == row.parent;
+    let mut after = (place + 1..thread.len()).filter(is_sibling);
+    let mut before = (0..place).rev().filter(is_sibling);
+
+    let mut found = vec![place];
+    found.extend(parent);
+    let mut grandparent = grandparent;
+    loop {
+        let round = [children.next(), after.next(), before.next()];
+        if round.iter().all(Option::is_none) {
+            break;
+        }
+        found.extend(round.into_iter().flatten());
+        found.extend(grandparent.take());
+    }
+    found.extend(grandparent);
+    found
 }
 
 /// `siblings` with their branches, the last one first.
@@ -417,6 +520,90 @@ mod tests {
         let rows = arrange(&messages, &[0, 1, 2, 3, 4], ThreadOrder::Latest);
         let same: Vec<bool> = rows.iter().map(|row| row.same_subject).collect();
         assert_eq!(same, [false, true, false, true, false]);
+    }
+
+    /// The map for `id`, a line for each row.
+    fn map(messages: &[Message], id: &str, max_rows: usize) -> Vec<String> {
+        let shown: Vec<usize> = (0..messages.len()).collect();
+        let rows = arrange(messages, &shown, ThreadOrder::Latest);
+        let name = |index: usize| messages[index].thread.id.clone().unwrap();
+        let index = shown.iter().position(|&index| name(index) == id).unwrap();
+        let thread = rows
+            .chunk_by(|a, b| a.thread == b.thread)
+            .find(|thread| thread.iter().any(|row| row.index == index))
+            .unwrap();
+        let Some(map) = ThreadMap::new(thread, index, max_rows) else {
+            return Vec::new();
+        };
+        let mut lines: Vec<String> = map
+            .rows
+            .iter()
+            .map(|row| {
+                let name = name(row.index);
+                let name = if row.open { format!("[{name}]") } else { name };
+                format!("{}{name}", row.tree)
+            })
+            .collect();
+        assert!(lines.len() <= max_rows);
+        lines.push(format!("+{} +{}", map.more_before, map.more_after));
+        lines
+    }
+
+    #[test]
+    fn the_map_shows_what_is_around_a_message() {
+        let messages = [
+            message("a", &[], "A"),
+            message("b", &["a"], "A"),
+            message("c", &["b"], "A"),
+            message("d1", &["c"], "A"),
+            message("d2", &["c"], "A"),
+            message("d3", &["c"], "A"),
+            message("e1", &["d2"], "A"),
+            message("e2", &["d2"], "A"),
+            message("f", &["e1"], "A"),
+        ];
+        // All of it, if there is room.
+        assert_eq!(map(&messages, "d2", 9).len(), 10);
+        assert_eq!(map(&messages, "d2", 9)[9], "+0 +0");
+        assert_eq!(
+            map(&messages, "d2", 7),
+            [
+                "b",
+                "└─>c",
+                "  ├─>d1",
+                "  ├─>[d2]",
+                "  │ ├─>e1",
+                "  │ └─>e2",
+                "  └─>d3",
+                "+1 +1"
+            ]
+        );
+        assert_eq!(
+            map(&messages, "d2", 5),
+            ["c", "├─>d1", "├─>[d2]", "│ ├─>e1", "└─>d3", "+2 +2"]
+        );
+        assert_eq!(
+            map(&messages, "d2", 3),
+            ["c", "├─>[d2]", "│ ├─>e1", "+3 +3"]
+        );
+        assert_eq!(map(&messages, "d2", 2), ["c", "├─>[d2]", "+3 +4"]);
+        assert!(map(&messages, "d2", 1).is_empty());
+        assert_eq!(map(&messages, "a", 2), ["[a]", "└─>b", "+0 +7"]);
+        assert_eq!(map(&messages, "f", 3), ["d2", "├─>e1", "│ └─>[f]", "+4 +2"]);
+    }
+
+    #[test]
+    fn the_map_does_without_the_first_message() {
+        let messages = [
+            message("x", &["gone"], "A"),
+            message("y", &["gone"], "A"),
+            message("z", &["gone"], "A"),
+            message("alone", &[], "B"),
+        ];
+        assert_eq!(map(&messages, "y", 3), ["┌─>x", "├─>[y]", "└─>z", "+0 +0"]);
+        assert_eq!(map(&messages, "y", 2), ["├─>[y]", "└─>z", "+1 +0"]);
+        assert!(map(&messages, "alone", 9).is_empty());
+        assert_eq!(map(&messages[..2], "y", 2), ["┌─>x", "└─>[y]", "+0 +0"]);
     }
 
     #[test]
