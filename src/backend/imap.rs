@@ -2442,8 +2442,10 @@ impl ImapInner {
         let (summaries, exists) = self.fetch_summaries(session, &command).await?;
 
         let mailbox = *self.current_mailbox.lock().await;
-        let mut confirmed = Vec::with_capacity(summaries.len());
         let mut state = self.state.lock().await;
+        // All of them before any is put on the list: one that is not what it
+        // was speaks against the others as well.
+        let mut same = Vec::with_capacity(summaries.len());
         for summary in summaries {
             let (Some(uid), Some(flags)) = (summary.uid, summary.flags) else {
                 continue;
@@ -2451,14 +2453,18 @@ impl ImapInner {
             let Some(mut message) = state.unconfirmed.remove(&uid) else {
                 continue;
             };
-            if !message.is_same(&summary)? {
-                continue;
+            if message.is_same(&summary)? {
+                message.flags = flags;
+                let stored = message.into_stored(mailbox, uid, summary.seq);
+                same.push((stored, summary.labels));
             }
-            message.flags = flags;
-            let stored = message.into_stored(mailbox, uid, summary.seq);
+        }
+        let mut confirmed = Vec::with_capacity(same.len());
+        for (stored, labels) in same {
+            let uid = stored.uid;
             confirmed.push(stored.message.id);
             state.insert(stored);
-            if let Some(labels) = summary.labels {
+            if let Some(labels) = labels {
                 state.update_labels(uid, labels);
             }
         }
@@ -7808,6 +7814,32 @@ mod tests {
         }
     }
 
+    /// Put the messages `uids` in the cache, the way they were at first.
+    fn fill_cache(
+        server: &FakeServer,
+        folder: &std::path::Path,
+        uids: impl IntoIterator<Item = u32>,
+    ) {
+        let cache = Cache::new(folder.to_path_buf(), true, ContentLimit::Nothing);
+        let account = cache.account("rob", &["imap", "127.0.0.1", &server.port.to_string()]);
+        account.begin_folder("INBOX", 1, server.account().highest_mod_seq);
+        let messages = uids.into_iter().map(|uid| {
+            let message = CachedMessage {
+                sent: 1_767_261_600,
+                sender: "Ada <ada@example.com>".to_string(),
+                recipients: Vec::new(),
+                subject: format!("Subject {uid}"),
+                size: 100,
+                has_attachments: false,
+                thread: thread_of(uid),
+                arrived: Some(1_767_261_600),
+                flags: Flags::default(),
+            };
+            (uid, message)
+        });
+        account.add_messages("INBOX", 1, &messages.collect::<Vec<_>>());
+    }
+
     /// Quitting before all of a mailbox is loaded leaves holes in the cache once
     /// there is new mail.
     #[test]
@@ -7816,31 +7848,8 @@ mod tests {
             let folder = tempfile::tempdir().unwrap();
             let server = cached_account(1..=1500, mod_seq);
             // As if it had been left at various points.
-            {
-                let cache = Cache::new(folder.path().to_path_buf(), true, ContentLimit::Nothing);
-                let account =
-                    cache.account("rob", &["imap", "127.0.0.1", &server.port.to_string()]);
-                account.begin_folder("INBOX", 1, mod_seq);
-                let messages: Vec<_> = [1..=50, 700..=900, 1200..=1390]
-                    .into_iter()
-                    .flatten()
-                    .map(|uid| {
-                        let message = CachedMessage {
-                            sent: 1_767_261_600,
-                            sender: "Ada <ada@example.com>".to_string(),
-                            recipients: Vec::new(),
-                            subject: format!("Subject {uid}"),
-                            size: 100,
-                            has_attachments: false,
-                            thread: thread_of(uid),
-                            arrived: Some(1_767_261_600),
-                            flags: Flags::default(),
-                        };
-                        (uid, message)
-                    })
-                    .collect();
-                account.add_messages("INBOX", 1, &messages);
-            }
+            let known = [1..=50, 700..=900, 1200..=1390].into_iter().flatten();
+            fill_cache(&server, folder.path(), known);
             server.account().mark(20, true);
             server.account().mark(60, true);
             server.account().mark(1300, true);
@@ -8039,6 +8048,39 @@ mod tests {
                 assert!(!server.account().commands.is_empty(), "{reason}");
             }
         }
+    }
+
+    /// The messages that were confirmed before the server was found out are not
+    /// to be trusted, either, and must not be missing from the list.
+    #[test]
+    fn a_server_found_out_halfway_through_leaves_nothing_behind() {
+        let folder = tempfile::tempdir().unwrap();
+        let server = cached_account(1..=1300, None);
+        fill_cache(&server, folder.path(), 1..=1300);
+        // Too far down to be among what is confirmed at first.
+        server
+            .account()
+            .arrivals
+            .insert(200, "02-Jan-2026 10:00:00 +0000");
+
+        let (backend, snapshot, events) =
+            open_with_cache(&server, folder.path(), ContentLimit::Nothing);
+        assert_eq!(snapshot.messages.len(), 1000);
+        wait_for_backfill(&server, &backend);
+        let mut all = snapshot;
+        let mut trouble = Vec::new();
+        for event in events.try_iter() {
+            match event {
+                BackendEvent::NewMessage(message) => all.messages.push(message),
+                BackendEvent::CacheTrouble(message) => trouble.push(message),
+                other => panic!("{other:?}"),
+            }
+        }
+        all.messages.sort_by_key(|message| message.seq);
+        assert_eq!(listed(&server, &all), ((1..=1300).collect(), vec![]));
+        assert_eq!(trouble.len(), 1, "{trouble:?}");
+        // All of them came from the server.
+        assert_eq!(server.account().take_fetched().0, ["1:300"]);
     }
 
     /// Once the server has said that a message is there, it need not be asked
