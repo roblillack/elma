@@ -1247,6 +1247,33 @@ fn the_map_goes_beyond_the_open_folder() {
 }
 
 #[test]
+fn the_map_can_be_turned_off() {
+    use crate::threads::ThreadSettings;
+
+    let accounts = vec![account("Personal", FixtureBackend::with_whole_threads())];
+    let mut app = TestApp::new(WIDTH, HEIGHT, accounts);
+    app.click("├─>");
+    app.click("├─>");
+    assert_on_screen(&app, "Thread 2/7");
+
+    app.app.set_threads(ThreadSettings {
+        map: false,
+        ..ThreadSettings::default()
+    });
+    for width in [WIDTH, 150] {
+        app.resize(width, HEIGHT);
+        assert!(!app.buffer_lines().concat().contains("Thread 2/7"));
+    }
+
+    // The keys still go through all of the thread.
+    app.char('n');
+    assert_on_screen(&app, "From:    rob@example.com");
+    assert_on_screen(&app, "not listed in Inbox");
+    app.char('p');
+    assert_on_screen(&app, "From:    anna@example.com");
+}
+
+#[test]
 fn the_map_is_as_high_as_wrapped_headers() {
     use crate::model::{EncryptionState, SecurityInfo};
 

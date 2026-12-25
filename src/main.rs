@@ -1307,6 +1307,9 @@ struct Config {
     thread_order: Option<ThreadOrder>,
     /// Whether threads start out folded.  No, unless told otherwise.
     fold_threads: Option<bool>,
+    /// Whether an open message shows a map of its thread.  Yes, unless told
+    /// otherwise.
+    thread_map: Option<bool>,
     /// OpenPGP: see [`PgpConfig`].
     pgp: Option<PgpConfig>,
     /// Mailing lists -- addresses, or `@domain` for every list at a host --
@@ -1323,6 +1326,7 @@ impl Config {
             enabled: self.threads.unwrap_or(default.enabled),
             order: self.thread_order.unwrap_or(default.order),
             folded: self.fold_threads.unwrap_or(default.folded),
+            map: self.thread_map.unwrap_or(default.map),
         }
     }
 }
@@ -1516,15 +1520,20 @@ mod tests {
     fn threads_can_be_configured() {
         let settings = parse_config("").unwrap().thread_settings();
         assert_eq!(settings, ThreadSettings::default());
-        let source = "threads = false\nthread_order = \"first\"\nfold_threads = true";
+        let source = "threads = false\nthread_order = \"first\"\n\
+                      fold_threads = true\nthread_map = false";
         assert_eq!(
             parse_config(source).unwrap().thread_settings(),
             ThreadSettings {
                 enabled: false,
                 order: ThreadOrder::First,
                 folded: true,
+                map: false,
             }
         );
+        // The list and the map are independent of each other.
+        let settings = parse_config("threads = false").unwrap().thread_settings();
+        assert!(!settings.enabled && settings.map);
         assert!(parse_config("thread_order = \"sideways\"").is_err());
     }
 

@@ -9321,7 +9321,11 @@ impl App {
     }
 
     /// What is around the open message in its thread, in `max_rows` or less.
+    /// `None` as well if the user does not want to see it.
     pub(crate) fn thread_map(&self, max_rows: usize) -> Option<ThreadMap> {
+        if !self.threads.map {
+            return None;
+        }
         let open = self.message_view.as_ref()?.message_id;
         self.open_thread.whole.map(open, max_rows)
     }

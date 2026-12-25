@@ -19,7 +19,7 @@ pub enum ThreadOrder {
     First,
 }
 
-/// How the message list deals with threads.
+/// How threads are shown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ThreadSettings {
     /// Whether the list shows threads, rather than messages as they arrived.
@@ -27,6 +27,9 @@ pub struct ThreadSettings {
     pub order: ThreadOrder,
     /// Whether threads start out folded.
     pub folded: bool,
+    /// Whether an open message shows a map of its thread, which does not depend
+    /// on what the list shows.
+    pub map: bool,
 }
 
 impl Default for ThreadSettings {
@@ -35,6 +38,7 @@ impl Default for ThreadSettings {
             enabled: true,
             order: ThreadOrder::default(),
             folded: false,
+            map: true,
         }
     }
 }

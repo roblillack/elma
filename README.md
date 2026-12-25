@@ -447,7 +447,11 @@ threads = true             # false: messages in the order they arrived
 thread_order = "latest"    # an answer moves its thread to the end of the list;
                            # "first" leaves it where it started
 fold_threads = false       # true: threads start out folded
+thread_map = true          # false: no map of the thread in an open message
 ```
+
+`threads` is only about the message list. The map, and `n` / `p` in an open
+message, work without it, and those keys also work without the map.
 
 ### Acting on messages
 
