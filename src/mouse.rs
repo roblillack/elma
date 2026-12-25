@@ -28,6 +28,8 @@ pub(crate) enum Click {
     Action(usize),
     /// A row of the folder picker.
     Folder(usize),
+    /// A row of the links in a message.
+    Link(usize),
     /// The folder to save attachments to.
     SaveFolder,
     /// A row of the attachments to save.

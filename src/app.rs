@@ -18,6 +18,7 @@ use crate::command_history::{CommandHistory, Recall};
 use crate::compose_body::{Body, Quoted, Signature};
 use crate::contacts::{self, AddressBook, Contact};
 use crate::help::{HelpScreen, HelpTopic};
+use crate::links::{Link, LinkPicker, Links};
 use crate::mailto::{Mailto, percent_decode};
 use crate::model::{
     Action, ActionType, MailboxKind, Message, MessageAttachment, MessageContent,
@@ -634,6 +635,7 @@ pub struct App {
     message_prompt: Option<MessagePrompt>,
     /// The commands messages were piped to.
     command_history: CommandHistory,
+    link_picker: Option<LinkPicker>,
     /// The file a message is being saved to, once it is there.
     saving_message: Option<Receiver<Result<PathBuf, String>>>,
     piped_message: Option<PipedMessage>,
@@ -936,6 +938,18 @@ struct MailboxState {
 }
 
 impl MessageViewState {
+    /// Everything in the text that leads somewhere.
+    fn links(&self) -> Vec<Link> {
+        let mut links = Links::default();
+        for section in self.body.iter().filter(|section| !section.is_calendar) {
+            match &section.document {
+                Some(document) => links.add_document(document),
+                None => links.add_text(&section.source),
+            }
+        }
+        links.into_vec()
+    }
+
     /// Scroll by `delta` lines, no further than to the end of the message.
     fn scroll_by(&mut self, delta: i16) {
         self.scroll = self
@@ -3108,6 +3122,7 @@ impl App {
             save_attachment: None,
             message_prompt: None,
             command_history: CommandHistory::default(),
+            link_picker: None,
             saving_message: None,
             piped_message: None,
             browser_page: None,
@@ -3291,6 +3306,10 @@ impl App {
             return Ok(());
         }
 
+        if self.link_picker.is_some() {
+            return self.handle_link_picker_key(key);
+        }
+
         if self.piped_message.is_some() {
             self.handle_piped_message_key(key);
             return Ok(());
@@ -3448,6 +3467,15 @@ impl App {
                     return self.handle_folder_picker_key(enter);
                 }
             }
+            Click::Link(index) => {
+                if let Some(picker) = self.link_picker.as_mut() {
+                    // Not opened right away: its address is yet to be seen.
+                    if picker.selected() == index {
+                        return self.handle_link_picker_key(enter);
+                    }
+                    picker.select(index);
+                }
+            }
             Click::SaveFolder => {
                 if let Some(dialog) = self.save_attachment.as_mut() {
                     dialog.focus = SaveAttachmentFocus::Folder;
@@ -3510,6 +3538,8 @@ impl App {
             help.scroll.by(rows);
         } else if let Some(piped) = self.piped_message.as_mut() {
             piped.scroll.by(rows);
+        } else if let Some(picker) = self.link_picker.as_mut() {
+            picker.move_by(rows.signum());
         } else if let Some(menu) = self.action_menu.as_mut() {
             let next = menu.selected().saturating_add_signed(rows.signum());
             menu.select(next);
@@ -3840,6 +3870,9 @@ impl App {
         }
 
         if let Some(view) = view {
+            if !view.links().is_empty() {
+                add(KeyCode::Char('L'), "Open a link...");
+            }
             if !view.content.attachments.is_empty() {
                 add(KeyCode::Char('S'), "Save or open attachments...");
             }
@@ -5557,6 +5590,11 @@ impl App {
 
         if matches!(key.code, KeyCode::Char('U')) {
             self.request_unsubscribe();
+            return Ok(());
+        }
+
+        if matches!(key.code, KeyCode::Char('L')) {
+            self.open_link_picker();
             return Ok(());
         }
 
@@ -7554,6 +7592,63 @@ impl App {
             has_remote_content: is_remote_allowed,
         });
         self.report("Opening the browser...".to_string());
+    }
+
+    fn open_link_picker(&mut self) {
+        let Some(view) = self.message_view.as_ref() else {
+            return;
+        };
+        self.link_picker = LinkPicker::new(view.links());
+        if self.link_picker.is_none() {
+            self.report("There are no links in this message".to_string());
+        }
+    }
+
+    pub(crate) fn link_picker(&self) -> Option<&LinkPicker> {
+        self.link_picker.as_ref()
+    }
+
+    fn handle_link_picker_key(&mut self, key: KeyEvent) -> Result<()> {
+        let Some(picker) = self.link_picker.as_mut() else {
+            return Ok(());
+        };
+        if key.code == KeyCode::Char('q') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.link_picker = None;
+            self.request_quit();
+            return Ok(());
+        }
+        if is_modified_char(&key) {
+            return Ok(());
+        }
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => picker.move_by(-1),
+            KeyCode::Down | KeyCode::Char('j') => picker.move_by(1),
+            KeyCode::PageUp => picker.move_by(-PICKER_PAGE),
+            KeyCode::PageDown => picker.move_by(PICKER_PAGE),
+            KeyCode::Home => picker.select(0),
+            KeyCode::End => picker.select(usize::MAX),
+            KeyCode::Esc | KeyCode::Char('q' | 'L') => self.link_picker = None,
+            KeyCode::Enter => {
+                let url = picker.selected_link().url.clone();
+                self.link_picker = None;
+                return self.open_link(url.as_str());
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Open a page in the browser, or write to an address.
+    fn open_link(&mut self, url: &str) -> Result<()> {
+        if let Some(mail) = Mailto::parse(url) {
+            return self.compose_message(mail, Vec::new());
+        }
+        let status = match (self.opener)(OsStr::new(url)) {
+            Ok(()) => format!("Opened {url}"),
+            Err(err) => format!("Cannot open {url}: {err}"),
+        };
+        self.report(status);
+        Ok(())
     }
 
     /// Copy the text of the open message to the clipboard.
@@ -9768,6 +9863,7 @@ mod tests {
             save_attachment: None,
             message_prompt: None,
             command_history: CommandHistory::default(),
+            link_picker: None,
             saving_message: None,
             piped_message: None,
             browser_page: None,
@@ -12406,6 +12502,50 @@ mod tests {
                 long.trim_end()
             )
         );
+    }
+
+    #[test]
+    fn a_link_is_opened_once_its_address_was_shown() {
+        let mut app = test_app(vec![make_message(1, MessageStatus::Read)]);
+        let opened = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let log = std::rc::Rc::clone(&opened);
+        app.set_opener(Box::new(move |target| {
+            log.borrow_mut().push(target.to_string_lossy().into_owned());
+            Ok(())
+        }));
+        let show = |app: &mut App, text: &str| {
+            let content = MessageContent {
+                parts: vec![part("text/plain", text)],
+                ..Default::default()
+            };
+            app.show_loaded_message(1, content);
+            press(app, KeyCode::Char('L'));
+        };
+
+        show(&mut app, "nothing here");
+        assert!(app.link_picker.is_none());
+        let view = app.message_view.as_ref().unwrap();
+        assert_eq!(
+            view.info_line.as_deref(),
+            Some("There are no links in this message")
+        );
+
+        let text = "https://a.example/ https://b.example/ mailto:ann@example.com?subject=Hi";
+        show(&mut app, text);
+        press(&mut app, KeyCode::Down);
+        assert!(opened.borrow().is_empty());
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(*opened.borrow(), ["https://b.example/"]);
+        assert!(app.link_picker.is_none());
+
+        // An address is written to right here.
+        press(&mut app, KeyCode::Char('L'));
+        press(&mut app, KeyCode::End);
+        press(&mut app, KeyCode::Enter);
+        let compose = app.compose.as_ref().expect("a new message");
+        assert_eq!(compose.to.value, "ann@example.com");
+        assert_eq!(compose.subject.value, "Hi");
+        assert_eq!(opened.borrow().len(), 1);
     }
 
     /// All that is lost on the way are the line breaks nobody asked for.

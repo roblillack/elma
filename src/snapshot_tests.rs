@@ -534,6 +534,44 @@ fn pipe_message_to_a_command() {
     assert_on_screen(&app, "100");
 }
 
+/// `L` lists the links.  The address says what the text may not.
+#[test]
+fn link_picker() {
+    let html = format!(
+        "<p><a href='https://www.example.com/'>Our website</a>, \
+         <a href='https://example.com.login.evil.example/reset?token={}'>https://example.com/reset</a>, \
+         <a href='mailto:ann@example.com'>Ann</a>, <a href='https://example.org/'><img></a></p>",
+        "0123456789".repeat(8)
+    );
+    let mut app = message_view();
+    app.app_mut().show_loaded_message(
+        1,
+        MessageContent {
+            parts: vec![MessageContentPart {
+                content_type: "text/html".to_string(),
+                content: html.into_bytes(),
+                superseded: false,
+            }],
+            ..Default::default()
+        },
+    );
+    app.char('L');
+    assert_on_screen(&app, "▶ Our website");
+    // Two spaces, as the text is in the message behind the popup as well.
+    app.click("  https://example.com/reset");
+    assert_svg("link_picker", &mut app);
+
+    app.click("▶ https://example.com/reset");
+    assert_on_screen(&app, "Opened https://example.com.login.evil.example/");
+
+    // The address stays in view, even where there is hardly any room.
+    app.char('L');
+    app.key(KeyCode::Down);
+    app.resize(40, 8);
+    assert_on_screen(&app, "│ https://example.com.login.evil");
+    app.resize(12, 3);
+}
+
 /// An invitation comes before the text of the message, with its time on the
 /// clock of the user.
 #[test]
