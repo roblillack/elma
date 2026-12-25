@@ -3,6 +3,7 @@ mod action_menu;
 mod app;
 mod backend;
 mod browser_page;
+mod cache;
 mod calendar;
 mod clipboard;
 mod clock;
@@ -41,6 +42,7 @@ use crate::backend::{
     unavailable::UnavailableBackend,
     web::WebAddress,
 };
+use crate::cache::{Cache, ContentLimit};
 use crate::compose_body::Signature;
 use crate::mouse::{Click, Clicks};
 use crate::terminal::{Screen, ThemePreference};
@@ -161,7 +163,12 @@ fn main() -> Result<()> {
     let configured = if demo_mode {
         None
     } else {
-        accounts_from_config(config)?
+        let cache = open_cache(
+            config.as_ref().and_then(|config| config.cache.as_ref()),
+            paths::cache_dir(),
+        )
+        .with_context(|| format!("invalid cache settings in {config_file}"))?;
+        accounts_from_config(config, cache.as_ref())?
     };
     // The demo mailbox has nobody in it worth remembering, and is to leave no
     // traces.
@@ -542,7 +549,7 @@ impl std::fmt::Display for ConfigFile {
 /// there is no other is that an error.
 ///
 /// `None` if there is no account at all.
-fn accounts_from_config(config: Option<Config>) -> Result<Option<Accounts>> {
+fn accounts_from_config(config: Option<Config>, cache: Option<&Cache>) -> Result<Option<Accounts>> {
     let Some(config) = config else {
         return Ok(None);
     };
@@ -554,7 +561,7 @@ fn accounts_from_config(config: Option<Config>) -> Result<Option<Accounts>> {
     for (idx, entry) in config.accounts.into_iter().flatten().enumerate() {
         let label = account_label(&entry, idx);
         let signature_files = (entry.signature.clone(), entry.signature_text.clone());
-        match build_account_from_config(entry, idx) {
+        match build_account_from_config(entry, idx, cache) {
             Ok(mut account) => {
                 let (signature, text) = signature_files;
                 // Mail can be sent without one.
@@ -646,7 +653,46 @@ fn build_signature(
     }
 }
 
-fn build_account_from_config(mut config: AccountConfig, index: usize) -> Result<AccountDescriptor> {
+/// The cache in `folder` the way it is configured, if there is to be one.
+fn open_cache(config: Option<&CacheConfig>, folder: Option<PathBuf>) -> Result<Option<Cache>> {
+    let headers = config.and_then(|config| config.headers).unwrap_or(true);
+    let content = match config.and_then(|config| config.content.as_ref()) {
+        None | Some(CachedContent::All(false)) => ContentLimit::Nothing,
+        Some(CachedContent::All(true)) => ContentLimit::Everything,
+        Some(CachedContent::UpTo(size)) => ContentLimit::Bytes(parse_size(size)?),
+    };
+    // Which messages are still there is known from the headers.
+    if !headers && content != ContentLimit::Nothing {
+        return Err(anyhow!("content cannot be kept without headers"));
+    }
+    Ok(folder.map(|folder| Cache::new(folder, headers, content)))
+}
+
+/// A number of bytes, such as `500 MB`.
+fn parse_size(size: &str) -> Result<u64> {
+    let size = size.trim();
+    let digits = size.find(|c: char| !c.is_ascii_digit());
+    let (number, unit) = size.split_at(digits.unwrap_or(size.len()));
+    let factor = match unit.trim().to_ascii_uppercase().as_str() {
+        "KB" => Some(1_000),
+        "MB" => Some(1_000_000),
+        "GB" => Some(1_000_000_000),
+        _ => None,
+    };
+    number
+        .parse::<u64>()
+        .ok()
+        .filter(|number| *number > 0)
+        .zip(factor)
+        .and_then(|(number, factor)| number.checked_mul(factor))
+        .ok_or_else(|| anyhow!("{size:?} is not a size like \"500 MB\" or \"2 GB\""))
+}
+
+fn build_account_from_config(
+    mut config: AccountConfig,
+    index: usize,
+    cache: Option<&Cache>,
+) -> Result<AccountDescriptor> {
     let backend_name = config.backend.to_ascii_lowercase();
     match backend_name.as_str() {
         "gmail" => {
@@ -666,14 +712,20 @@ fn build_account_from_config(mut config: AccountConfig, index: usize) -> Result<
             if let Some(display_name) = &config.display_name {
                 backend = backend.with_display_name(display_name);
             }
+            if let Some(cache) = cache {
+                backend = backend.with_cache(cache);
+            }
             let name = config.name.unwrap_or(username);
             Ok(AccountDescriptor::new(name, Arc::new(backend)))
         }
         "imap" => {
             let imap = imap_setup_from_config(&mut config, index)?;
             let name = config.name.unwrap_or_else(|| imap.email.clone());
-            let backend = ImapBackend::new(imap)
+            let mut backend = ImapBackend::new(imap)
                 .with_context(|| format!("failed to initialize IMAP backend for {name}"))?;
+            if let Some(cache) = cache {
+                backend = backend.with_cache(cache);
+            }
             Ok(AccountDescriptor::new(name, Arc::new(backend)))
         }
         "demo" => {
@@ -692,8 +744,11 @@ fn build_account_from_config(mut config: AccountConfig, index: usize) -> Result<
                 username,
                 config: jmap,
             } = jmap_setup_from_config(&mut config, index)?;
-            let backend = JmapBackend::new(jmap)
+            let mut backend = JmapBackend::new(jmap)
                 .with_context(|| format!("failed to initialize JMAP backend for {username}"))?;
+            if let Some(cache) = cache {
+                backend = backend.with_cache(cache);
+            }
             let name = config.name.unwrap_or(username);
             Ok(AccountDescriptor::new(name, Arc::new(backend)))
         }
@@ -1287,6 +1342,25 @@ fn expand_home(path: &str) -> PathBuf {
     }
 }
 
+/// What to keep of the mail on the servers.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CacheConfig {
+    /// Whether to keep what the message list shows.  Yes, unless told
+    /// otherwise.
+    headers: Option<bool>,
+    /// How much of the messages themselves to keep.  Nothing, unless told
+    /// otherwise.
+    content: Option<CachedContent>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged, expecting = "expected true, false or a size like \"500 MB\"")]
+enum CachedContent {
+    All(bool),
+    UpTo(String),
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
@@ -1312,6 +1386,8 @@ struct Config {
     thread_map: Option<bool>,
     /// OpenPGP: see [`PgpConfig`].
     pgp: Option<PgpConfig>,
+    /// See [`CacheConfig`].
+    cache: Option<CacheConfig>,
     /// Mailing lists -- addresses, or `@domain` for every list at a host --
     /// that mail goes to as plain text alone, without the HTML alternative.
     plain_text_lists: Option<Vec<String>>,
@@ -1538,6 +1614,37 @@ mod tests {
     }
 
     #[test]
+    fn the_cache_can_be_configured() {
+        let folder = tempfile::tempdir().unwrap();
+        let open = |source: &str| {
+            let config = parse_config(source)?;
+            let cache = open_cache(config.cache.as_ref(), Some(folder.path().join("cache")))?;
+            let account = cache.expect("a cache").account("rob", &[]);
+            Ok::<_, anyhow::Error>((account.keeps_headers(), account.keeps_content()))
+        };
+        assert_eq!(open("").unwrap(), (true, false));
+        assert_eq!(open("[cache]").unwrap(), (true, false));
+        assert_eq!(open("[cache]\nheaders = false").unwrap(), (false, false));
+        assert_eq!(open("[cache]\ncontent = false").unwrap(), (true, false));
+        assert_eq!(open("[cache]\ncontent = true").unwrap(), (true, true));
+        assert_eq!(open("[cache]\ncontent = \"5 MB\"").unwrap(), (true, true));
+
+        for wrong in [
+            "content = \"lots\"",
+            "content = \"0 MB\"",
+            "content = \"500\"",
+            "content = 500",
+            "headers = false\ncontent = true",
+            "size = 5",
+        ] {
+            assert!(open(&format!("[cache]\n{wrong}")).is_err(), "{wrong}");
+        }
+        assert_eq!(parse_size("500 MB").unwrap(), 500_000_000);
+        assert_eq!(parse_size("2gb").unwrap(), 2_000_000_000);
+        assert!(parse_size("99999999999999 GB").is_err());
+    }
+
+    #[test]
     fn a_missing_signature_is_a_problem_but_keeps_the_account() {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("signature.html");
@@ -1546,7 +1653,7 @@ mod tests {
                 "[[accounts]]\nbackend = \"demo\"\nsignature = {:?}",
                 path.to_str().unwrap()
             );
-            accounts_from_config(Some(parse_config(&config).unwrap()))
+            accounts_from_config(Some(parse_config(&config).unwrap()), None)
                 .unwrap()
                 .unwrap()
         };
@@ -1591,7 +1698,7 @@ mod tests {
                 let path = folder.path().join(file);
                 config.push_str(&format!("{name} = {:?}\n", path.to_str().unwrap()));
             }
-            let accounts = accounts_from_config(Some(parse_config(&config).unwrap()));
+            let accounts = accounts_from_config(Some(parse_config(&config).unwrap()), None);
             let mut accounts = accounts.unwrap().unwrap();
             (accounts.accounts.remove(0).signature, accounts.problems)
         };
@@ -1628,7 +1735,7 @@ mod tests {
 
     #[test]
     fn a_display_name_is_for_accounts_that_do_not_have_one_on_the_server() {
-        let build = |source: &str| build_account_from_config(account(source), 0).map(|_| ());
+        let build = |source: &str| build_account_from_config(account(source), 0, None).map(|_| ());
         build(
             r#"
             [[accounts]]
@@ -1780,7 +1887,7 @@ mod tests {
 
     fn accounts(toml_source: &str) -> Result<Accounts> {
         let config: Config = toml::from_str(toml_source).expect("configuration should parse");
-        accounts_from_config(Some(config)).map(|accounts| accounts.expect("a configuration"))
+        accounts_from_config(Some(config), None).map(|accounts| accounts.expect("a configuration"))
     }
 
     #[test]
@@ -1823,10 +1930,10 @@ mod tests {
     /// Which is what brings up the welcome screen.
     #[test]
     fn a_configuration_does_not_have_to_have_an_account() {
-        assert!(accounts_from_config(None).unwrap().is_none());
+        assert!(accounts_from_config(None, None).unwrap().is_none());
         for source in ["", "theme = \"dark\"", "accounts = []"] {
             let config = toml::from_str(source).expect("configuration should parse");
-            let accounts = accounts_from_config(Some(config)).unwrap();
+            let accounts = accounts_from_config(Some(config), None).unwrap();
             assert!(accounts.is_none(), "{source}");
         }
     }

@@ -31,6 +31,17 @@ pub(crate) fn state_file(name: &str) -> Option<PathBuf> {
     Some(in_use(state.join("elma").join(name), old))
 }
 
+/// What Elma can load again: the folder for the cache.
+pub(crate) fn cache_dir() -> Option<PathBuf> {
+    let folders = choose_base_strategy().ok()?;
+    let cache = folders.cache_dir().join("elma");
+    // Where that is the folder for state as well, the two are kept apart.
+    Some(match folders.state_dir() {
+        Some(_) => cache,
+        None => cache.join("cache"),
+    })
+}
+
 /// The `new` file, unless there is only the `old` one.
 fn in_use(new: PathBuf, old: PathBuf) -> PathBuf {
     if old.exists() && !new.exists() {

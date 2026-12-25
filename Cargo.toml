@@ -100,9 +100,11 @@ zeroize = "1"
 # ShellExecute rather than `cmd /C start`, which cuts a URL short at its first
 # `&`.
 open = "5"
-# The folders for configuration and state: the XDG base directories, on macOS as
+# The folders for configuration, state and the cache: the XDG base directories, on macOS as
 # well, and the known folders on Windows.
 etcetera = "0.11"
+# What the cache keeps the headers in: a transactional store, in pure Rust.
+redb = "5"
 
 # Only for `poll(2)` on stdin, which is what puts a timeout on the terminal's
 # answer to the background-colour query. See src/terminal.rs.

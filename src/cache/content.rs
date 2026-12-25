@@ -1,0 +1,309 @@
+//! The messages themselves, each in a file of its own.
+//!
+//! Every file begins with a checksum over its place and its content, so one
+//! that was cut off, damaged or moved is as good as none.  Files are put in
+//! place whole and never changed, so any number of Elmas can share them.
+
+use std::{
+    fs,
+    io::{self, Write},
+    path::{Path, PathBuf},
+    sync::Mutex,
+    time::SystemTime,
+};
+
+/// The length of a checksum.
+const CHECKSUM: usize = 32;
+
+pub(super) struct ContentStore {
+    folder: PathBuf,
+    /// How many bytes the files may take up, if there is a limit.
+    limit: Option<u64>,
+    /// How many they do take up, once they have been counted.
+    used: Mutex<Option<u64>>,
+}
+
+impl ContentStore {
+    pub(super) fn new(folder: PathBuf, limit: Option<u64>) -> Self {
+        Self {
+            folder,
+            limit,
+            used: Mutex::new(None),
+        }
+    }
+
+    fn path(&self, parts: &[&str]) -> PathBuf {
+        debug_assert!(
+            parts.iter().all(|part| !part.is_empty()
+                && !part.starts_with('.')
+                && !part.contains(['/', '\\']))
+        );
+        self.folder.join(parts.iter().collect::<PathBuf>())
+    }
+
+    pub(super) fn get(&self, parts: &[&str]) -> io::Result<Option<Vec<u8>>> {
+        let path = self.path(parts);
+        let mut content = match fs::read(&path) {
+            Ok(content) => content,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        if content.len() < CHECKSUM || content[..CHECKSUM] != checksum(parts, &content[CHECKSUM..])
+        {
+            let _ = fs::remove_file(&path);
+            return Ok(None);
+        }
+        if self.limit.is_some() {
+            // What was read last is the last to go.
+            let _ = fs::File::options()
+                .write(true)
+                .open(&path)
+                .and_then(|file| file.set_modified(SystemTime::now()));
+        }
+        content.drain(..CHECKSUM);
+        Ok(Some(content))
+    }
+
+    pub(super) fn put(&self, parts: &[&str], content: &[u8]) -> io::Result<()> {
+        let size = (CHECKSUM + content.len()) as u64;
+        // Everything else would have to go for it.
+        if self.limit.is_some_and(|limit| size > limit) {
+            return Ok(());
+        }
+        let path = self.path(parts);
+        let folder = path.parent().unwrap_or(&self.folder);
+        crate::private_file::create_folder(folder).map_err(io::Error::other)?;
+        // Private from the start: that is how tempfile creates one.
+        let mut file = tempfile::Builder::new().prefix(".").tempfile_in(folder)?;
+        file.write_all(&checksum(parts, content))?;
+        file.write_all(content)?;
+        file.persist(&path).map_err(|err| err.error)?;
+
+        let Some(limit) = self.limit else {
+            return Ok(());
+        };
+        let mut used = self.used.lock().unwrap_or_else(|err| err.into_inner());
+        let total = match *used {
+            Some(used) => used + size,
+            None => files(&self.folder).iter().map(|file| file.size).sum(),
+        };
+        *used = Some(total);
+        if total > limit {
+            *used = Some(self.shrink(limit));
+        }
+        Ok(())
+    }
+
+    /// Delete as much as is over the limit.
+    pub(super) fn enforce_limit(&self) {
+        if let Some(limit) = self.limit {
+            let mut used = self.used.lock().unwrap_or_else(|err| err.into_inner());
+            *used = Some(self.shrink(limit));
+        }
+    }
+
+    /// Delete what was not read for the longest time.  Returns what is left.
+    fn shrink(&self, limit: u64) -> u64 {
+        let mut files = files(&self.folder);
+        let mut total: u64 = files.iter().map(|file| file.size).sum();
+        if total <= limit {
+            return total;
+        }
+        // Some more than needed, so that not every message has to do this.
+        let target = limit - limit / 10;
+        files.sort_by_key(|file| file.read);
+        for file in files {
+            if total <= target {
+                break;
+            }
+            if fs::remove_file(&file.path).is_ok() {
+                total -= file.size;
+                // Works for as long as there is nothing in them.
+                let mut folder = file.path.parent();
+                while let Some(empty) = folder
+                    && empty != self.folder
+                    && fs::remove_dir(empty).is_ok()
+                {
+                    folder = empty.parent();
+                }
+            }
+        }
+        total
+    }
+
+    pub(super) fn remove(&self, parts: &[&str]) -> io::Result<()> {
+        self.delete(&self.path(parts))
+    }
+
+    pub(super) fn retain(&self, parts: &[&str], keep: impl Fn(&str) -> bool) -> io::Result<()> {
+        let entries = match fs::read_dir(self.path(parts)) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(err),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            // One that begins with a dot is being written.
+            if !name
+                .to_str()
+                .is_some_and(|name| name.starts_with('.') || keep(name))
+            {
+                self.delete(&entry.path())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn delete(&self, path: &Path) -> io::Result<()> {
+        // Counted again when the next message comes in.
+        *self.used.lock().unwrap_or_else(|err| err.into_inner()) = None;
+        let deleted = if path.is_dir() {
+            fs::remove_dir_all(path)
+        } else {
+            fs::remove_file(path)
+        };
+        match deleted {
+            Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err),
+            _ => Ok(()),
+        }
+    }
+}
+
+fn checksum(parts: &[&str], content: &[u8]) -> [u8; CHECKSUM] {
+    let mut context = ring::digest::Context::new(&ring::digest::SHA256);
+    context.update(parts.join("/").as_bytes());
+    context.update(b"\0");
+    context.update(content);
+    let mut checksum = [0; CHECKSUM];
+    checksum.copy_from_slice(context.finish().as_ref());
+    checksum
+}
+
+struct StoredFile {
+    path: PathBuf,
+    size: u64,
+    read: SystemTime,
+}
+
+/// Every file in `folder`, those that are left from an Elma that was killed
+/// included.
+fn files(folder: &Path) -> Vec<StoredFile> {
+    let mut found = Vec::new();
+    let mut folders = vec![folder.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+            let Ok(metadata) = entry.metadata() else {
+                continue;
+            };
+            if metadata.is_dir() {
+                folders.push(entry.path());
+            } else {
+                found.push(StoredFile {
+                    path: entry.path(),
+                    size: metadata.len(),
+                    read: metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+                });
+            }
+        }
+    }
+    found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn store(limit: Option<u64>) -> (tempfile::TempDir, ContentStore) {
+        let folder = tempfile::tempdir().unwrap();
+        let store = ContentStore::new(folder.path().join("content"), limit);
+        (folder, store)
+    }
+
+    #[test]
+    fn what_goes_in_comes_out_unless_it_was_tampered_with() {
+        let (_folder, store) = store(None);
+        assert_eq!(store.get(&["a", "1"]).unwrap(), None);
+        store.put(&["a", "1"], b"one").unwrap();
+        store.put(&["a", "2"], b"").unwrap();
+        assert_eq!(store.get(&["a", "1"]).unwrap().unwrap(), b"one");
+        assert_eq!(store.get(&["a", "2"]).unwrap().unwrap(), b"");
+
+        let one = store.path(&["a", "1"]);
+        // The content of another message.
+        fs::copy(store.path(&["a", "2"]), &one).unwrap();
+        assert_eq!(store.get(&["a", "1"]).unwrap(), None);
+        assert!(!one.exists());
+        store.put(&["a", "1"], b"one").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&one)
+            .unwrap()
+            .set_len(34)
+            .unwrap();
+        assert_eq!(store.get(&["a", "1"]).unwrap(), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nobody_else_can_read_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_folder, store) = store(None);
+        store.put(&["a", "1"], b"one").unwrap();
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&store.path(&["a", "1"])), 0o600);
+        assert_eq!(mode(&store.folder), 0o700);
+    }
+
+    #[test]
+    fn the_limit_holds_and_what_was_read_last_stays() {
+        let size = (CHECKSUM + 100) as u64;
+        let (_folder, store) = store(Some(size * 10));
+        let names: Vec<String> = (0..10).map(|n| n.to_string()).collect();
+        for (age, name) in names.iter().enumerate() {
+            store.put(&["a", name], &[b'x'; 100]).unwrap();
+            let file = fs::File::options()
+                .write(true)
+                .open(store.path(&["a", name]))
+                .unwrap();
+            let written = SystemTime::now() - Duration::from_secs(1000 - age as u64);
+            file.set_modified(written).unwrap();
+        }
+        // The oldest is read once more.
+        assert!(store.get(&["a", "0"]).unwrap().is_some());
+        store.put(&["b", "new"], &[b'x'; 100]).unwrap();
+        let left: u64 = files(&store.folder).iter().map(|file| file.size).sum();
+        assert_eq!(left, size * 9);
+        assert!(store.get(&["a", "0"]).unwrap().is_some());
+        assert!(store.get(&["a", "1"]).unwrap().is_none());
+        assert!(store.get(&["a", "2"]).unwrap().is_none());
+        assert!(store.get(&["a", "3"]).unwrap().is_some());
+        assert!(store.get(&["b", "new"]).unwrap().is_some());
+
+        // Too large to be worth it.
+        store.put(&["a", "huge"], &[b'x'; 5000]).unwrap();
+        assert!(store.get(&["a", "huge"]).unwrap().is_none());
+        assert!(store.get(&["a", "3"]).unwrap().is_some());
+
+        let lower = ContentStore::new(store.folder.clone(), Some(size));
+        lower.enforce_limit();
+        assert!(files(&store.folder).len() <= 1);
+    }
+
+    #[test]
+    fn what_is_gone_from_the_server_is_deleted() {
+        let (_folder, store) = store(None);
+        for path in [["a", "1"], ["a", "2"], ["b", "1"]] {
+            store.put(&path, b"x").unwrap();
+        }
+        store.retain(&["a"], |name| name == "2").unwrap();
+        assert!(store.get(&["a", "1"]).unwrap().is_none());
+        assert!(store.get(&["a", "2"]).unwrap().is_some());
+        store.remove(&["a"]).unwrap();
+        store.remove(&["never", "there"]).unwrap();
+        store.retain(&["neither"], |_| false).unwrap();
+        assert!(store.get(&["a", "2"]).unwrap().is_none());
+        assert!(store.get(&["b", "1"]).unwrap().is_some());
+    }
+}

@@ -32,6 +32,8 @@ mod app;
 mod backend;
 #[path = "../../src/browser_page.rs"]
 mod browser_page;
+#[path = "../../src/cache/mod.rs"]
+mod cache;
 #[path = "../../src/calendar.rs"]
 mod calendar;
 #[path = "../../src/clipboard.rs"]

@@ -1,4 +1,5 @@
 use crate::clock;
+use serde::{Deserialize, Serialize};
 use std::{fmt, sync::Mutex};
 use time::{Month, OffsetDateTime};
 
@@ -141,7 +142,7 @@ pub struct Message {
 
 /// Where a message belongs in a thread, by `Message-ID` without the angle
 /// brackets.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadIds {
     /// The message itself.
     pub id: Option<String>,
