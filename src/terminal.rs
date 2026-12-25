@@ -10,7 +10,7 @@
 //! answers that one, which is what makes it safe to stop reading.
 //!
 //! Two fallbacks stand behind the query, and the configuration stands in front
-//! of it: `theme = "dark"` or `"light"` in `~/.elmarc` skips the handshake
+//! of it: `theme = "dark"` or `"light"` in the configuration skips the handshake
 //! entirely.  So does anything that asks for no colour at all -- `--no-color`,
 //! `NO_COLOR`, `theme = "mono"` -- since what the background is does not matter
 //! to a client that is not going to paint anything over it.

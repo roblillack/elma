@@ -97,7 +97,12 @@ fn welcome_screen() {
     let clicks = Clicks::default();
     let draw = |width, height, palette| {
         draw_once(width, height, |frame| {
-            ui::render_welcome(frame, "/home/ada/.elmarc", palette, &clicks);
+            ui::render_welcome(
+                frame,
+                "/home/ada/.config/elma/config.toml",
+                palette,
+                &clicks,
+            );
         })
     };
     for theme in TerminalTheme::ALL {
@@ -120,7 +125,11 @@ fn welcome_screen() {
         .map(|row| row.iter().map(|cell| cell.symbol()).collect())
         .collect();
     let screen = rows.join("\n");
-    for needle in ["/home/ada/.elmarc", "backend = \"gmail\"", "#running"] {
+    for needle in [
+        "/home/ada/.config/elma/config.toml",
+        "backend = \"gmail\"",
+        "#running",
+    ] {
         assert!(screen.contains(needle), "{needle:?} is missing:\n{screen}");
     }
     let row = rows.iter().position(|row| row.contains("q:Quit")).unwrap();
