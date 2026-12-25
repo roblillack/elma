@@ -24,6 +24,7 @@ mod signatures;
 mod terminal;
 #[cfg(test)]
 mod test_harness;
+mod threads;
 mod ui;
 mod unsubscribe;
 mod viewer;
@@ -43,6 +44,7 @@ use crate::backend::{
 use crate::compose_body::Signature;
 use crate::mouse::{Click, Clicks};
 use crate::terminal::{Screen, ThemePreference};
+use crate::threads::{ThreadOrder, ThreadSettings};
 use crate::welcome::Choice;
 use anyhow::{Context, Result, anyhow};
 use crossterm::event::{self, Event, MouseButton, MouseEventKind};
@@ -146,6 +148,11 @@ fn main() -> Result<()> {
             prompts
         });
 
+    let threads = config
+        .as_ref()
+        .map(Config::thread_settings)
+        .unwrap_or_default();
+
     let mouse = config
         .as_ref()
         .and_then(|config| config.mouse)
@@ -201,6 +208,7 @@ fn main() -> Result<()> {
     app.set_plain_text_lists(plain_text_lists);
     app.set_editor(editor);
     app.set_default_signature(default_signature);
+    app.set_threads(threads);
     app.set_mouse(mouse);
     if keeps_memory {
         app.set_address_book(contacts::AddressBook::at_default_path());
@@ -1292,6 +1300,16 @@ struct Config {
     editor: Option<String>,
     /// What it is given: `"markdown"`, which is the default, or `"html"`.
     editor_format: Option<EditorFormat>,
+    /// Whether the message list shows threads.  Yes, unless told otherwise.
+    threads: Option<bool>,
+    /// What puts a thread in its place: `"latest"`, which is the default, or
+    /// `"first"`.
+    thread_order: Option<ThreadOrder>,
+    /// Whether threads start out folded.  No, unless told otherwise.
+    fold_threads: Option<bool>,
+    /// Whether an open message shows a map of its thread.  Yes, unless told
+    /// otherwise.
+    thread_map: Option<bool>,
     /// OpenPGP: see [`PgpConfig`].
     pgp: Option<PgpConfig>,
     /// Mailing lists -- addresses, or `@domain` for every list at a host --
@@ -1299,6 +1317,18 @@ struct Config {
     plain_text_lists: Option<Vec<String>>,
     #[serde(alias = "accounts")]
     accounts: Option<Vec<AccountConfig>>,
+}
+
+impl Config {
+    fn thread_settings(&self) -> ThreadSettings {
+        let default = ThreadSettings::default();
+        ThreadSettings {
+            enabled: self.threads.unwrap_or(default.enabled),
+            order: self.thread_order.unwrap_or(default.order),
+            folded: self.fold_threads.unwrap_or(default.folded),
+            map: self.thread_map.unwrap_or(default.map),
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -1484,6 +1514,27 @@ mod tests {
         assert_eq!(config.editor_format, Some(EditorFormat::Html));
         let error = parse_config("editor_format = \"rtf\"").unwrap_err();
         assert!(error.to_string().starts_with("line 1"), "{error}");
+    }
+
+    #[test]
+    fn threads_can_be_configured() {
+        let settings = parse_config("").unwrap().thread_settings();
+        assert_eq!(settings, ThreadSettings::default());
+        let source = "threads = false\nthread_order = \"first\"\n\
+                      fold_threads = true\nthread_map = false";
+        assert_eq!(
+            parse_config(source).unwrap().thread_settings(),
+            ThreadSettings {
+                enabled: false,
+                order: ThreadOrder::First,
+                folded: true,
+                map: false,
+            }
+        );
+        // The list and the map are independent of each other.
+        let settings = parse_config("threads = false").unwrap().thread_settings();
+        assert!(!settings.enabled && settings.map);
+        assert!(parse_config("thread_order = \"sideways\"").is_err());
     }
 
     #[test]

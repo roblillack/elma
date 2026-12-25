@@ -49,6 +49,16 @@ const MESSAGE_LIST: &[HelpSection] = &[
         ],
     },
     HelpSection {
+        heading: "Threads",
+        keys: &[
+            ("Ctrl+N/Ctrl+P", "Go to the next or previous thread"),
+            ("Ctrl+Y/Ctrl+D", "Archive or delete the thread"),
+            ("Ctrl+U", "Take that back, or mark it as read or unread"),
+            ("; / :", "Unfold or fold the thread"),
+            ("t", "Show threads, or messages as they arrived"),
+        ],
+    },
+    HelpSection {
         heading: "Scheduled until you commit",
         keys: &[
             ("y", "Archive, or move back out of Archive"),
@@ -102,6 +112,10 @@ const MESSAGE_VIEW: &[HelpSection] = &[
             ("Page Up/Page Down", "Scroll by a page"),
             ("Space, Shift+Space", "Scroll by a page"),
             ("j/k", "Open the next or previous message"),
+            ("n/p", "The same, within the thread"),
+            ("Ctrl+N/Ctrl+P", "Open the next or previous thread"),
+            ("Ctrl+Y/Ctrl+D", "Archive or delete the whole thread"),
+            ("Ctrl+U", "Take that back, or mark it as read or unread"),
             ("h", "Show all headers, or just the usual ones"),
             ("u", "Show the raw HTML, or the formatted text"),
             ("S", "Save or open an attachment"),

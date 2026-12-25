@@ -1042,6 +1042,272 @@ fn messages_are_selected_and_opened_with_the_mouse() {
     assert_on_screen(&app, "Re: Invoice 2026-0342");
 }
 
+fn threaded_inbox() -> TestApp {
+    let accounts = vec![account("Personal", FixtureBackend::threaded())];
+    TestApp::new(WIDTH, HEIGHT, accounts)
+}
+
+#[test]
+fn threads_in_the_message_list() {
+    use crate::threads::ThreadSettings;
+
+    let mut app = threaded_inbox();
+    assert_svg("threads", &mut app);
+    assert_mono_svg("mono_threads", &mut app);
+
+    app.app.set_threads(ThreadSettings {
+        folded: true,
+        ..ThreadSettings::default()
+    });
+    assert_svg("threads_folded", &mut app);
+    assert_on_screen(&app, "[+4] Re: Release plan");
+
+    // A click finds the message in the row, whatever its place in the mailbox.
+    app.app.set_threads(ThreadSettings::default());
+    app.click("Lunch on Thursday?");
+    app.click("Lunch on Thursday?");
+    assert_on_screen(&app, "Subject: Lunch on Thursday?");
+}
+
+#[test]
+fn the_map_shows_the_thread_around_a_message() {
+    let mut app = threaded_inbox();
+    app.click("├─>");
+    app.click("├─>");
+    assert_on_screen(&app, "Thread 2/5");
+    assert_svg("thread_map", &mut app);
+    assert_mono_svg("mono_thread_map", &mut app);
+
+    assert_on_screen(&app, "+1 more┘");
+    let text_row = |app: &TestApp| {
+        let lines = app.buffer_lines();
+        lines.iter().position(|line| line.contains("Are you free"))
+    };
+    let with_map = text_row(&app);
+
+    app.click("mira.tomassi ");
+    assert_on_screen(&app, "Thread 1/5");
+    app.key(KeyCode::Char('q'));
+    app.click("┌─>");
+    app.click("┌─>");
+    // It is in the corner and as high as the headers, however small.
+    let lines = app.buffer_lines();
+    assert!(lines[1].contains("Thread 1/2") && lines[1].ends_with('┐'));
+    let last_header = lines.iter().position(|line| line.starts_with("Labels:"));
+    let bottom = lines.iter().position(|line| line.ends_with('┘'));
+    assert!(bottom.is_some());
+    assert_eq!(bottom, last_header);
+    app.char('q');
+    app.click("Release plan");
+    app.key(KeyCode::Enter);
+    assert_on_screen(&app, "Thread 1/5");
+    app.click("n:Next");
+    assert_on_screen(&app, "Thread 2/5");
+
+    // It only shows up where it does not cover the text.
+    app.resize(60, HEIGHT);
+    assert!(!app.buffer_lines().join("\n").contains("Thread 2/5"));
+    app.resize(WIDTH, 12);
+    assert!(!app.buffer_lines().join("\n").contains("Thread 2/5"));
+    app.resize(WIDTH, HEIGHT);
+    app.char('h');
+    app.char('q');
+    app.click("Lunch on Thursday?");
+    app.click("Lunch on Thursday?");
+    assert_on_screen(&app, "Subject: Lunch on Thursday?");
+    assert!(!app.buffer_lines().join("\n").contains("Thread "));
+    assert_eq!(text_row(&app), with_map, "the map takes no room of its own");
+}
+
+#[test]
+fn the_map_floats_in_a_wide_window() {
+    const WIDE: u16 = 110;
+    let mut app = threaded_inbox();
+    app.resize(WIDE, HEIGHT);
+    app.click("├─>");
+    app.click("├─>");
+    let map_size = |app: &TestApp| {
+        let lines = app.buffer_lines();
+        let top = lines
+            .iter()
+            .find(|line| line.contains("Thread 2/"))
+            .unwrap();
+        let left = top.chars().position(|symbol| symbol == '┌').unwrap();
+        let first = lines.iter().position(|line| line.ends_with("┐ ")).unwrap();
+        let bottom = lines.iter().position(|line| line.ends_with("┘ ")).unwrap();
+        (top.trim_end().chars().count() - left, first, bottom)
+    };
+    // The frame around all five, a row below the headers.
+    let (_, first, bottom) = map_size(&app);
+    assert_eq!((first, bottom), (8, 14));
+    assert!(app.buffer_lines()[first - 2].starts_with("Labels:"));
+    assert!(!app.buffer_lines().join("\n").contains(" more"));
+
+    assert_svg("thread_map_floating", &mut app);
+
+    // It fills what is free beside the text, up to a point.
+    for (width, map_width) in [(108, 24), (110, 26), (124, 40), (150, 40)] {
+        app.resize(width, HEIGHT);
+        assert_eq!(map_size(&app).0, map_width);
+    }
+    // With any less, it is next to the headers.
+    app.resize(107, HEIGHT);
+    assert!(app.buffer_lines()[1].contains("Thread 2/5"));
+    app.resize(WIDE, HEIGHT);
+
+    // Headers that scroll along are not covered either.
+    let view = app.app.message_view_mut().unwrap();
+    view.content.headers = (0..20)
+        .map(|number| (format!("X-Header-{number}"), "value".to_string()))
+        .collect();
+    app.char('h');
+    let below_headers = |app: &TestApp| {
+        let lines = app.buffer_lines();
+        let last = lines.iter().rposition(|line| line.starts_with("X-Header-"));
+        last.unwrap() + 1
+    };
+    assert_eq!(below_headers(&app), 21);
+    assert_eq!(map_size(&app).1, 22);
+    app.resize(WIDE, 24);
+    assert!(!app.buffer_lines().join("\n").contains("Thread 2/5"));
+    // Without room for a margin, it does without.
+    app.key(KeyCode::Down);
+    app.key(KeyCode::Down);
+    assert_eq!(below_headers(&app), 19);
+    assert_eq!(map_size(&app).1, 19);
+    app.key(KeyCode::Down);
+    assert_eq!(below_headers(&app), 18);
+    assert_eq!(map_size(&app).1, 19);
+    app.resize(WIDE, HEIGHT);
+    app.char('h');
+
+    // A long one takes what there is.
+    let mut messages = vec![app.app.message_view().unwrap().message.clone()];
+    for id in 200..240 {
+        let mut next = messages.last().unwrap().clone();
+        next.id = id;
+        next.sender = "somebody.with.a.long.name@example.com".to_string();
+        next.thread.ancestors.extend(next.thread.id.take());
+        next.thread.id = Some(id.to_string());
+        messages.push(next);
+    }
+    app.app.add_to_open_thread(messages);
+    app.draw();
+    assert_eq!(map_size(&app), (26, 8, usize::from(HEIGHT) - 2));
+    assert_on_screen(&app, "somebody");
+    assert_svg("thread_map_long", &mut app);
+
+    // Not even a line without a place to break it gets covered.
+    let view = app.app.message_view_mut().unwrap();
+    view.unformatted = true;
+    let part = &mut view.content.parts[0];
+    part.content = "x".repeat(400).into_bytes();
+    let content = view.content.clone();
+    let id = view.message_id;
+    app.app.show_loaded_message(id, content);
+    app.app.message_view_mut().unwrap().unformatted = true;
+    for width in [108, 110, 124, 150] {
+        app.resize(width, HEIGHT);
+        let lines = app.buffer_lines();
+        assert!(lines.concat().matches('x').count() >= 400, "{width}");
+        let map = lines.iter().filter(|line| line.contains('│'));
+        for line in map {
+            let before = line.split('│').next().unwrap();
+            assert!(before.ends_with(' '), "{width}: {line}");
+        }
+    }
+}
+
+#[test]
+fn the_map_goes_beyond_the_open_folder() {
+    let accounts = vec![account("Personal", FixtureBackend::with_whole_threads())];
+    let mut app = TestApp::new(WIDTH, HEIGHT, accounts);
+    app.click("├─>");
+    app.click("├─>");
+    assert_on_screen(&app, "Thread 2/7");
+    assert_svg("whole_thread_map", &mut app);
+
+    app.char('n');
+    assert_on_screen(&app, "From:    rob@example.com");
+    assert_on_screen(&app, "Thread 3/7");
+    assert_on_screen(&app, "not listed in Inbox");
+    let bar = app.buffer_lines()[0].clone();
+    assert!(!bar.contains("Star") && !bar.contains("Archive"), "{bar}");
+
+    // Nothing is done to a message that is not in the list.
+    for key in ['s', '+', 'd', 'y', 'm', '!'] {
+        app.char(key);
+        assert!(!app.buffer_lines()[0].contains("$:Commit"), "{key}");
+        assert_on_screen(&app, "not listed in Inbox");
+        assert_on_screen(&app, "Thread 3/7");
+    }
+    app.char('n');
+    assert_on_screen(&app, "Thread 4/7");
+    app.char('p');
+    assert_on_screen(&app, "Thread 3/7");
+
+    app.char('r');
+    assert_on_screen(&app, "Re: Release plan");
+    assert!(app.app.message_view().is_none());
+}
+
+#[test]
+fn the_map_can_be_turned_off() {
+    use crate::threads::ThreadSettings;
+
+    let accounts = vec![account("Personal", FixtureBackend::with_whole_threads())];
+    let mut app = TestApp::new(WIDTH, HEIGHT, accounts);
+    app.click("├─>");
+    app.click("├─>");
+    assert_on_screen(&app, "Thread 2/7");
+
+    app.app.set_threads(ThreadSettings {
+        map: false,
+        ..ThreadSettings::default()
+    });
+    for width in [WIDTH, 150] {
+        app.resize(width, HEIGHT);
+        assert!(!app.buffer_lines().concat().contains("Thread 2/7"));
+    }
+
+    // The keys still go through all of the thread.
+    app.char('n');
+    assert_on_screen(&app, "From:    rob@example.com");
+    assert_on_screen(&app, "not listed in Inbox");
+    app.char('p');
+    assert_on_screen(&app, "From:    anna@example.com");
+}
+
+#[test]
+fn the_map_is_as_high_as_wrapped_headers() {
+    use crate::model::{EncryptionState, SecurityInfo};
+
+    let mut app = threaded_inbox();
+    app.click("├─>");
+    app.click("├─>");
+    let view = app.app.message_view_mut().unwrap();
+    let reason = "none of the secret keys in the keyring is one of its recipients";
+    view.content.security = Some(SecurityInfo {
+        encryption: Some(EncryptionState::Failed(reason.to_string())),
+        signatures: Vec::new(),
+    });
+    app.draw();
+
+    // The verdict only wraps next to the map.
+    let lines = app.buffer_lines();
+    let verdict = lines.iter().position(|line| line.starts_with("OpenPGP:"));
+    let bottom = lines.iter().position(|line| line.ends_with('┘'));
+    assert_eq!(bottom, verdict.map(|row| row + 1), "{}", lines.join("\n"));
+}
+
+#[test]
+fn a_deep_thread_leaves_room_for_the_subject() {
+    let mut app = threaded_inbox();
+    app.resize(56, 12);
+    assert_on_screen(&app, "…");
+    assert_on_screen(&app, "Release");
+}
+
 #[test]
 fn a_click_beside_a_menu_closes_it() {
     let mut app = inbox();

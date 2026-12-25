@@ -12,6 +12,7 @@ Features include:
 
 - Crisp HTML email rendering,
 - Server-side search, spam handling, and draft management,
+- Threads, drawn the way Mutt does it,
 - Support for special-use mailboxes and labels, like starring and marking as important,
 - Multiple account support,
 - Attachments: an at-a-glance indicator in the message list, saving to disk, opening with the system's application, and attaching files when composing,
@@ -55,6 +56,9 @@ Supported backends are:
 - `jmap`: Connects to any JMAP-compatible server (e.g., Fastmail).
 - `demo`: A mock backend that generates fake messages for demonstration
   purposes.
+
+`gmail` and `jmap` can do more than `imap`, so use them where you can. See
+[Which backend to use](#which-backend-to-use).
 
 An account that is not configured properly is listed all the same. Opening it
 shows what is wrong; the other accounts are not affected.
@@ -121,6 +125,36 @@ The command is run by `sh` (`cmd` on Windows) each time Elma starts, before the
 interface comes up, so it can ask for a passphrase. The first line it prints is
 the credential. If it fails or prints nothing, Elma says so and does not start.
 Each is used in place of `password` or `token`; setting both is an error.
+
+### Which backend to use
+
+IMAP works with nearly every server, but it only knows folders of messages. Where
+there is something better, Elma can do more:
+
+| | `gmail` | `jmap` | `imap` |
+| --- | --- | --- | --- |
+| [Threads](#threads) in an open message | across folders | across folders | in the open folder |
+| Archive, Sent, Trash and so on | known | named by the server | named by the server, or guessed |
+| Labels | yes | the other folders a message is in | no |
+| Sending | SMTP, already set up | JMAP, nothing to set up | SMTP, to be set up |
+| Copy in Sent | kept by the server | kept by the server | uploaded separately |
+| Your name and signature | from the configuration | also from the server | from the configuration |
+| Signing in | app password | browser, token or password | password |
+| Web interface (`O`) | yes | Fastmail, others to be set up | no |
+
+So use `gmail` for Gmail, and `jmap` for Fastmail and any other server that offers
+it, such as Stalwart or Cyrus. `imap` is for everything else.
+
+The difference shows most in conversations. Your own answers are in Sent, and what
+you are done with is in the archive. Gmail and JMAP servers keep track of which
+messages belong together, so Elma can ask for all of them at once. With plain
+IMAP, it would have to search one folder after the other, which many servers are
+slow at, so there a thread ends where the folder does.
+
+For Gmail, Elma looks for the thread in _All Mail_, over a second connection that
+it opens with the first message you read. If you have turned off _Show in IMAP_
+for _All Mail_ in Gmail's label settings, threads are limited to the open folder.
+An `imap` account on a Gmail server gets the same treatment as a `gmail` one.
 
 ### IMAP accounts
 
@@ -360,6 +394,65 @@ efficiency. The main screen displays a list of emails in the selected mailbox, a
 information such as sender, subject, and date. Users can navigate through emails, open them for
 reading, and perform various actions like archiving, deleting, or starring messages.
 
+### Threads
+
+The message list puts answers below the message they answer:
+
+```
+  Lunch on Thursday?
+  Release plan
+  ├─>
+  │ ├─>
+  │ └─>Changelog (was: Release plan)
+  └─>Re: Release plan
+```
+
+The subject is left out where it is the same as in the row above. If the message
+that started a thread is not in the mailbox, the answers to it are still kept
+together, starting with `┌─>`. What answers what is taken from the `References`
+and `In-Reply-To` headers, never guessed from the subject.
+
+An open message that is part of a thread shows a small map of it next to the
+headers: what the message answers, the answers to it, and the other answers next
+to it. Unread ones stand out. `+3 more` in the frame says how many messages are
+left out: at the top those before the open one, at the bottom those after it. Click a message to open it.
+
+In a window of 108 columns or more, the map is next to the text, below the
+headers. It takes the room there is, up to 40 columns, and grows as far down as
+the thread needs. In a narrower one, it is only as high as the headers, and left
+out if there is no room next to them. It never covers any text.
+
+With a `gmail` or `jmap` account, the map and `n` / `p` also cover the messages of
+the thread that are in other folders, such as your own answers and what has been
+archived. They are looked up when you open a message and are dimmed in the map.
+Drafts, spam and what is in the trash are left out. You can read, answer and
+forward such a message, but to star, move or delete it, go to its folder. See
+[Which backend to use](#which-backend-to-use) for why `imap` accounts do not have
+this.
+
+`t` switches between threads and messages in the order they arrived. `:` folds
+the selected thread into its latest message, and `;` unfolds it. `[+4]` says
+that four more messages are folded into the row. Opening a folded thread unfolds
+it and shows its first unread message or, if all are read, the latest one.
+
+`Ctrl+Y` archives and `Ctrl+D` deletes the whole thread, once you commit with
+`$`. `Ctrl+U` takes that back or, if nothing is scheduled, marks the thread as
+read or unread. In a search, only the matches are affected. All other keys apply
+to a single message, which is the latest one in a folded thread.
+
+These are the defaults in `~/.config/elma/config.toml`:
+
+```toml
+threads = true             # false: messages in the order they arrived
+thread_order = "latest"    # an answer moves its thread to the end of the list;
+                           # "first" leaves it where it started
+fold_threads = false       # true: threads start out folded
+thread_map = true          # false: no map of the thread in an open message
+```
+
+`threads` is only about the message list. The map, and `n` / `p` in an open
+message, work without it, and those keys also work without the map.
+
 ### Acting on messages
 
 Elma differentiates between two different types of actions on messages:
@@ -387,6 +480,7 @@ Message status is indicated by a four symbol character prefix in the message lis
 1. Read/unread/scheduled action status:
    - ` `: This is a read message
    - `N`: New/unread message
+   - `n`: There are unread messages in the thread that is folded into this one
    - `D`: Scheduled for deletion
    - `A`: Scheduled for archival
    - `!`: Scheduled to move to spam
@@ -452,6 +546,10 @@ shows everything as it is.
   `PageUp`/`PageDown` move by a screenful, there and in an open message.
 - While a message is open, `j` / `k` jump to the next/previous message and `u` toggles raw HTML.
   `d`, `y`, `!`, `m` and `$` work as in the list: scheduling an action opens the next message.
+- `n` / `p` in an open message go to the next/previous message of its thread, also if the list does not show threads or, in a search, that message.
+- `Ctrl+N` / `Ctrl+P` go to the next/previous thread, in the list and in an open message.
+- `Ctrl+Y` archives the whole [thread](#threads), `Ctrl+D` deletes it, and `Ctrl+U` takes that back or marks it as read or unread.
+- `t` shows threads or messages as they arrived, `:` folds the selected [thread](#threads), and `;` unfolds it.
 - `h` in an open message shows all of its headers.
 - `L` in an open message lists its links, with the full address of the selected one. `Enter` opens it in the browser or, if it is an email address, starts a message to it.
 - `U` in an open message unsubscribes from the mailing list it came over, if its `List-Unsubscribe` header says how: with a single request (RFC 8058), by mail, or on a page in the browser. Elma asks first, naming where the request goes.

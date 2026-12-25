@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="640" viewBox="0 0 1000 640" font-family="'DejaVu Sans Mono', Menlo, Consolas, monospace" font-size="16px">
+<rect width="100%" height="100%" fill="#2e3436"/>
+<rect x="0" y="0" width="1000" height="20" fill="#d3d3d3"/>
+<text x="0" y="15" fill="#696969" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">^Q:Quit g:GoToMailbox G:Accounts c:Compose Enter:Open s:Star +/=:Important r:Reply y:Archive d:Delet</text>
+<text x="0" y="35" fill="#d3d7cf" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">     [Mar 12 09:00] anna@example.com      4.2K  Lunch on Thursday?                                  </text>
+<text x="0" y="55" fill="#d3d7cf" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve" text-decoration="line-through" opacity="0.6">D    [Mar 12 14:00] anna@example.com      4.2K  [+1] Re: Widget layout                              </text>
+<rect x="0" y="60" width="1000" height="20" fill="#cc0000"/>
+<text x="0" y="75" fill="#2e3436" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">n    [Mar 13 09:00] billing@vendor.examp  4.2K  [+4] Re: Release plan                               </text>
+<rect x="0" y="620" width="1000" height="20" fill="#d3d3d3"/>
+<text x="0" y="635" fill="#696969" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Personal • Inbox — message 3/3, 0 scheduled actions, got 0 events — Loaded 8/8 messages in Inbox.   </text>
+</svg>

@@ -43,7 +43,7 @@ use crate::backend::{ActionStatus, BackendEvent, MailBackend, MailboxSnapshot, O
 use crate::clock;
 use crate::model::{
     Action, Folder, MailboxKind, Message, MessageAttachment, MessageContent, MessageContentPart,
-    MessageId, MessageStatus,
+    MessageId, MessageStatus, ThreadIds,
 };
 use crate::ui;
 
@@ -627,6 +627,8 @@ pub(crate) struct FixtureBackend {
     gate: Option<Arc<Gate>>,
     /// What every mailbox load fails with, if the account is meant to fail.
     failure: Option<String>,
+    /// What there is of threads in no particular folder.
+    archived: Vec<Message>,
 }
 
 /// A latch a load waits on, so a test decides when the mailbox arrives.
@@ -662,6 +664,7 @@ impl FixtureBackend {
             totals: HashMap::new(),
             gate: None,
             failure: None,
+            archived: Vec::new(),
         }
     }
 
@@ -694,6 +697,57 @@ impl FixtureBackend {
         backend
     }
 
+    /// An inbox with threads in it: one with branches, and one whose first
+    /// message is gone.
+    pub(crate) fn threaded() -> Self {
+        let mut backend = Self::new();
+        backend
+            .mailboxes
+            .insert(MailboxKind::Inbox, mailbox(&thread_fixtures()));
+        for id in [51, 52, 53, 54, 55, 61, 62] {
+            let content = backend.contents[&4].clone();
+            backend.contents.insert(id, content);
+        }
+        backend
+    }
+
+    /// [`Self::threaded`] on a server that also finds what is in other
+    /// folders: an answer that was sent, and one that got archived.
+    pub(crate) fn with_whole_threads() -> Self {
+        let mut backend = Self::threaded();
+        let message = |id, sent, sender, ancestors| Fixture {
+            ancestors,
+            ..Fixture::new(
+                id,
+                sent,
+                sender,
+                "Re: Release plan",
+                4_200,
+                MessageStatus::Read,
+            )
+        };
+        let archived = [
+            message(
+                71,
+                datetime!(2026-03-12 11:30:00 UTC),
+                "rob@example.com",
+                &[51, 52],
+            ),
+            message(
+                72,
+                datetime!(2026-03-12 17:00:00 UTC),
+                "zoe@example.com",
+                &[51],
+            ),
+        ];
+        for (seq, fixture) in archived.iter().enumerate() {
+            backend.archived.push(fixture.build(seq as u32 + 1));
+            let content = backend.contents[&4].clone();
+            backend.contents.insert(fixture.id, content);
+        }
+        backend
+    }
+
     /// An empty account -- every mailbox loads, and there is nothing in any of
     /// them.
     pub(crate) fn empty() -> Self {
@@ -703,6 +757,7 @@ impl FixtureBackend {
             totals: HashMap::new(),
             gate: None,
             failure: None,
+            archived: Vec::new(),
         }
     }
 }
@@ -759,6 +814,10 @@ impl MailBackend for FixtureBackend {
         Ok(format!("Message-ID: <{message_id}@example.com>\r\n\r\nHello\r\n").into_bytes())
     }
 
+    fn load_thread(&self, _message_id: MessageId) -> Result<Vec<Message>> {
+        Ok(self.archived.clone())
+    }
+
     fn apply_actions(&self, actions: Vec<Action>) -> Result<Receiver<ActionStatus>> {
         let (sender, receiver) = mpsc::channel();
         for action in actions {
@@ -799,6 +858,8 @@ struct Fixture {
     forwarded: bool,
     has_attachments: bool,
     labels: &'static [&'static str],
+    /// The messages that led to this one, by their number.
+    ancestors: &'static [MessageId],
 }
 
 impl Fixture {
@@ -824,6 +885,7 @@ impl Fixture {
             forwarded: false,
             has_attachments: false,
             labels: &[],
+            ancestors: &[],
         }
     }
 
@@ -845,6 +907,11 @@ impl Fixture {
             uid: 1000 + self.id as u32,
             seq,
             has_attachments: self.has_attachments,
+            thread: ThreadIds::new(
+                Some(self.id.to_string()),
+                self.ancestors.iter().map(|id| id.to_string()).collect(),
+                Vec::new(),
+            ),
         }
     }
 }
@@ -972,6 +1039,85 @@ fn inbox_fixtures() -> Vec<Fixture> {
                 MessageStatus::Read,
             )
         },
+    ]
+}
+
+/// Between them: a branch that goes on below, a subject that changes, labels,
+/// a message to be deleted and answers to one that is not there.
+fn thread_fixtures() -> Vec<Fixture> {
+    let message = |id, sent, sender, subject, status, ancestors| Fixture {
+        ancestors,
+        ..Fixture::new(id, sent, sender, subject, 4_200, status)
+    };
+    use MessageStatus::{Deleted, New, Read};
+    vec![
+        message(
+            4,
+            datetime!(2026-03-12 09:00:00 UTC),
+            "anna@example.com",
+            "Lunch on Thursday?",
+            Read,
+            &[],
+        ),
+        message(
+            51,
+            datetime!(2026-03-12 10:00:00 UTC),
+            "mira.tomassi@example.org",
+            "Release plan",
+            Read,
+            &[],
+        ),
+        message(
+            52,
+            datetime!(2026-03-12 11:00:00 UTC),
+            "anna@example.com",
+            "Re: Release plan",
+            Read,
+            &[51],
+        ),
+        message(
+            61,
+            datetime!(2026-03-12 12:00:00 UTC),
+            "dev-list@ratatui.example",
+            "Re: Widget layout",
+            Read,
+            &[60],
+        ),
+        Fixture {
+            labels: &["Work"],
+            ..message(
+                53,
+                datetime!(2026-03-12 13:00:00 UTC),
+                "mira.tomassi@example.org",
+                "Re: Release plan",
+                New,
+                &[51, 52],
+            )
+        },
+        message(
+            62,
+            datetime!(2026-03-12 14:00:00 UTC),
+            "anna@example.com",
+            "Re: Widget layout",
+            Deleted,
+            &[60],
+        ),
+        message(
+            54,
+            datetime!(2026-03-13 08:00:00 UTC),
+            "anna@example.com",
+            "Changelog (was: Release plan)",
+            Read,
+            &[51, 52],
+        ),
+        message(
+            55,
+            datetime!(2026-03-13 09:00:00 UTC),
+            "billing@vendor.example",
+            "Re: Release plan",
+            Read,
+            &[51],
+        ),
     ]
 }
 

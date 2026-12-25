@@ -2,6 +2,7 @@
 
 use crate::action_bar;
 use crate::app::{ComposeButton, ComposeField, SecurityToggle};
+use crate::model::MessageId;
 #[cfg(windows)]
 use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
 use crossterm::{
@@ -22,6 +23,8 @@ pub(crate) enum Click {
     Key(KeyEvent),
     /// A row of the message list.
     Message(usize),
+    /// A message in the map of the thread.
+    InThread(MessageId),
     /// The text of the open message.
     MessageText,
     /// An entry of the action menu.

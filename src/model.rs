@@ -136,6 +136,37 @@ pub struct Message {
     pub uid: u32,
     pub seq: u32,
     pub has_attachments: bool,
+    pub thread: ThreadIds,
+}
+
+/// Where a message belongs in a thread, by `Message-ID` without the angle
+/// brackets.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ThreadIds {
+    /// The message itself.
+    pub id: Option<String>,
+    /// The messages that led to it, ending with the one it answers.
+    pub ancestors: Vec<String>,
+}
+
+impl ThreadIds {
+    /// More than this many ancestors are not worth keeping: the first one and
+    /// the latest place the message just as well.
+    const MAX_ANCESTORS: usize = 100;
+
+    /// From what the headers `Message-ID`, `References` and `In-Reply-To` say.
+    pub fn new(id: Option<String>, references: Vec<String>, in_reply_to: Vec<String>) -> Self {
+        let mut ancestors = references;
+        if let Some(answered) = in_reply_to.into_iter().next()
+            && !ancestors.contains(&answered)
+        {
+            ancestors.push(answered);
+        }
+        if ancestors.len() > Self::MAX_ANCESTORS {
+            ancestors.drain(1..=ancestors.len() - Self::MAX_ANCESTORS);
+        }
+        Self { id, ancestors }
+    }
 }
 
 impl Message {
@@ -517,6 +548,40 @@ pub fn format_size(bytes: usize) -> String {
     "????".to_string()
 }
 
+/// `sender` in as few letters as still tell people apart: `Ada L.` for
+/// `Ada Lovelace <ada@example.com>`, and `ada` where there is no name.
+pub fn short_sender(sender: &str) -> String {
+    const MAX_WIDTH: usize = 16;
+    let (name, address) = match sender.split_once('<') {
+        Some((name, address)) => (name.trim().trim_matches('"').trim(), address),
+        None if sender.contains('@') => ("", sender),
+        None => (sender.trim(), ""),
+    };
+    let local_part = address.split(['@', '>']).next().unwrap_or_default().trim();
+    // Some are listed as `Lovelace, Ada`.
+    let (first, last) = match name.split_once(',') {
+        Some((last, first)) => (first.trim(), last.trim()),
+        None => match name.rsplit_once(' ') {
+            Some((first, last)) => (first, last),
+            None => (name, ""),
+        },
+    };
+    let first = first.split_whitespace().next().unwrap_or(last);
+    let initial = last
+        .chars()
+        .find(|ch| ch.is_alphanumeric())
+        .filter(|ch| !ch.is_lowercase());
+    let short = match initial {
+        _ if name.is_empty() => local_part.to_string(),
+        Some(initial) if first != last => format!("{first} {initial}."),
+        _ => first.to_string(),
+    };
+    if short.chars().count() > MAX_WIDTH {
+        return short.chars().take(MAX_WIDTH - 1).chain(['…']).collect();
+    }
+    short
+}
+
 pub fn padded_sender(sender: &str) -> String {
     let mut truncated = sender.chars().take(20).collect::<String>();
     let len = truncated.chars().count();
@@ -567,6 +632,39 @@ fn short_month(month: Month) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn senders_are_shortened() {
+        for (sender, short) in [
+            ("Ada Lovelace <ada@example.com>", "Ada L."),
+            ("\"Lovelace, Ada\" <ada@example.com>", "Ada L."),
+            ("Ada Maria Lovelace", "Ada L."),
+            ("Ada <ada@example.com>", "Ada"),
+            ("<ada@example.com>", "ada"),
+            ("mira.tomassi@example.org", "mira.tomassi"),
+            ("a.very.long.address@example.org", "a.very.long.add…"),
+            ("Unknown sender", "Unknown"),
+        ] {
+            assert_eq!(short_sender(sender), short, "{sender}");
+        }
+    }
+
+    #[test]
+    fn what_a_message_answers_is_its_last_ancestor() {
+        let ids = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+        let ancestors = |references: &[&str], in_reply_to: &[&str]| {
+            ThreadIds::new(None, ids(references), ids(in_reply_to)).ancestors
+        };
+        assert_eq!(ancestors(&["a", "b"], &["b"]), ["a", "b"]);
+        assert_eq!(ancestors(&["a"], &["b", "c"]), ["a", "b"]);
+        assert_eq!(ancestors(&[], &["b"]), ["b"]);
+
+        let many: Vec<String> = (0..1000).map(|id| id.to_string()).collect();
+        let kept = ThreadIds::new(None, many, Vec::new()).ancestors;
+        assert_eq!(kept.len(), 100);
+        assert_eq!((kept[0].as_str(), kept[1].as_str()), ("0", "901"));
+        assert_eq!(kept[99], "999");
+    }
 
     #[test]
     fn a_folder_is_interned_once_per_id_and_name() {

@@ -70,6 +70,8 @@ mod shell;
 mod signatures;
 #[path = "../../src/test_harness.rs"]
 mod test_harness;
+#[path = "../../src/threads.rs"]
+mod threads;
 #[path = "../../src/ui/mod.rs"]
 mod ui;
 #[path = "../../src/unsubscribe.rs"]
