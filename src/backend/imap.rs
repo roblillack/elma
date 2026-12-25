@@ -2813,8 +2813,7 @@ impl ImapInner {
     /// where the mailbox was when it was opened.  Returns the messages that have
     /// changed, or `None` if the server cannot do that after all.
     ///
-    /// The newest messages are asked for in any case.  If one of them has
-    /// changed without the server having said so, there is no relying on it for
+    /// The newest of them are asked for in any case.  If one has changed without the server having said so, there is no relying on it for
     /// the others.
     async fn catch_up(
         &self,
@@ -2840,12 +2839,17 @@ impl ImapInner {
             }
         }
 
-        let end = listing.uids.len() as u32;
-        if end == 0 {
+        let known = (1..).zip(&listing.uids);
+        let known: Vec<u32> = known
+            .filter(|(_, uid)| messages.contains_key(uid))
+            .map(|(seq, _)| seq)
+            .collect();
+        let newest = known.len().saturating_sub(INITIAL_FETCH_LIMIT as usize);
+        if known.is_empty() {
             return Ok(Some(Vec::new()));
         }
-        let range = sequence_range(end - end.min(INITIAL_FETCH_LIMIT) + 1, end);
-        let command = format!("FETCH {range} (UID FLAGS INTERNALDATE RFC822.SIZE MODSEQ)");
+        let ranges = sequence_ranges(&known[newest..]);
+        let command = format!("FETCH {ranges} (UID FLAGS INTERNALDATE RFC822.SIZE MODSEQ)");
         let fetched = self.fetch_summaries(session, &command, Some(listing));
         for summary in fetched.await?.0 {
             let Some(uid) = summary.uid else {
@@ -5041,6 +5045,15 @@ fn sequence_range(start: u32, end: u32) -> String {
     }
 }
 
+/// The sequence set for `numbers`, which ascend.
+fn sequence_ranges(numbers: &[u32]) -> String {
+    let ranges = numbers.chunk_by(|a, b| a + 1 == *b);
+    let ranges: Vec<_> = ranges
+        .map(|range| sequence_range(range[0], range[range.len() - 1]))
+        .collect();
+    ranges.join(",")
+}
+
 /// The mailbox a line of `LIST` output opens, or `None` for one that cannot
 /// be opened -- a parent like `[Gmail]` that only holds other folders.
 ///
@@ -6173,27 +6186,31 @@ mod fake_server {
             }
             let by_uid = command.strip_prefix("UID FETCH ");
             if let Some(rest) = by_uid.or(command.strip_prefix("FETCH ")) {
-                let (range, query) = rest.split_once(' ').expect("a query");
-                let mut seqs: Vec<usize> = if by_uid.is_some() {
-                    let uids = range.split(',').map(|uid| uid.parse::<u32>().unwrap());
-                    uids.filter_map(|uid| account.uids.iter().position(|it| *it == uid))
+                let (ranges, query) = rest.split_once(' ').expect("a query");
+                let mut wanted: Vec<usize> = ranges
+                    .split(',')
+                    .flat_map(|range| {
+                        let (start, end) = range.split_once(':').unwrap_or((range, range));
+                        start.parse().unwrap()..=end.parse().unwrap()
+                    })
+                    .collect();
+                if by_uid.is_some() {
+                    let uids = wanted.into_iter();
+                    wanted = uids
+                        .filter_map(|uid| account.uids.iter().position(|it| *it as usize == uid))
                         .map(|index| index + 1)
-                        .collect()
-                } else {
-                    let (start, end) = range.split_once(':').unwrap_or((range, range));
-                    let end = end.parse::<usize>().unwrap();
-                    if account.refuse_backfill && end < count {
-                        return format!("{tag} NO not now\r\n");
-                    }
-                    (start.parse().unwrap()..=end.min(count)).collect()
-                };
-                seqs.sort_unstable();
+                        .collect();
+                } else if account.refuse_backfill && wanted.last().is_some_and(|end| *end < count) {
+                    return format!("{tag} NO not now\r\n");
+                }
+                wanted.retain(|seq| *seq <= count);
+                wanted.sort_unstable();
                 let since = query.split_once("(CHANGEDSINCE ").map(|(_, since)| {
                     let since = since.trim_end_matches(')').parse::<u64>();
                     since.expect("a mod-sequence")
                 });
                 let mut out = String::new();
-                for seq in seqs {
+                for seq in wanted {
                     let uid = account.uids[seq - 1];
                     let mod_seq = account.mod_seqs.get(&uid).copied().unwrap_or(1);
                     if since.is_some_and(|since| mod_seq <= since) {
@@ -8273,6 +8290,27 @@ mod tests {
         assert_eq!(trouble.len(), 1, "{trouble:?}");
         // All of them came from the server.
         assert_eq!(server.account().take_fetched().0, ["1:300"]);
+    }
+
+    /// However many messages are new, some that are known are looked at.
+    #[test]
+    fn new_mail_does_not_keep_a_server_from_being_checked() {
+        let folder = tempfile::tempdir().unwrap();
+        let server = cached_account(1..=20, Some(10));
+        let open = || open_with_cache(&server, folder.path(), ContentLimit::Nothing);
+        quit(open().0);
+        {
+            let mut account = server.account();
+            account.uids.retain(|uid| *uid != 8);
+            account.uids.extend(21..=140);
+            account.seen.push(5);
+        }
+        let (_backend, _snapshot, events) = open();
+        let trouble = cache_trouble(&events).expect("the user to be told");
+        assert!(
+            trouble.contains("does not report all changes of flags"),
+            "{trouble}"
+        );
     }
 
     /// Once the server has said that a message is there, it need not be asked

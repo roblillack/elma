@@ -316,6 +316,12 @@ impl HeaderStore {
         Ok(found)
     }
 
+    pub(super) fn some_emails(&self, count: usize) -> Result<Vec<String>> {
+        let emails = self.database.begin_read()?.open_table(EMAILS)?;
+        let ids = emails.range(..)?.take(count);
+        ids.map(|entry| Ok(entry?.0.value().to_string())).collect()
+    }
+
     pub(super) fn add_emails<T: Serialize>(
         &self,
         asked_at: Option<&str>,

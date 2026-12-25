@@ -341,6 +341,12 @@ impl AccountCache {
             .unwrap_or_default()
     }
 
+    /// The ids of up to `count` of the emails that are in here.
+    pub(crate) fn some_emails(&self, count: usize) -> Vec<String> {
+        self.with_headers(|store| store.some_emails(count))
+            .unwrap_or_default()
+    }
+
     /// Add emails that were read in the state `read_at`, after the cache had
     /// been in the state `asked_at`.
     ///
