@@ -6,7 +6,7 @@
 
 use std::{
     fs,
-    io::{self, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::{Mutex, MutexGuard},
     time::{Duration, SystemTime},
@@ -17,6 +17,9 @@ const CHECKSUM: usize = 32;
 
 /// How often to try to write a file whose folder another Elma keeps deleting.
 const MAX_ATTEMPTS: u64 = 10;
+
+/// For so long after a file was read, there is no need to note it again.
+const JUST_NOW: Duration = Duration::from_secs(5 * 60);
 
 /// Where files are until they are complete.
 const INCOMPLETE: &str = ".tmp";
@@ -53,24 +56,32 @@ impl ContentStore {
 
     pub(super) fn get(&self, parts: &[&str]) -> io::Result<Option<Vec<u8>>> {
         let path = self.path(parts);
-        let mut content = match fs::read(&path) {
-            Ok(content) => content,
+        let mut file = match fs::File::open(&path) {
+            Ok(file) => file,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(err) => return Err(err),
         };
-        if content.len() < CHECKSUM || content[..CHECKSUM] != checksum(parts, &content[CHECKSUM..])
-        {
+        let metadata = file.metadata()?;
+        let mut expected = Vec::with_capacity(CHECKSUM);
+        let mut content = Vec::with_capacity(metadata.len() as usize);
+        (&mut file)
+            .take(CHECKSUM as u64)
+            .read_to_end(&mut expected)?;
+        file.read_to_end(&mut content)?;
+        drop(file);
+        if expected != checksum(parts, &content) {
             let _ = fs::remove_file(&path);
             return Ok(None);
         }
-        if self.limit.is_some() {
+        let last_read = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        let since = SystemTime::now().duration_since(last_read);
+        if self.limit.is_some() && since.is_ok_and(|since| since > JUST_NOW) {
             // What was read last is the last to go.
             let _ = fs::File::options()
                 .write(true)
                 .open(&path)
                 .and_then(|file| file.set_modified(SystemTime::now()));
         }
-        content.drain(..CHECKSUM);
         Ok(Some(content))
     }
 
@@ -474,6 +485,22 @@ mod tests {
         assert!(new.exists());
         assert!(!left_behind.exists());
         assert!(store.get(&["a", "1"]).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_message_that_was_just_read_is_not_marked_again() {
+        let (_folder, store) = store(Some(1000));
+        store.put(&["a", "1"], b"one").unwrap();
+        let path = store.path(&["a", "1"]);
+        for (age, is_marked) in [(60, false), (60 * 60, true)] {
+            let before = SystemTime::now() - Duration::from_secs(age);
+            let file = fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(before).unwrap();
+            let before = fs::metadata(&path).unwrap().modified().unwrap();
+            assert_eq!(store.get(&["a", "1"]).unwrap().unwrap(), b"one");
+            let after = fs::metadata(&path).unwrap().modified().unwrap();
+            assert_eq!(after != before, is_marked);
+        }
     }
 
     /// It may well be the messages that have filled it up.
