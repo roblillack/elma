@@ -266,6 +266,10 @@ impl AccountCache {
             Ok(value) => Some(value),
             Err(err) => {
                 self.report(&format!("{err:#}"));
+                if headers::is_unreadable(&err) {
+                    // Or it would be the same the next time.
+                    let _ = store.delete();
+                }
                 *headers = Headers::Closed;
                 None
             }
@@ -487,6 +491,26 @@ mod tests {
 
         account.distrust("the server lies");
         assert!(!path.exists());
+    }
+
+    /// The database is in order, but what is in it is not.
+    #[test]
+    fn nonsense_in_the_cache_is_only_found_once() {
+        let folder = tempfile::tempdir().unwrap();
+        let open = || cache(folder.path()).account("rob", &[]);
+        let account = open();
+        account.begin_folder("INBOX", 1, None);
+        account.with_headers(|store| store.add_nonsense("INBOX", 5));
+        assert_eq!(account.folder::<String>("INBOX", 1), None);
+        assert!(account.take_trouble().is_some());
+        assert!(!account.keeps_headers());
+        drop(account);
+
+        let account = open();
+        assert_eq!(account.folder::<String>("INBOX", 1), None);
+        account.begin_folder("INBOX", 1, None);
+        assert!(account.folder::<String>("INBOX", 1).is_some());
+        assert_eq!(account.take_trouble(), None);
     }
 
     /// A second Elma does without, and leaves the first one's alone.

@@ -6,13 +6,14 @@
 
 use anyhow::{Context, Result, anyhow};
 use redb::{
-    CompactionMode, Database, DatabaseError, ReadableDatabase, ReadableTable, StorageError,
-    TableDefinition,
+    CommitError, CompactionMode, Database, DatabaseError, ReadableDatabase, ReadableTable,
+    StorageError, TableDefinition, TableError, TransactionError,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
     collections::{HashMap, HashSet},
     fs, io,
+    panic::{self, AssertUnwindSafe},
     path::{Path, PathBuf},
 };
 
@@ -75,7 +76,7 @@ impl HeaderStore {
     }
 
     fn open_compact(path: &Path) -> Result<Self> {
-        let mut store = Self::open_as_it_is(path)?;
+        let mut store = guarded(|| Self::open_as_it_is(path))?;
         if store.compact().is_err() {
             // As when the disk is full.  The file is as good as it was, but the
             // database does not go on after an error.
@@ -343,6 +344,12 @@ impl HeaderStore {
     }
 }
 
+/// The result of `f`, or an error if it panics, as a database might over a file
+/// that makes no sense.
+fn guarded<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
+    panic::catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|_| Err(Panicked.into()))
+}
+
 fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>> {
     Ok(serde_json::to_vec(value)?)
 }
@@ -363,6 +370,18 @@ impl std::fmt::Display for OtherFormat {
 
 impl std::error::Error for OtherFormat {}
 
+/// Something is so wrong with the file that nobody was prepared for it.
+#[derive(Debug)]
+struct Panicked;
+
+impl std::fmt::Display for Panicked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the file makes no sense")
+    }
+}
+
+impl std::error::Error for Panicked {}
+
 fn is_in_use(err: &anyhow::Error) -> bool {
     matches!(
         err.downcast_ref::<DatabaseError>(),
@@ -371,19 +390,52 @@ fn is_in_use(err: &anyhow::Error) -> bool {
 }
 
 /// Whether the file is the problem, and not getting at it.
-fn is_unreadable(err: &anyhow::Error) -> bool {
-    let storage = match err.downcast_ref::<DatabaseError>() {
-        Some(DatabaseError::Storage(storage)) => Some(storage),
-        Some(DatabaseError::UpgradeRequired(_) | DatabaseError::RepairAborted) => return true,
-        _ => err.downcast_ref::<StorageError>(),
-    };
-    match storage {
+pub(super) fn is_unreadable(err: &anyhow::Error) -> bool {
+    match storage_error(err) {
         Some(StorageError::Corrupted(_)) => true,
         Some(StorageError::Io(err)) => matches!(
             err.kind(),
             io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
         ),
-        _ => err.is::<OtherFormat>() || err.is::<redb::TableError>(),
+        Some(_) => false,
+        None => {
+            matches!(
+                err.downcast_ref::<DatabaseError>(),
+                Some(DatabaseError::UpgradeRequired(_) | DatabaseError::RepairAborted)
+            ) || err.is::<TableError>()
+                || err.is::<serde_json::Error>()
+                || err.is::<OtherFormat>()
+                || err.is::<Panicked>()
+        }
+    }
+}
+
+/// What went wrong below the database, whatever it was doing.
+fn storage_error(err: &anyhow::Error) -> Option<&StorageError> {
+    if let Some(DatabaseError::Storage(storage)) = err.downcast_ref() {
+        return Some(storage);
+    }
+    if let Some(TransactionError::Storage(storage)) = err.downcast_ref() {
+        return Some(storage);
+    }
+    if let Some(TableError::Storage(storage)) = err.downcast_ref() {
+        return Some(storage);
+    }
+    if let Some(CommitError::Storage(storage)) = err.downcast_ref() {
+        return Some(storage);
+    }
+    err.downcast_ref()
+}
+
+#[cfg(test)]
+impl HeaderStore {
+    /// Add a message that cannot be read.
+    pub(super) fn add_nonsense(&self, name: &str, uid: u32) -> Result<()> {
+        let transaction = self.database.begin_write()?;
+        transaction
+            .open_table(MESSAGES)?
+            .insert((name, uid), b"{".as_slice())?;
+        Ok(transaction.commit()?)
     }
 }
 
@@ -497,6 +549,53 @@ mod tests {
         store.clear().unwrap();
         assert_eq!(store.state().unwrap(), None);
         assert_eq!(known(&store), "");
+    }
+
+    #[test]
+    fn damage_is_recognised_wherever_it_shows() {
+        let damage = || StorageError::Corrupted("so it is".to_string());
+        let full = || StorageError::Io(io::ErrorKind::StorageFull.into());
+        for (storage, expected) in [(damage as fn() -> _, true), (full as fn() -> _, false)] {
+            for err in [
+                anyhow::Error::from(storage()),
+                redb::DatabaseError::Storage(storage()).into(),
+                redb::TransactionError::Storage(storage()).into(),
+                redb::TableError::Storage(storage()).into(),
+                redb::CommitError::Storage(storage()).into(),
+            ] {
+                assert_eq!(is_unreadable(&err), expected, "{err:?}");
+            }
+        }
+    }
+
+    /// Whatever is wrong with the file, there is a cache afterwards.
+    #[test]
+    fn damage_anywhere_is_survived() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("cache.redb");
+        let store = HeaderStore::open(&path).unwrap().unwrap();
+        store.begin_folder("INBOX", 1, None).unwrap();
+        store.add_messages("INBOX", 1, &[(1, "one")]).unwrap();
+        drop(store);
+        let whole = fs::read(&path).unwrap();
+        // The header, and the pages that are in use.
+        let places = (0..whole.len()).filter(|at| *at < 320 || whole[*at] != 0);
+        let places: Vec<usize> = places.collect();
+        for at in places.iter().copied().step_by(places.len() / 60) {
+            let mut damaged = whole.clone();
+            damaged[at] ^= 0xff;
+            fs::write(&path, damaged).unwrap();
+            let store = HeaderStore::open(&path);
+            let store = store.unwrap_or_else(|err| panic!("{at}: {err:?}"));
+            store.expect("nobody else has it").state().unwrap();
+        }
+    }
+
+    /// Not that the database is known to do that.
+    #[test]
+    fn a_panic_over_a_file_is_the_fault_of_the_file() {
+        let err = guarded::<()>(|| panic!("this is part of a test")).unwrap_err();
+        assert!(is_unreadable(&err));
     }
 
     #[test]
