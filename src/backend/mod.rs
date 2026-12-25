@@ -417,6 +417,13 @@ pub trait MailBackend: Send + Sync {
     fn has_labels(&self) -> bool {
         false
     }
+    /// Make a new label, and answer with the folder it is.  A `/` in `name`
+    /// puts it below another one, which is made as well if need be.
+    ///
+    /// Called from a worker thread, so blocking here is expected.
+    fn create_label(&self, _name: &str) -> Result<MailboxKind> {
+        Err(anyhow::anyhow!("this account has no labels"))
+    }
     /// Whether [`web_url`](MailBackend::web_url) has anything to offer.
     fn has_web_interface(&self) -> bool {
         false

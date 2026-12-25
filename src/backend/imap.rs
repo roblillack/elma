@@ -1190,6 +1190,13 @@ impl MailBackend for ImapBackend {
         self.inner.features().gmail
     }
 
+    fn create_label(&self, name: &str) -> Result<MailboxKind> {
+        if !self.has_labels() {
+            return Err(anyhow!("this account has no labels"));
+        }
+        self.inner.runtime.block_on(self.inner.create_label(name))
+    }
+
     fn has_web_interface(&self) -> bool {
         self.inner
             .account
@@ -1480,6 +1487,20 @@ impl ImapInner {
         messages.retain(|message| !message.draft);
         messages.sort_by_key(|message| message.uid);
         Ok(messages)
+    }
+
+    /// Labels are folders to Gmail, and any connection will do to make one.
+    async fn create_label(&self, name: &str) -> Result<MailboxKind> {
+        let id = encode_mailbox_name(name);
+        self.look_up(async |session| {
+            bounded(session.create(&id))
+                .await
+                .with_context(|| format!("creating {name}"))
+        })
+        .await?;
+        let label = MailboxKind::Folder(Folder::intern(&id, name));
+        self.folders.lock().await.push(label);
+        Ok(label)
     }
 
     /// Run `work` on a connection of its own, which opens folders read-only.
@@ -3905,6 +3926,31 @@ fn decode_mailbox_name(name: &str) -> String {
     }
     decoded.push_str(rest);
     decoded
+}
+
+/// The opposite of [`decode_mailbox_name`].
+fn encode_mailbox_name(name: &str) -> String {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD_NO_PAD;
+
+    let mut encoded = String::with_capacity(name.len());
+    let mut rest = name;
+    while let Some(first) = rest.chars().next() {
+        let is_plain = |ch: char| matches!(ch, ' '..='~');
+        let end = rest
+            .find(|ch| is_plain(ch) != is_plain(first))
+            .unwrap_or(rest.len());
+        let (run, after) = rest.split_at(end);
+        if is_plain(first) {
+            encoded.push_str(&run.replace('&', "&-"));
+        } else {
+            let bytes: Vec<u8> = run.encode_utf16().flat_map(u16::to_be_bytes).collect();
+            let run = STANDARD_NO_PAD.encode(bytes).replace('/', ",");
+            encoded.push_str(&format!("&{run}-"));
+        }
+        rest = after;
+    }
+    encoded
 }
 
 /// The IMAP command behind an action, whichever folder it runs in.
@@ -6648,6 +6694,38 @@ mod tests {
     }
 
     #[test]
+    fn mailbox_names_are_encoded_the_way_they_are_decoded() {
+        for (name, encoded) in [
+            ("Receipts/2026", "Receipts/2026"),
+            ("Entwürfe", "Entw&APw-rfe"),
+            ("R&D", "R&-D"),
+            ("Tom & 台北", "Tom &- &U,BTFw-"),
+            ("🎉", "&2DzfiQ-"),
+        ] {
+            assert_eq!(encode_mailbox_name(name), encoded);
+            assert_eq!(decode_mailbox_name(encoded), name);
+        }
+    }
+
+    #[test]
+    fn a_new_label_is_created_as_a_folder() {
+        let server = FakeServer::start([5]);
+        server.account().capabilities = "X-GM-EXT-1 IDLE";
+        let backend = plain_account(&server, server.address());
+        let _inbox = backend.load_mailbox(MailboxKind::Inbox).expect("the inbox");
+        server.wait_for_idle();
+        server.account().commands.clear();
+
+        let label = backend.create_label("Entwürfe").expect("the label");
+
+        assert_eq!(label.title(), "Entwürfe");
+        assert!(backend.list_folders().unwrap().contains(&label));
+        let commands = server.account().commands.clone();
+        assert!(commands.contains(&r#"CREATE "Entw&APw-rfe""#.to_string()));
+        assert!(!commands.iter().any(|command| command.starts_with("SELECT")));
+    }
+
+    #[test]
     fn without_gmail_there_are_no_labels() {
         let server = FakeServer::start([5]);
         server.account().folders = PLAIN_FOLDERS;
@@ -6659,6 +6737,7 @@ mod tests {
         let action = Action::new(ActionType::AddLabel(label), snapshot.messages[0].id);
         let err = apply(&backend, action).expect_err("a refusal");
         assert!(err.contains("no labels"), "{err}");
+        assert!(backend.create_label("Work").is_err());
     }
 
     /// Restoring is decided by the folder the message was listed in, which

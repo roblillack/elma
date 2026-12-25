@@ -1489,6 +1489,25 @@ fn labels() {
     assert_on_screen(&app, "[3 labels]");
 }
 
+/// What is typed can be made a label, if there is none of that name.
+#[test]
+fn new_label() {
+    let mut app = inbox();
+    app.char('l');
+    app.type_text("Projects/New");
+    assert_on_screen(&app, "Create \"Projects/New\"");
+    app.clear_field();
+    app.type_text("proj");
+    app.key(KeyCode::Down);
+    app.key(KeyCode::Down);
+    assert_on_screen(&app, "Create \"proj\"");
+    assert_svg("new_label", &mut app);
+
+    app.click("Create \"proj\"");
+    assert_on_screen(&app, "[x] proj");
+    assert_on_screen(&app, "Added proj.");
+}
+
 /// They are changed in the open message just the same.
 #[test]
 fn labels_of_an_open_message() {

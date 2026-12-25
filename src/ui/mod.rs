@@ -2403,7 +2403,10 @@ fn render_folder_picker(
     let frame_area = frame.area();
     // Sized by the whole list, not by what matches, so the box holds still
     // while the user types.
-    let list_rows = picker.folder_count().clamp(1, FOLDER_PICKER_ROWS) as u16;
+    let is_for_labels = matches!(picker.purpose(), FolderPurpose::Label(_));
+    // With room for the one that can be created.
+    let rows = picker.folder_count() + usize::from(is_for_labels);
+    let list_rows = rows.clamp(1, FOLDER_PICKER_ROWS) as u16;
     let width = frame_area.width.min(60);
     let height = (1 /* top border */ + 1 /* query */ + 1 /* spacer */ + list_rows
         + 1/* bottom border */)
@@ -2416,7 +2419,6 @@ fn render_folder_picker(
     let y = frame_area.y + frame_area.height.saturating_sub(height) / 2;
     let area = Rect::new(x, y, width, height);
 
-    let is_for_labels = matches!(picker.purpose(), FolderPurpose::Label(_));
     let (title, hints): (_, &[_]) = match picker.purpose() {
         FolderPurpose::Open => (
             "Go to folder",
@@ -2492,8 +2494,12 @@ fn render_folder_picker(
         ))),
         FolderListState::Ready => {
             let matches: Vec<(&str, bool)> = picker.matches().collect();
-            if matches.is_empty() {
-                let text = if is_for_labels {
+            let new_label = picker.new_label();
+            let row_count = matches.len() + usize::from(new_label.is_some());
+            if row_count == 0 {
+                let text = if is_for_labels && query.is_empty() {
+                    "(no labels yet, type a name to create one)"
+                } else if is_for_labels {
                     "(no label matches)"
                 } else {
                     "(no folder matches)"
@@ -2503,21 +2509,24 @@ fn render_folder_picker(
             let visible_rows = list_area.height.max(1) as usize;
             let selected = picker.selected();
             let start = selected.saturating_sub(visible_rows - 1);
-            for (index, row) in (start..matches.len()).zip(list_area.rows()) {
+            for (index, row) in (start..row_count).zip(list_area.rows()) {
                 clicks.add(row, Click::Folder(index));
             }
-            for (index, (name, current)) in
-                matches.iter().enumerate().skip(start).take(visible_rows)
-            {
-                let is_selected = index == selected;
-                let marker = if is_selected { "▶ " } else { "  " };
+            let existing = matches.iter().map(|(name, current)| {
                 let checkbox = match labels.iter().any(|label| label == name) {
                     _ if !is_for_labels => "",
                     true => "[x] ",
                     false => "[ ] ",
                 };
-                let mut spans = vec![Span::raw(format!("{marker}{checkbox}{name}"))];
-                if *current {
+                (format!("{checkbox}{name}"), *current)
+            });
+            let new = new_label.map(|name| (format!("Create \"{name}\""), false));
+            let rows = existing.chain(new).enumerate();
+            for (index, (text, current)) in rows.skip(start).take(visible_rows) {
+                let is_selected = index == selected;
+                let marker = if is_selected { "▶ " } else { "  " };
+                let mut spans = vec![Span::raw(format!("{marker}{text}"))];
+                if current {
                     // Muted on the plain rows; on the bar it takes the bar's
                     // colours, against which the muted ones would not read.
                     let style = if is_selected {

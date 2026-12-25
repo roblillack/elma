@@ -772,6 +772,10 @@ impl MailBackend for FixtureBackend {
         true
     }
 
+    fn create_label(&self, name: &str) -> Result<MailboxKind> {
+        Ok(fixture_folder(name))
+    }
+
     /// The standard mailboxes and the fixture's own folders.
     fn list_folders(&self) -> Result<Vec<MailboxKind>> {
         let mut folders = MailboxKind::ALL.to_vec();

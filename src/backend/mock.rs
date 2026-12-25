@@ -657,6 +657,13 @@ impl MailBackend for MockBackend {
         true
     }
 
+    fn create_label(&self, name: &str) -> Result<MailboxKind> {
+        let label = demo_folder(name);
+        let mut mailboxes = self.mailboxes.lock().expect("mailboxes mutex poisoned");
+        mailboxes.entry(label).or_default();
+        Ok(label)
+    }
+
     /// The standard mailboxes and whatever folders hold mail.
     fn list_folders(&self) -> Result<Vec<MailboxKind>> {
         let mailboxes = self.mailboxes.lock().expect("mailboxes mutex poisoned");

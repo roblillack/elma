@@ -562,6 +562,8 @@ pub struct AccountState {
     message_loader: Option<MessageLoadOperation>,
     /// The thread of the open message.
     open_thread: OpenThread,
+    /// A label being created for a message.
+    label_creation: Option<LabelCreation>,
     scheduled_actions: Vec<Action>,
     /// Said once in the status line, when the mailbox has loaded.
     notice: Option<String>,
@@ -570,6 +572,13 @@ pub struct AccountState {
     /// tell whether that list is still the one on screen.
     mailbox_generation: u64,
     search: Option<SearchState>,
+}
+
+/// A label on its way into existence, to be added to `message_id`.
+struct LabelCreation {
+    name: String,
+    message_id: MessageId,
+    receiver: Receiver<Result<MailboxKind, String>>,
 }
 
 /// The thread of the open message, as far as it is known.
@@ -2912,9 +2921,12 @@ pub(crate) struct FolderPicker {
     folders: Option<Vec<MailboxKind>>,
     loader: Option<Receiver<Result<Vec<MailboxKind>, String>>>,
     error: Option<String>,
+    /// The names of all folders there are, whether listed here or not.
+    taken: Vec<String>,
     /// Indices into `folders` of the ones `query` matches.
     matches: Vec<usize>,
-    /// Position in `matches` of the highlighted folder.
+    /// Position in `matches` of the highlighted folder, or right behind them
+    /// for the [`Self::new_label`].
     selected: usize,
     /// The folder already open, marked as such in the list.
     current: MailboxKind,
@@ -2975,6 +2987,7 @@ impl FolderPicker {
             folders: None,
             loader: Some(loader),
             error: None,
+            taken: Vec::new(),
             matches: Vec::new(),
             selected: 0,
             current,
@@ -3000,6 +3013,7 @@ impl FolderPicker {
         self.loader = None;
         match result {
             Ok(mut folders) => {
+                self.taken = folders.iter().map(|it| it.title().to_string()).collect();
                 folders.retain(|folder| self.purpose.allows(*folder, self.current));
                 self.folders = Some(sorted_folders(folders));
                 self.refilter();
@@ -3035,11 +3049,38 @@ impl FolderPicker {
             .unwrap_or(0);
     }
 
-    fn move_selection(&mut self, delta: isize) {
-        if self.matches.is_empty() {
-            return;
+    /// The label that can be created: what has been typed, unless there is one
+    /// of that name.
+    pub(crate) fn new_label(&self) -> Option<String> {
+        if self.folders.is_none() || !matches!(self.purpose, FolderPurpose::Label(_)) {
+            return None;
         }
-        let last = self.matches.len() - 1;
+        let parts: Vec<&str> = self.query.value.split('/').map(str::trim).collect();
+        let name = parts.join("/");
+        let lower = name.to_lowercase();
+        let is_taken = self.taken.iter().any(|taken| taken.to_lowercase() == lower);
+        (!is_taken && parts.iter().all(|part| !part.is_empty())).then_some(name)
+    }
+
+    /// List a label that has just been created, and highlight it.
+    fn add_label(&mut self, label: MailboxKind) {
+        let Some(mut folders) = self.folders.take() else {
+            return;
+        };
+        self.taken.push(label.title().to_string());
+        folders.push(label);
+        let folders = self.folders.insert(sorted_folders(folders));
+        let index = folders.iter().position(|folder| *folder == label);
+        self.refilter();
+        let row = self.matches.iter().position(|found| Some(*found) == index);
+        self.selected = row.unwrap_or(0);
+    }
+
+    fn move_selection(&mut self, delta: isize) {
+        let rows = self.matches.len() + usize::from(self.new_label().is_some());
+        let Some(last) = rows.checked_sub(1) else {
+            return;
+        };
         self.selected = self.selected.saturating_add_signed(delta).min(last);
     }
 
@@ -3154,6 +3195,7 @@ impl App {
                     connected: false,
                     message_loader: None,
                     open_thread: OpenThread::default(),
+                    label_creation: None,
                     scheduled_actions: Vec::new(),
                     notice: None,
                     current_mailbox: MailboxKind::Inbox,
@@ -3798,10 +3840,12 @@ impl App {
                     (!is_for_labels).then(|| "Folder selection cancelled.".to_string());
             }
             KeyCode::Tab => {
-                if let FolderPurpose::Label(message_id) = picker.purpose
-                    && let Some(label) = picker.chosen()
-                {
-                    self.toggle_label(message_id, label);
+                if let FolderPurpose::Label(message_id) = picker.purpose {
+                    if let Some(label) = picker.chosen() {
+                        self.toggle_label(message_id, label);
+                    } else if let Some(name) = picker.new_label() {
+                        self.create_label(message_id, name);
+                    }
                 }
             }
             KeyCode::Enter => match picker.chosen() {
@@ -3815,6 +3859,12 @@ impl App {
                         FolderPurpose::Move => self.schedule_move(target),
                         FolderPurpose::Label(message_id) => self.toggle_label(message_id, target),
                     }
+                }
+                None if let FolderPurpose::Label(message_id) = picker.purpose
+                    && let Some(name) = picker.new_label() =>
+                {
+                    self.folder_picker = None;
+                    self.create_label(message_id, name);
                 }
                 None if picker.folders.is_some() => {
                     let what = match picker.purpose {
@@ -4571,6 +4621,8 @@ impl App {
         // in, instead of waiting for the user to come back to it.
         for index in 0..self.accounts.len() {
             self.with_account(index, |app| app.poll_commit_updates());
+            let is_shown = index == self.active_account;
+            self.with_account(index, |app| app.poll_label_creation(is_shown));
         }
         self.poll_save_attachment_operation();
         self.poll_outgoing_operation();
@@ -7582,7 +7634,7 @@ impl App {
         if self
             .accounts
             .iter()
-            .any(|account| !account.commit_batches.is_empty())
+            .any(|account| !account.commit_batches.is_empty() || account.label_creation.is_some())
         {
             return Some("Changes are still being applied. Quit anyway? (y/n)".to_string());
         }
@@ -8588,13 +8640,74 @@ impl App {
 
     /// Add `label` to a message, or remove it if the message has it.
     fn toggle_label(&mut self, message_id: MessageId, label: MailboxKind) {
-        let mut messages = self.mailbox.messages.iter_mut();
+        let mut messages = self.mailbox.messages.iter();
         let Some(message) = messages.find(|message| message.id == message_id) else {
             self.report("The message is not in the list anymore.".to_string());
             return;
         };
         let is_set = !message.has_label(label);
-        message.set_label(label, is_set);
+        self.change_label(message_id, label, is_set);
+    }
+
+    /// Create the label `name`, and add it to a message once that is done.
+    fn create_label(&mut self, message_id: MessageId, name: String) {
+        if let Some(creation) = &self.label_creation {
+            let status = format!("Still creating {}.", creation.name);
+            self.report(status);
+            return;
+        }
+        let backend = Arc::clone(&self.backend);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let new_name = name.clone();
+        thread::spawn(move || {
+            let label = backend.create_label(&new_name);
+            let _ = sender.send(label.map_err(|err| format!("{err:#}")));
+        });
+        self.report(format!("Creating {name}..."));
+        self.label_creation = Some(LabelCreation {
+            name,
+            message_id,
+            receiver,
+        });
+    }
+
+    /// Add a label that has been created to its message.  `is_shown` says
+    /// whether this is the account on screen.
+    fn poll_label_creation(&mut self, is_shown: bool) {
+        let Some(creation) = &self.label_creation else {
+            return;
+        };
+        let result = match creation.receiver.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => {
+                Err("the worker thread exited unexpectedly".to_string())
+            }
+        };
+        let message_id = creation.message_id;
+        let name = creation.name.clone();
+        self.label_creation = None;
+        match result {
+            Ok(label) => {
+                if is_shown
+                    && let Some(picker) = self.folder_picker.as_mut()
+                    && matches!(picker.purpose, FolderPurpose::Label(_))
+                {
+                    picker.add_label(label);
+                }
+                self.change_label(message_id, label, true);
+            }
+            Err(err) => self.report(format!("Could not create {name}: {err}")),
+        }
+    }
+
+    /// Add `label` to a message, or remove it.  The message need not be in the
+    /// open mailbox anymore.
+    fn change_label(&mut self, message_id: MessageId, label: MailboxKind, is_set: bool) {
+        let mut messages = self.mailbox.messages.iter_mut();
+        if let Some(message) = messages.find(|message| message.id == message_id) {
+            message.set_label(label, is_set);
+        }
         let (action_type, status) = if is_set {
             (ActionType::AddLabel(label), format!("Added {label}."))
         } else {
@@ -10301,6 +10414,7 @@ impl App {
                 || account.message_loader.is_some()
                 || account.open_thread.lookup.is_some()
                 || !account.commit_batches.is_empty()
+                || account.label_creation.is_some()
         }) || self.outgoing.is_some()
             || self.unsubscribing.is_some()
             || self.web_lookup.is_some()
@@ -10502,6 +10616,13 @@ mod tests {
             Ok(folders)
         }
 
+        fn create_label(&self, name: &str) -> anyhow::Result<MailboxKind> {
+            if self.refuse.load(std::sync::atomic::Ordering::SeqCst) {
+                anyhow::bail!("not connected");
+            }
+            Ok(folder(name))
+        }
+
         fn load_mailbox(
             &self,
             _mailbox: MailboxKind,
@@ -10572,6 +10693,7 @@ mod tests {
             connected: true,
             message_loader: None,
             open_thread: OpenThread::default(),
+            label_creation: None,
             scheduled_actions: vec![],
             notice: None,
             current_mailbox: MailboxKind::Inbox,
@@ -15748,6 +15870,65 @@ mod tests {
         assert_eq!(app.mailbox.messages[0].labels, ["Receipts"]);
         let status = app.mailbox.status_line.as_deref().unwrap();
         assert!(status.contains("not connected"), "{status}");
+    }
+
+    #[test]
+    fn a_label_that_does_not_exist_can_be_created() {
+        let backend = Arc::new(DeferredBackend::new());
+        let mut app = app_picking_labels(backend.clone());
+        let offered = |app: &mut App, name: &str| {
+            let picker = app.folder_picker.as_mut().unwrap();
+            picker.query = TextFieldState::with_value(name.to_string());
+            picker.refilter();
+            picker.new_label()
+        };
+        for taken in ["", "work", "Inbox", "Work/", " / "] {
+            assert_eq!(offered(&mut app, taken), None, "{taken:?}");
+        }
+        let nested = offered(&mut app, " Work / New ");
+        assert_eq!(nested.as_deref(), Some("Work/New"));
+
+        // `Work` matches as well, and comes first.
+        assert_eq!(offered(&mut app, "wor").as_deref(), Some("wor"));
+        let picker = app.folder_picker().unwrap();
+        assert_eq!(picker.chosen(), Some(folder("Work")));
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Tab);
+        pump_until(&mut app, "the label", |app| app.label_creation.is_none());
+
+        let picker = app.folder_picker().expect("the list stays open");
+        assert_eq!(listed(picker), ["wor", "Work"]);
+        assert_eq!(picker.chosen(), Some(folder("wor")));
+        assert_eq!(app.picker_labels(), ["Receipts", "wor"]);
+        assert_eq!(app.mailbox.status_line.as_deref(), Some("Added wor."));
+        let pending = backend.pending.lock().unwrap();
+        assert_eq!(
+            pending[0].0[0].action_type,
+            ActionType::AddLabel(folder("wor"))
+        );
+    }
+
+    #[test]
+    fn a_label_that_cannot_be_created_says_why() {
+        let backend = Arc::new(DeferredBackend::new());
+        let mut app = app_picking_labels(backend.clone());
+        backend
+            .refuse
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        for ch in "new".chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        press(&mut app, KeyCode::Enter);
+        assert!(app.folder_picker().is_none());
+        assert!(app.quit_question().is_some());
+        pump_until(&mut app, "the refusal", |app| app.label_creation.is_none());
+
+        assert_eq!(app.mailbox.messages[0].labels, ["Receipts"]);
+        assert_eq!(
+            app.mailbox.status_line.as_deref(),
+            Some("Could not create new: not connected")
+        );
     }
 
     #[test]

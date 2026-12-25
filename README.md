@@ -531,7 +531,7 @@ shows everything as it is.
 - `y` schedules the message for archival.
 - `!` schedules the message to move to spam.
 - `m` schedules the message to move to any folder: type part of its name to narrow the list, and press `Enter`.
-- `l` adds labels to the message and removes them, right away. `Tab` toggles the highlighted label, and `Enter` does so and closes the list. Labels are the folders of your own, on Gmail and JMAP accounts. The one that is open is not listed: use `y` or `m` to take a message out of it. On JMAP accounts, a message that loses the last folder it is in goes to the Archive.
+- `l` adds labels to the message and removes them, right away. `Tab` toggles the highlighted label, and `Enter` does so and closes the list. A name that is not in the list can be created as a new label, with `/` to put it below another one. Labels are the folders of your own, on Gmail and JMAP accounts. The one that is open is not listed: use `y` or `m` to take a message out of it. On JMAP accounts, a message that loses the last folder it is in goes to the Archive.
 - `o` opens the selected or open message in the browser, see [Viewing a message in the browser](#viewing-a-message-in-the-browser).
 - `O` opens it in the web interface of its account, or the current folder if there is no message. This works for Gmail, for Fastmail, and for [other JMAP servers](#jmap-accounts) whose addresses are configured.
 - `|` hands the selected or open message to a command, see [Piping a message to a command](#piping-a-message-to-a-command).

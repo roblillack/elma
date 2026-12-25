@@ -65,29 +65,34 @@
 <rect x="790" y="340" width="10" height="20" fill="#2e3436"/>
 <text x="790" y="355" fill="#d3d3d3" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="200" y="360" width="10" height="20" fill="#2e3436"/>
-<text x="200" y="375" fill="#d3d3d3" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">└</text>
-<rect x="210" y="360" width="30" height="20" fill="#2e3436"/>
-<text x="210" y="375" fill="#ef2929" textLength="30" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">Tab</text>
-<rect x="240" y="360" width="10" height="20" fill="#2e3436"/>
-<text x="240" y="375" fill="#d3d3d3" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">:</text>
-<rect x="250" y="360" width="100" height="20" fill="#2e3436"/>
-<text x="250" y="375" fill="#eeeeec" textLength="100" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Add/Remove</text>
-<rect x="350" y="360" width="20" height="20" fill="#2e3436"/>
-<rect x="370" y="360" width="50" height="20" fill="#2e3436"/>
-<text x="370" y="375" fill="#ef2929" textLength="50" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">Enter</text>
-<rect x="420" y="360" width="10" height="20" fill="#2e3436"/>
-<text x="420" y="375" fill="#d3d3d3" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">:</text>
-<rect x="430" y="360" width="200" height="20" fill="#2e3436"/>
-<text x="430" y="375" fill="#eeeeec" textLength="200" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Add/Remove and close</text>
-<rect x="630" y="360" width="20" height="20" fill="#2e3436"/>
-<rect x="650" y="360" width="30" height="20" fill="#2e3436"/>
-<text x="650" y="375" fill="#ef2929" textLength="30" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">Esc</text>
-<rect x="680" y="360" width="10" height="20" fill="#2e3436"/>
-<text x="680" y="375" fill="#d3d3d3" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">:</text>
-<rect x="690" y="360" width="50" height="20" fill="#2e3436"/>
-<text x="690" y="375" fill="#eeeeec" textLength="50" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Close</text>
-<rect x="740" y="360" width="60" height="20" fill="#2e3436"/>
-<text x="740" y="375" fill="#d3d3d3" textLength="60" lengthAdjust="spacingAndGlyphs" xml:space="preserve">─────┘</text>
+<text x="200" y="375" fill="#d3d3d3" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<rect x="210" y="360" width="580" height="20" fill="#2e3436"/>
+<rect x="790" y="360" width="10" height="20" fill="#2e3436"/>
+<text x="790" y="375" fill="#d3d3d3" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<rect x="200" y="380" width="10" height="20" fill="#2e3436"/>
+<text x="200" y="395" fill="#d3d3d3" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">└</text>
+<rect x="210" y="380" width="30" height="20" fill="#2e3436"/>
+<text x="210" y="395" fill="#ef2929" textLength="30" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">Tab</text>
+<rect x="240" y="380" width="10" height="20" fill="#2e3436"/>
+<text x="240" y="395" fill="#d3d3d3" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">:</text>
+<rect x="250" y="380" width="100" height="20" fill="#2e3436"/>
+<text x="250" y="395" fill="#eeeeec" textLength="100" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Add/Remove</text>
+<rect x="350" y="380" width="20" height="20" fill="#2e3436"/>
+<rect x="370" y="380" width="50" height="20" fill="#2e3436"/>
+<text x="370" y="395" fill="#ef2929" textLength="50" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">Enter</text>
+<rect x="420" y="380" width="10" height="20" fill="#2e3436"/>
+<text x="420" y="395" fill="#d3d3d3" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">:</text>
+<rect x="430" y="380" width="200" height="20" fill="#2e3436"/>
+<text x="430" y="395" fill="#eeeeec" textLength="200" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Add/Remove and close</text>
+<rect x="630" y="380" width="20" height="20" fill="#2e3436"/>
+<rect x="650" y="380" width="30" height="20" fill="#2e3436"/>
+<text x="650" y="395" fill="#ef2929" textLength="30" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">Esc</text>
+<rect x="680" y="380" width="10" height="20" fill="#2e3436"/>
+<text x="680" y="395" fill="#d3d3d3" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">:</text>
+<rect x="690" y="380" width="50" height="20" fill="#2e3436"/>
+<text x="690" y="395" fill="#eeeeec" textLength="50" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Close</text>
+<rect x="740" y="380" width="60" height="20" fill="#2e3436"/>
+<text x="740" y="395" fill="#d3d3d3" textLength="60" lengthAdjust="spacingAndGlyphs" xml:space="preserve">─────┘</text>
 <rect x="0" y="620" width="1000" height="20" fill="#d3d3d3"/>
 <text x="0" y="635" fill="#696969" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Personal • Inbox — message 11/11, 0 scheduled actions, got 0 events — Added Receipts.               </text>
 <rect x="290" y="260" width="10" height="20" fill="#2e3436" fill-opacity="0.4"/>

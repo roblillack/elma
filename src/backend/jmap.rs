@@ -837,6 +837,11 @@ impl MailBackend for JmapBackend {
         true
     }
 
+    fn create_label(&self, name: &str) -> Result<MailboxKind> {
+        let inner = self.inner()?;
+        inner.noting_refusal(inner.runtime.block_on(inner.create_label(name)))
+    }
+
     fn has_web_interface(&self) -> bool {
         self.config.web.message.is_some() || self.config.web.folder.is_some()
     }
@@ -1850,6 +1855,45 @@ impl JmapInner {
         .await
     }
 
+    /// Create the mailbox at `path`, and those above it that are missing.
+    async fn create_label(&self, path: &str) -> Result<MailboxKind> {
+        let (mut parent, mut created, missing) = {
+            let cache = self.mailboxes.lock().await;
+            let (known, missing) = cache.split_path(path);
+            let parent = known.map(|(id, _)| id.clone());
+            let known = known.map_or("", |(_, info)| &info.path);
+            (parent, known.to_string(), missing)
+        };
+        for name in missing {
+            let trace = debug_logging::request(
+                "Mailbox/set",
+                format_args!("create name={name} parentId={parent:?}"),
+            );
+            let id = trace
+                .response(
+                    self.client()
+                        .mailbox_create(name, parent.as_deref(), MailboxRole::None)
+                        .await,
+                    |mailbox| format!("created id={:?}", mailbox.id()),
+                )
+                .with_context(|| format!("creating {name}"))?
+                .take_id();
+            if !created.is_empty() {
+                created.push('/');
+            }
+            created.push_str(name);
+            let info = MailboxInfo {
+                name: name.to_string(),
+                path: created.clone(),
+                total_emails: 0,
+            };
+            self.mailboxes.lock().await.by_id.insert(id.clone(), info);
+            parent = Some(id);
+        }
+        let id = parent.ok_or_else(|| anyhow!("a label needs a name"))?;
+        Ok(MailboxKind::Folder(Folder::intern(&id, &created)))
+    }
+
     /// Take a message out of the mailbox that is `label`.
     async fn remove_label(&self, message_id: MessageId, label: MailboxKind) -> Result<()> {
         let label_id = self.mailbox_id(label).await?;
@@ -2556,6 +2600,22 @@ impl MailboxCache {
     /// The name of the mailbox `id`, with those it is in in front.
     fn path_of(&self, id: &str) -> Option<String> {
         self.by_id.get(id).map(|info| info.path.clone())
+    }
+
+    /// The mailbox that is there already of those `path` leads through, as far
+    /// down as they go, and the names of the rest.
+    fn split_path<'a>(&self, path: &'a str) -> (Option<(&String, &MailboxInfo)>, Vec<&'a str>) {
+        let mut known = path;
+        loop {
+            if let Some(found) = self.by_id.iter().find(|(_, info)| info.path == known) {
+                let rest = path[known.len()..].split('/').skip(1);
+                return (Some(found), rest.collect());
+            }
+            match known.rfind('/') {
+                Some(end) => known = &known[..end],
+                None => return (None, path.split('/').collect()),
+            }
+        }
     }
 
     /// Every mailbox the account has, each as the kind that opens it.
@@ -5278,6 +5338,67 @@ mod tests {
             Some(ids(&["mb-archive"]))
         );
         assert_eq!(without_news(&["mb-news"], None), None);
+    }
+
+    #[test]
+    fn a_new_label_goes_below_what_is_there_of_its_path() {
+        let cache = cache(&[
+            ("mb-projects", "Projects", None),
+            // A name may have a slash in it.
+            ("mb-odd", "Projects/2025/Old", None),
+        ]);
+        let split = |path| {
+            let (known, missing) = cache.split_path(path);
+            (known.map(|(id, _)| id.as_str()), missing)
+        };
+        assert_eq!(split("News"), (None, vec!["News"]));
+        assert_eq!(split("A/B"), (None, vec!["A", "B"]));
+        assert_eq!(split("Projects"), (Some("mb-projects"), vec![]));
+        assert_eq!(
+            split("Projects/Elma/UI"),
+            (Some("mb-projects"), vec!["Elma", "UI"])
+        );
+        assert_eq!(split("Projects/2025/Old/X"), (Some("mb-odd"), vec!["X"]));
+    }
+
+    #[test]
+    fn a_new_label_is_created_as_a_mailbox() {
+        let mut created = 0;
+        let (port, server) = fake_jmap_server_with(5, 0, move |_, body| {
+            body.contains("Mailbox/set").then(|| {
+                created += 1;
+                method_responses(&[(
+                    "Mailbox/set",
+                    serde_json::json!({
+                        "accountId": "u1", "oldState": "1", "newState": "2",
+                        "created": {"c0": {"id": format!("new-{created}")}}
+                    }),
+                )])
+            })
+        });
+        let backend = backend_at(port);
+
+        let label = backend.create_label("Projects/Elma").expect("the label");
+
+        assert_eq!(
+            label,
+            MailboxKind::Folder(Folder::intern("new-2", "Projects/Elma"))
+        );
+        assert!(
+            backend
+                .list_folders()
+                .expect("the folders")
+                .contains(&label)
+        );
+        let seen = server.join().expect("the server thread to finish");
+        let created = |request: usize| {
+            let request: serde_json::Value = serde_json::from_str(&seen[request].body).unwrap();
+            request["methodCalls"][0][1]["create"]["c0"].clone()
+        };
+        assert_eq!(created(3)["name"], "Projects");
+        assert!(created(3)["parentId"].is_null());
+        assert_eq!(created(4)["name"], "Elma");
+        assert_eq!(created(4)["parentId"], "new-1");
     }
 
     /// Adding a label writes the mailboxes back whole, with the new one.
