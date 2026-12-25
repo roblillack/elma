@@ -1,5 +1,7 @@
 //! The help screen: every key of a view, with what it does.
 
+use crate::scroll::Scroll;
+
 /// Which keys a [`HelpScreen`] is about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HelpTopic {
@@ -64,6 +66,7 @@ const MESSAGE_LIST: &[HelpSection] = &[
             ("+, =", "Mark as important"),
             ("-", "Mark as not important"),
             ("o, O", "Open the message, or the folder, on the web"),
+            ("|", "Pipe the message to a command"),
             ("u", "Mark as read or unread"),
         ],
     },
@@ -122,6 +125,7 @@ const MESSAGE_VIEW: &[HelpSection] = &[
             ("+, =", "Mark as important"),
             ("-", "Mark as not important"),
             ("o, O", "Open the message, or the folder, on the web"),
+            ("|", "Pipe the message to a command"),
         ],
     },
     HelpSection {
@@ -204,47 +208,18 @@ const COMPOSE: &[HelpSection] = &[
 /// The help screen while it is open.
 pub(crate) struct HelpScreen {
     topic: HelpTopic,
-    scroll: usize,
-    /// How many of its lines there are, and how many fit, as of the last time
-    /// it was drawn.
-    lines: usize,
-    height: usize,
+    pub(crate) scroll: Scroll,
 }
 
 impl HelpScreen {
     pub(crate) fn new(topic: HelpTopic) -> Self {
         Self {
             topic,
-            scroll: 0,
-            lines: 0,
-            height: 0,
+            scroll: Scroll::default(),
         }
     }
 
     pub(crate) fn topic(&self) -> HelpTopic {
         self.topic
-    }
-
-    pub(crate) fn scroll(&self) -> usize {
-        self.scroll
-    }
-
-    /// Take note of the size it is drawn in, and stay within that.
-    pub(crate) fn set_extent(&mut self, lines: usize, height: usize) {
-        self.lines = lines;
-        self.height = height;
-        self.scroll_by(0);
-    }
-
-    pub(crate) fn height(&self) -> usize {
-        self.height
-    }
-
-    /// Scroll by `delta` lines, no further than to either end.
-    pub(crate) fn scroll_by(&mut self, delta: isize) {
-        self.scroll = self
-            .scroll
-            .saturating_add_signed(delta)
-            .min(self.lines.saturating_sub(self.height));
     }
 }

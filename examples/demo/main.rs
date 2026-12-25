@@ -34,6 +34,8 @@ mod backend;
 mod calendar;
 #[path = "../../src/clock.rs"]
 mod clock;
+#[path = "../../src/command_history.rs"]
+mod command_history;
 #[path = "../../src/compose_body.rs"]
 mod compose_body;
 #[path = "../../src/contacts.rs"]
@@ -52,6 +54,12 @@ mod mouse;
 mod openpgp;
 #[path = "../../src/paths.rs"]
 mod paths;
+#[path = "../../src/private_file.rs"]
+mod private_file;
+#[path = "../../src/scroll.rs"]
+mod scroll;
+#[path = "../../src/shell.rs"]
+mod shell;
 #[path = "../../src/signatures.rs"]
 mod signatures;
 #[path = "../../src/test_harness.rs"]

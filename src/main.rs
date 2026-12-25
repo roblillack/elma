@@ -4,6 +4,7 @@ mod app;
 mod backend;
 mod calendar;
 mod clock;
+mod command_history;
 mod compose_body;
 mod contacts;
 mod help;
@@ -13,6 +14,9 @@ mod model;
 mod mouse;
 mod openpgp;
 mod paths;
+mod private_file;
+mod scroll;
+mod shell;
 mod signatures;
 mod terminal;
 #[cfg(test)]
@@ -44,7 +48,7 @@ use serde::Deserialize;
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Stdio,
     sync::Arc,
     time::Duration,
 };
@@ -149,8 +153,9 @@ fn main() -> Result<()> {
     } else {
         accounts_from_config(config)?
     };
-    // The demo mailbox has nobody in it worth remembering.
-    let remember_recipients = configured.is_some();
+    // The demo mailbox has nobody in it worth remembering, and is to leave no
+    // traces.
+    let keeps_memory = configured.is_some();
     let mut screen = None;
     let Accounts {
         accounts,
@@ -194,8 +199,9 @@ fn main() -> Result<()> {
     app.set_editor(editor);
     app.set_default_signature(default_signature);
     app.set_mouse(mouse);
-    if remember_recipients {
+    if keeps_memory {
         app.set_address_book(contacts::AddressBook::at_default_path());
+        app.set_command_history(command_history::CommandHistory::at_default_path());
     }
     // What was printed above is out of sight while the interface is up.
     let notices: Vec<_> = problems.into_iter().chain(exposure).collect();
@@ -740,7 +746,7 @@ impl Secret {
             Self::Command { command, setting } => (command, setting),
         };
 
-        let output = shell_command(&command)
+        let output = shell::command(&command)
             .stdin(Stdio::inherit())
             .stderr(Stdio::inherit())
             .output()
@@ -755,31 +761,6 @@ impl Secret {
             _ => Err(anyhow!("{setting} printed nothing on its first line")),
         }
     }
-}
-
-/// `command`, to be run by the system's shell, so that it can hold a pipe or
-/// a variable.
-#[cfg(not(windows))]
-fn shell_command(command: &str) -> Command {
-    let mut shell = Command::new("sh");
-    shell.arg("-c").arg(command);
-    shell
-}
-
-/// `command`, to be run by the system's shell, so that it can hold a pipe or
-/// a variable.
-///
-/// `cmd` does not undo the escaping Rust applies to arguments.  It is given
-/// the command as written, in the pair of quotes `/S` makes it strip.
-#[cfg(windows)]
-fn shell_command(command: &str) -> Command {
-    use std::os::windows::process::CommandExt;
-
-    let mut shell = Command::new("cmd");
-    shell
-        .args(["/D", "/S", "/C"])
-        .raw_arg(format!("\"{command}\""));
-    shell
 }
 
 /// Which credential an account signs in with.
