@@ -15,7 +15,7 @@ use crate::app::{
 use crate::calendar::{Answer, Invitation};
 use crate::clock;
 use crate::help::HelpTopic;
-use crate::model::{MailboxKind, MessageAttachment, SecurityInfo, SecurityLevel, format_size};
+use crate::model::{MessageAttachment, SecurityInfo, SecurityLevel, format_size};
 use crate::mouse::{Click, Clicks};
 use crate::signatures;
 use crate::viewer;
@@ -535,7 +535,7 @@ fn render_loading_overlay(
     frame: &mut Frame<'_>,
     area: Rect,
     account: &str,
-    mailbox: MailboxKind,
+    mailbox: impl std::fmt::Display,
     state: &LoadingState,
     surface: Surface,
 ) {
@@ -2911,9 +2911,10 @@ fn pad_to_width(text: &str, width: u16) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        Clicks, LoadPhase, LoadingState, MailboxKind, Surface, Theme, recipients_line,
-        text_field_view, wrap_words,
+        Clicks, LoadPhase, LoadingState, Surface, Theme, recipients_line, text_field_view,
+        wrap_words,
     };
+    use crate::model::MailboxKind;
 
     #[test]
     fn a_long_list_of_recipients_is_counted_rather_than_cut_off() {

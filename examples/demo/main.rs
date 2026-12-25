@@ -28,6 +28,8 @@ mod action_bar;
 mod action_menu;
 #[path = "../../src/app.rs"]
 mod app;
+#[path = "../../src/automation.rs"]
+mod automation;
 #[path = "../../src/backend/mod.rs"]
 mod backend;
 #[path = "../../src/calendar.rs"]

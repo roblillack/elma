@@ -7,6 +7,7 @@
 
 use super::web::WebAddress;
 use crate::{
+    automation,
     backend::{
         ActionStatus, BackendEvent, FAILURES_BEFORE_REPORT, LeafPart, MailBackend, MailboxSnapshot,
         OutgoingMessage, PartRole, compose_address, list_post_address,
@@ -2203,7 +2204,7 @@ impl JmapInner {
         let mut request = client.build();
         let get = request.get_email();
         get.ids(ids.iter().map(|id| id.as_str()));
-        get.properties([
+        let mut properties = vec![
             EmailProperty::Id,
             EmailProperty::From,
             EmailProperty::To,
@@ -2214,7 +2215,11 @@ impl JmapInner {
             EmailProperty::MailboxIds,
             EmailProperty::Keywords,
             EmailProperty::HasAttachment,
-        ]);
+        ];
+        if mailbox == MailboxKind::Archive {
+            properties.extend(automation_headers().map(EmailProperty::Header));
+        }
+        get.properties(properties);
         let trace = debug_logging::request(
             "Email/get",
             format_args!("mailbox={mailbox} ids={} properties=envelope", ids.len()),
@@ -2752,12 +2757,13 @@ struct FetchedEmail {
     mailbox_ids: Vec<String>,
     keywords: Vec<String>,
     has_attachments: bool,
+    automated: bool,
 }
 
 impl FetchedEmail {
     fn from_email(email: JmapEmail) -> Option<Self> {
         let jmap_id = email.id()?.to_string();
-        let from = email
+        let from: Vec<String> = email
             .from()
             .unwrap_or_default()
             .iter()
@@ -2794,6 +2800,15 @@ impl FetchedEmail {
             .map(|k| k.to_string())
             .collect();
         let has_attachments = email.has_attachment();
+        let headers: Vec<(&str, &str)> = automation::HEADERS
+            .into_iter()
+            .zip(automation_headers())
+            .filter_map(|(name, header)| match email.header(&header) {
+                Some(email::HeaderValue::AsText(value)) => Some((name, value.as_str())),
+                _ => None,
+            })
+            .collect();
+        let automated = automation::is_automated(from.first().map_or("", String::as_str), headers);
         Some(Self {
             jmap_id,
             from,
@@ -2805,6 +2820,7 @@ impl FetchedEmail {
             mailbox_ids,
             keywords,
             has_attachments,
+            automated,
         })
     }
 }
@@ -2900,6 +2916,7 @@ fn build_message(
         uid,
         seq,
         has_attachments: data.has_attachments,
+        automated: data.automated,
     })
 }
 
@@ -3269,6 +3286,13 @@ fn mail_followup_to_header() -> email::Header {
 /// message unopenable.
 fn list_post_header() -> email::Header {
     email::Header::as_raw("List-Post", false)
+}
+
+/// The headers that tell automated mail apart, raw for the same reason.
+fn automation_headers() -> impl Iterator<Item = email::Header> {
+    automation::HEADERS
+        .into_iter()
+        .map(|name| email::Header::as_raw(name, false))
 }
 
 /// Recipients as the compose fields take them, quoted where the name needs it
@@ -4521,6 +4545,7 @@ mod tests {
             mailbox_ids: mailbox_ids.iter().map(|id| (*id).to_string()).collect(),
             keywords: keywords.iter().map(|kw| (*kw).to_string()).collect(),
             has_attachments: false,
+            automated: false,
         }
     }
 
@@ -4596,6 +4621,26 @@ mod tests {
         .expect("parsing the canned email");
 
         FetchedEmail::from_email(email).expect("an email with an id builds")
+    }
+
+    #[test]
+    fn a_listed_message_tells_whether_it_is_automated() {
+        let automated = |header: &str, value: serde_json::Value| {
+            let email: JmapEmail = serde_json::from_value(serde_json::json!({
+                "id": "M1",
+                "from": [{"name": "Ada", "email": "ada@example.com"}],
+                header: value,
+            }))
+            .expect("parsing the canned email");
+            FetchedEmail::from_email(email)
+                .expect("an email with an id builds")
+                .automated
+        };
+
+        assert!(automated("header:List-Id", " <dev.example.com>".into()));
+        assert!(automated("header:Precedence", " bulk".into()));
+        assert!(!automated("header:List-Id", serde_json::Value::Null));
+        assert!(!automated("header:Auto-Submitted", " no".into()));
     }
 
     /// `jmap-client` holds `mailboxIds` in an `AHashMap` and hands them over in

@@ -431,6 +431,8 @@ shows everything as it is.
 - `g` go to mailbox:
   - `i` Inbox
   - `a` Archive
+  - `p` People (experimental): the archive -- All Mail on Gmail -- without automated mail, going by
+    senders like `noreply@` and the headers `List-Id`, `List-Unsubscribe`, `Auto-Submitted` and `Precedence`
   - `s` Starred
   - `I` Important
   - `d` Drafts

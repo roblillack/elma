@@ -11,6 +11,7 @@ use std::sync::mpsc::{self, Receiver};
 use anyhow::{Result, anyhow};
 use time::{OffsetDateTime, macros::datetime};
 
+use crate::automation::is_automated;
 use crate::backend::{ActionStatus, BackendEvent, MailBackend, MailboxSnapshot, OutgoingMessage};
 use crate::model::{
     Action, MailboxKind, Message, MessageAttachment, MessageContent, MessageContentPart, MessageId,
@@ -147,6 +148,7 @@ impl Entry {
             uid: 4000 + self.id as u32,
             seq,
             has_attachments: self.has_attachments,
+            automated: is_automated(self.sender, []),
         }
     }
 }

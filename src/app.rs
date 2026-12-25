@@ -113,6 +113,7 @@ fn placeholder_message(seq: u32) -> Message {
         uid: 0,
         seq,
         has_attachments: false,
+        automated: false,
     }
 }
 
@@ -481,25 +482,67 @@ struct OutgoingOperation {
     started: Instant,
 }
 
+/// What the message list is opened on: a mailbox, or the people in it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Listing {
+    mailbox: MailboxKind,
+    /// Leave out what was sent by a machine.
+    people: bool,
+}
+
+impl Listing {
+    /// The archive without the automated mail.
+    const PEOPLE: Self = Self {
+        mailbox: MailboxKind::Archive,
+        people: true,
+    };
+}
+
+impl From<MailboxKind> for Listing {
+    fn from(mailbox: MailboxKind) -> Self {
+        Self {
+            mailbox,
+            people: false,
+        }
+    }
+}
+
+impl std::fmt::Display for Listing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.people {
+            f.write_str("People")
+        } else {
+            self.mailbox.fmt(f)
+        }
+    }
+}
+
 struct SearchState {
     input: TextFieldState,
     focused: bool,
-    filtered_indices: Vec<usize>,
     pre_search_selected: Option<MessageId>,
 }
 
-fn compute_filtered_indices(messages: &[Message], query: &str) -> Vec<usize> {
+/// Whether `message` belongs into a listing of people.
+fn is_from_person(message: &Message) -> bool {
+    !message.is_placeholder() && !message.automated
+}
+
+fn compute_filtered_indices(messages: &[Message], query: &str, people: bool) -> Vec<usize> {
     let terms: Vec<String> = query
         .split_whitespace()
         .map(|t| t.to_ascii_lowercase())
         .collect();
-    if terms.is_empty() {
-        return (0..messages.len()).collect();
-    }
     messages
         .iter()
         .enumerate()
         .filter(|(_, msg)| {
+            if people && !is_from_person(msg) {
+                return false;
+            }
+            if terms.is_empty() {
+                return true;
+            }
             if msg.is_placeholder() {
                 return false;
             }
@@ -556,6 +599,21 @@ pub struct AccountState {
     /// tell whether that list is still the one on screen.
     mailbox_generation: u64,
     search: Option<SearchState>,
+    /// Whether only mail from people is listed.
+    people_only: bool,
+    /// Which of the messages are listed, by index, while a search or
+    /// `people_only` leaves some out.  `selected` counts these then.
+    shown: Option<Vec<usize>>,
+}
+
+impl AccountState {
+    /// What the message list is opened on.
+    fn listing(&self) -> Listing {
+        Listing {
+            mailbox: self.current_mailbox,
+            people: self.people_only,
+        }
+    }
 }
 
 /// Which screen the UI is currently rendering.
@@ -578,7 +636,7 @@ enum ScheduleOutcome {
 
 #[derive(Clone, Copy)]
 enum NavigationTarget {
-    Mailbox(MailboxKind),
+    Mailbox(Listing),
     Account(usize),
     /// The mailbox that is open, loaded again.
     Refresh,
@@ -2591,7 +2649,7 @@ struct ShortcutItem {
 
 #[derive(Clone, Copy)]
 enum ShortcutAction {
-    SwitchMailbox(MailboxKind),
+    SwitchMailbox(Listing),
     SwitchAccount(usize),
     /// Open the [`FolderPicker`], for a mailbox that has no key of its own.
     PickFolder,
@@ -2611,6 +2669,7 @@ impl ShortcutMenuState {
             ShortcutItem::mailbox('t', "Sent", MailboxKind::Sent),
             ShortcutItem::mailbox('d', "Drafts", MailboxKind::Drafts),
             ShortcutItem::mailbox('a', "Archive", MailboxKind::Archive),
+            ShortcutItem::mailbox('p', "People", Listing::PEOPLE),
             ShortcutItem::mailbox('S', "Spam", MailboxKind::Spam),
             ShortcutItem::mailbox('T', "Trash", MailboxKind::Trash),
             ShortcutItem {
@@ -2664,11 +2723,11 @@ impl ShortcutMenu {
 }
 
 impl ShortcutItem {
-    fn mailbox(key: char, description: &'static str, mailbox: MailboxKind) -> Self {
+    fn mailbox(key: char, description: &'static str, listing: impl Into<Listing>) -> Self {
         Self {
             key,
             description: description.to_string(),
-            action: ShortcutAction::SwitchMailbox(mailbox),
+            action: ShortcutAction::SwitchMailbox(listing.into()),
         }
     }
 
@@ -2938,6 +2997,8 @@ impl App {
                     current_mailbox: MailboxKind::Inbox,
                     mailbox_generation: 0,
                     search: None,
+                    people_only: false,
+                    shown: None,
                 }
             })
             .collect::<Vec<_>>();
@@ -2973,7 +3034,7 @@ impl App {
         };
 
         for index in 0..app.accounts.len() {
-            app.begin_mailbox_load_for(index, MailboxKind::Inbox, None)?;
+            app.begin_mailbox_load_for(index, MailboxKind::Inbox.into(), None)?;
         }
 
         Ok(app)
@@ -3501,7 +3562,7 @@ impl App {
                     self.folder_picker = None;
                     match purpose {
                         FolderPurpose::Open => {
-                            self.begin_navigation(NavigationTarget::Mailbox(target))?;
+                            self.begin_navigation(NavigationTarget::Mailbox(target.into()))?;
                         }
                         FolderPurpose::Move => self.schedule_move(target),
                     }
@@ -3897,7 +3958,7 @@ impl App {
         result
     }
 
-    fn begin_mailbox_load(&mut self, target: MailboxKind, status: Option<String>) -> Result<()> {
+    fn begin_mailbox_load(&mut self, target: Listing, status: Option<String>) -> Result<()> {
         self.begin_mailbox_load_for(self.active_account, target, status)
     }
 
@@ -3905,14 +3966,14 @@ impl App {
     fn begin_mailbox_load_for(
         &mut self,
         index: usize,
-        target: MailboxKind,
+        target: Listing,
         status: Option<String>,
     ) -> Result<()> {
         let backend = Arc::clone(&self.accounts[index].backend);
         let status_for_finish = status.clone();
         let (sender, receiver) = std::sync::mpsc::channel();
 
-        thread::spawn(move || match backend.load_mailbox(target) {
+        thread::spawn(move || match backend.load_mailbox(target.mailbox) {
             Ok((mut snapshot, events)) => {
                 snapshot.messages.sort_by_key(|msg| msg.seq);
                 let total = snapshot.total;
@@ -3961,7 +4022,9 @@ impl App {
             account.message_loader = None;
             account.message_view = None;
             account.search = None;
-            account.current_mailbox = target;
+            account.current_mailbox = target.mailbox;
+            account.people_only = target.people;
+            account.shown = target.people.then(Vec::new);
             account.mailbox_generation += 1;
             account.mailbox.messages.clear();
             account.mailbox.selected = None;
@@ -3976,8 +4039,9 @@ impl App {
         Ok(())
     }
 
-    fn switch_mailbox(&mut self, target: MailboxKind) -> Result<()> {
-        if target == self.current_mailbox {
+    fn switch_mailbox(&mut self, target: impl Into<Listing>) -> Result<()> {
+        let target = target.into();
+        if target == self.listing() {
             if self.mailbox_load_failed() {
                 return self.refresh_mailbox();
             }
@@ -4004,7 +4068,7 @@ impl App {
     }
 
     fn reload_current_mailbox(&mut self) -> Result<()> {
-        let target = self.current_mailbox;
+        let target = self.listing();
         let selected = self.selected_message_id();
         self.begin_mailbox_load(target, None)?;
         self.current_account_mut().reselect = selected;
@@ -4027,7 +4091,7 @@ impl App {
         self.normalize_scroll();
         self.sync_message_view_state();
         let name = self.name.clone();
-        let mailbox = self.current_mailbox;
+        let mailbox = self.listing();
         self.mailbox.status_line = Some(format!("Switched to {name} ({mailbox})."));
 
         // An account whose startup load failed would otherwise stay empty for
@@ -4066,7 +4130,7 @@ impl App {
         // Read before the list shifts: with a search open, the selection is a
         // position among the matches and is rebuilt around this id below.
         let selected_id = self.selected_message_id();
-        let searching = self.search.is_some();
+        let filtered = self.shown.is_some();
 
         let removed_id;
         {
@@ -4075,7 +4139,7 @@ impl App {
             removed_id = removed.id;
             resequence_messages(&mut mailbox.messages);
 
-            if !searching && let Some(selected) = mailbox.selected {
+            if !filtered && let Some(selected) = mailbox.selected {
                 if mailbox.messages.is_empty() {
                     mailbox.selected = None;
                 } else if selected >= mailbox.messages.len() {
@@ -4096,7 +4160,7 @@ impl App {
             self.set_message_view(None);
         }
 
-        if searching {
+        if filtered {
             self.refilter_keeping(selected_id);
         }
         self.normalize_scroll();
@@ -4176,6 +4240,7 @@ impl App {
     /// at a background one.
     fn drain_backend_events(&mut self) {
         let mut refresh = false;
+        let people_only = self.people_only;
         let current_id = self
             .current_account()
             .message_view
@@ -4218,7 +4283,7 @@ impl App {
                     } else {
                         mailbox.messages[index] = message;
                     }
-                    if mailbox.selected.is_none() {
+                    if mailbox.selected.is_none() && !people_only {
                         mailbox.selected = last_loaded_index(&mailbox.messages);
                     }
                     refresh = true;
@@ -4259,7 +4324,7 @@ impl App {
 
         if refresh {
             self.update_selection_after_refresh(current_id);
-            if self.search.is_some() {
+            if self.shown.is_some() {
                 self.recompute_search_filter();
             }
         }
@@ -4330,7 +4395,7 @@ impl App {
     fn apply_mailbox_loader_update(&mut self, update: MailboxLoadUpdate) {
         match update {
             MailboxLoadUpdate::Started { total } => {
-                let current = self.current_mailbox;
+                let current = self.listing();
                 // The backend got far enough to answer, so there is a session
                 // from here on and the next folder change is not a reconnect.
                 self.connected = true;
@@ -4339,6 +4404,9 @@ impl App {
                     ensure_placeholder_capacity(&mut self.mailbox.messages, total);
                     self.mailbox.selected = Some(total.saturating_sub(1));
                 } else {
+                    self.mailbox.selected = None;
+                }
+                if self.people_only {
                     self.mailbox.selected = None;
                 }
                 self.normalize_scroll();
@@ -4359,7 +4427,7 @@ impl App {
                     Some(format!("Loading {current}: {completed}/{total} messages"));
             }
             MailboxLoadUpdate::Batch(messages) => {
-                let current = self.current_mailbox;
+                let current = self.listing();
                 for message in messages {
                     if message.seq == 0 {
                         continue;
@@ -4387,11 +4455,8 @@ impl App {
 
                 // A search opened while the list fills in keeps its own
                 // selection; the filter below is rebuilt around it.
-                if self.search.is_none()
-                    && let Some(last_loaded) = last_loaded_index(&self.mailbox.messages)
-                {
-                    self.mailbox.selected = Some(last_loaded);
-                    self.normalize_scroll();
+                if self.search.is_none() {
+                    self.select_newest();
                 }
 
                 if let Some(progress) = self.mailbox_load_progress.as_ref()
@@ -4421,7 +4486,7 @@ impl App {
                 self.mailbox.status_line = status.or_else(|| self.notice.take()).or_else(|| {
                     Some(format!(
                         "Loaded {loaded}/{total} messages in {}.",
-                        self.current_mailbox
+                        self.listing()
                     ))
                 });
                 let reselect = self.current_account_mut().reselect.take();
@@ -4433,19 +4498,23 @@ impl App {
                             .iter()
                             .position(|message| message.id == id)
                     });
-                    if let Some(index) = previous {
+                    if self.people_only {
+                        self.select_newest();
+                        if previous.is_some() {
+                            self.refilter_keeping(reselect);
+                        }
+                    } else if let Some(index) = previous {
                         self.mailbox.selected = Some(index);
                         self.normalize_scroll();
-                    } else if let Some(last_loaded) = last_loaded_index(&self.mailbox.messages) {
-                        self.mailbox.selected = Some(last_loaded);
-                        self.normalize_scroll();
+                    } else if loaded > 0 {
+                        self.select_newest();
                     } else if total > 0 {
                         self.mailbox.selected = Some(total - 1);
                     }
                 }
             }
             MailboxLoadUpdate::Failed(message) => {
-                let target = self.current_mailbox;
+                let target = self.listing();
                 self.mailbox_loader = None;
                 self.mailbox_load_progress = None;
                 // Kept rather than cleared: with no messages to fall back on,
@@ -4456,7 +4525,7 @@ impl App {
                 self.mailbox.status_line = Some(format!("Failed to load {target}: {message}"));
             }
         }
-        if self.search.is_some() {
+        if self.shown.is_some() {
             self.recompute_search_filter();
         }
     }
@@ -4582,7 +4651,7 @@ impl App {
                         }
                     }
                     resequence_messages(&mut self.mailbox.messages);
-                    if self.search.is_some() {
+                    if self.shown.is_some() {
                         self.refilter_keeping(selected_id);
                     } else if let Some(index) = selected_id
                         .and_then(|id| self.mailbox.messages.iter().position(|m| m.id == id))
@@ -4603,7 +4672,7 @@ impl App {
             }
 
             self.sync_message_view_state();
-            if self.search.is_some() {
+            if self.shown.is_some() {
                 self.recompute_search_filter();
             }
             if let Some(idx) = self.mailbox.selected
@@ -4615,7 +4684,7 @@ impl App {
 
             if self.visible_message_count() == 0 {
                 self.mailbox.selected = None;
-                if self.search.is_none() {
+                if self.shown.is_none() {
                     self.message_view = None;
                 }
             }
@@ -4633,9 +4702,8 @@ impl App {
     }
 
     pub(crate) fn visible_messages(&self) -> Vec<&Message> {
-        if let Some(search) = &self.search {
-            search
-                .filtered_indices
+        if let Some(shown) = &self.shown {
+            shown
                 .iter()
                 .filter_map(|&idx| self.mailbox.messages.get(idx))
                 .collect()
@@ -4645,8 +4713,8 @@ impl App {
     }
 
     fn visible_message_count(&self) -> usize {
-        if let Some(search) = &self.search {
-            search.filtered_indices.len()
+        if let Some(shown) = &self.shown {
+            shown.len()
         } else {
             self.mailbox.messages.len()
         }
@@ -4655,8 +4723,8 @@ impl App {
     /// Map the visible selection index to the real index in `mailbox.messages`.
     fn real_selected_index(&self) -> Option<usize> {
         let selected = self.mailbox.selected?;
-        if let Some(search) = &self.search {
-            search.filtered_indices.get(selected).copied()
+        if let Some(shown) = &self.shown {
+            shown.get(selected).copied()
         } else {
             Some(selected)
         }
@@ -4682,26 +4750,41 @@ impl App {
             .map(|msg| msg.id)
     }
 
+    /// Select the last message listed.
+    fn select_newest(&mut self) {
+        if self.shown.is_some() {
+            self.refilter_keeping(None);
+            self.mailbox.selected = self.visible_message_count().checked_sub(1);
+        } else if let Some(last_loaded) = last_loaded_index(&self.mailbox.messages) {
+            self.mailbox.selected = Some(last_loaded);
+        }
+        self.normalize_scroll();
+    }
+
     fn recompute_search_filter(&mut self) {
         let keep = self.selected_message_id();
         self.refilter_keeping(keep);
     }
 
-    /// Rebuild the search filter and select `keep` among the matches.
+    /// Rebuild the list of messages shown and select `keep` among them.
     ///
-    /// With a search open, `selected` counts matches rather than messages.
+    /// With a search open, or only people listed, `selected` counts matches
+    /// rather than messages.
     /// Once the list has changed underneath the filter, the old position no
     /// longer says which message it was, so callers that reshuffle the list
     /// pass the id they read before they did.
     fn refilter_keeping(&mut self, keep: Option<MessageId>) {
-        if self.search.is_none() {
+        if self.shown.is_none() {
             return;
         }
         let previously_selected_id = keep;
         let prev_selected = self.mailbox.selected.unwrap_or(0);
 
-        let query = self.search.as_ref().unwrap().input.value.clone();
-        let new_indices = compute_filtered_indices(&self.mailbox.messages, &query);
+        let query = self
+            .search
+            .as_ref()
+            .map_or("", |search| search.input.value.as_str());
+        let new_indices = compute_filtered_indices(&self.mailbox.messages, query, self.people_only);
         let filtered_len = new_indices.len();
 
         // Find the visible position of the previously selected message.
@@ -4717,12 +4800,20 @@ impl App {
             }
         }
 
-        self.search.as_mut().unwrap().filtered_indices = new_indices;
+        self.shown = Some(new_indices);
 
         if let Some(visible_pos) = restored_pos {
+            // Older mail keeps turning up above while People fills: the rows
+            // on screen stay where they are.
+            if self.search.is_none() && self.mailbox.selected.is_some() {
+                self.mailbox.scroll_top =
+                    (self.mailbox.scroll_top + visible_pos).saturating_sub(prev_selected);
+            }
             self.mailbox.selected = Some(visible_pos);
         } else if filtered_len == 0 {
             self.mailbox.selected = None;
+        } else if self.search.is_none() && self.mailbox.selected.is_none() {
+            self.mailbox.selected = Some(filtered_len - 1);
         } else {
             self.mailbox.selected = Some(prev_selected.min(filtered_len - 1));
         }
@@ -4957,7 +5048,15 @@ impl App {
     }
 
     pub(crate) fn inbox_info_bar(&self) -> String {
-        let total = self.mailbox.messages.len();
+        let total = if self.people_only {
+            self.mailbox
+                .messages
+                .iter()
+                .filter(|message| is_from_person(message))
+                .count()
+        } else {
+            self.mailbox.messages.len()
+        };
         let visible = self.visible_message_count();
         let selected = self
             .mailbox
@@ -4968,14 +5067,14 @@ impl App {
             format!(
                 "{} • {} — {visible} matches of {total} messages, message {selected}/{visible}, {} scheduled",
                 self.name,
-                self.current_mailbox,
+                self.listing(),
                 self.scheduled_actions.len(),
             )
         } else {
             format!(
                 "{} • {} — message {selected}/{total}, {} scheduled actions, got {} events",
                 self.name,
-                self.current_mailbox,
+                self.listing(),
                 self.scheduled_actions.len(),
                 self.mailbox.event_count
             )
@@ -5087,7 +5186,7 @@ impl App {
     /// rather than over the top of what the user came to read.  This covers the
     /// cold start, switching accounts and switching mailboxes alike, because all
     /// three go through [`Self::begin_mailbox_load_for`].
-    pub(crate) fn loading_overlay(&self) -> Option<(&str, MailboxKind, &LoadingState)> {
+    pub(crate) fn loading_overlay(&self) -> Option<(&str, Listing, &LoadingState)> {
         let loading = self.loading.as_ref()?;
         if self
             .mailbox
@@ -5097,7 +5196,7 @@ impl App {
         {
             return None;
         }
-        Some((self.name.as_str(), self.current_mailbox, loading))
+        Some((self.name.as_str(), self.listing(), loading))
     }
 
     /// Label and elapsed time of the message body loading in the background.
@@ -5132,11 +5231,12 @@ impl App {
             .real_selected_index()
             .and_then(|idx| self.mailbox.messages.get(idx))
             .map(|msg| msg.id);
-        let filtered_indices = (0..self.mailbox.messages.len()).collect();
+        if self.shown.is_none() {
+            self.shown = Some((0..self.mailbox.messages.len()).collect());
+        }
         self.search = Some(SearchState {
             input: TextFieldState::default(),
             focused: true,
-            filtered_indices,
             pre_search_selected,
         });
     }
@@ -5144,6 +5244,11 @@ impl App {
     fn close_search(&mut self) {
         let pre_search_id = self.search.as_ref().and_then(|s| s.pre_search_selected);
         self.search = None;
+        if self.people_only {
+            self.refilter_keeping(pre_search_id);
+            return;
+        }
+        self.shown = None;
         // Restore selection to the pre-search message.
         if let Some(id) = pre_search_id
             && let Some((idx, _)) = self
@@ -7930,7 +8035,7 @@ impl App {
             self.mailbox.selected = None;
             self.message_view = None;
             self.refilter_keeping(None);
-        } else if self.search.is_some() {
+        } else if self.shown.is_some() {
             // The old filtered indices are stale now; rebuild them around the
             // message the cursor was on.  If that one was removed, the cursor
             // keeps its position among the matches, clamped.
@@ -8045,11 +8150,8 @@ impl App {
 
         // The selection may have moved on while the body loaded; bring it back
         // to the message the viewer is about to show, so the two agree.
-        let visible_idx = match &self.search {
-            Some(search) => search
-                .filtered_indices
-                .iter()
-                .position(|&idx| idx == real_idx),
+        let visible_idx = match &self.shown {
+            Some(shown) => shown.iter().position(|&idx| idx == real_idx),
             None => Some(real_idx),
         };
         if visible_idx.is_some() {
@@ -8085,9 +8187,8 @@ impl App {
             return Ok(());
         }
         // Find the current visible position.
-        let visible_pos = if let Some(search) = &self.search {
-            search
-                .filtered_indices
+        let visible_pos = if let Some(shown) = &self.shown {
+            shown
                 .iter()
                 .position(|&idx| idx == current.message_index)
                 .unwrap_or(0)
@@ -8137,7 +8238,7 @@ impl App {
             return;
         }
 
-        if self.search.is_some() {
+        if self.shown.is_some() {
             // `selected` counts matches here, so the message index below would
             // land on whichever match happens to sit at that position.
             let keep = current_id.or_else(|| self.selected_message_id());
@@ -8923,6 +9024,7 @@ mod tests {
             uid: id as u32,
             seq: id as u32,
             has_attachments: false,
+            automated: false,
         }
     }
 
@@ -9050,6 +9152,8 @@ mod tests {
             current_mailbox: MailboxKind::Inbox,
             mailbox_generation: 0,
             search: None,
+            people_only: false,
+            shown: None,
         };
 
         App {
@@ -10806,6 +10910,128 @@ mod tests {
         app
     }
 
+    /// People, with 2, 4 and 6 of 1 to 6 written by one.
+    fn people_app() -> App {
+        let messages = (1..=6)
+            .map(|id| Message {
+                automated: id % 2 == 1,
+                ..make_message(id, MessageStatus::Read)
+            })
+            .collect();
+        let mut app = test_app(messages);
+        app.current_mailbox = MailboxKind::Archive;
+        app.people_only = true;
+        app.shown = Some(Vec::new());
+        app.select_newest();
+        app
+    }
+
+    fn shown_ids(app: &App) -> Vec<MessageId> {
+        app.visible_messages().iter().map(|msg| msg.id).collect()
+    }
+
+    #[test]
+    fn g_p_opens_the_archive_without_automated_mail() {
+        let mut app = test_app(vec![make_message(1, MessageStatus::Read)]);
+        press(&mut app, KeyCode::Char('g'));
+        press(&mut app, KeyCode::Char('p'));
+
+        assert_eq!(app.listing(), Listing::PEOPLE);
+        assert_eq!(app.current_mailbox, MailboxKind::Archive);
+
+        // The archive itself is another listing, not the one already open.
+        press(&mut app, KeyCode::Char('g'));
+        press(&mut app, KeyCode::Char('a'));
+        assert_eq!(app.listing(), MailboxKind::Archive.into());
+        assert!(app.shown.is_none());
+    }
+
+    #[test]
+    fn people_loads_onto_the_newest_message_of_a_person() {
+        let mut app = people_app();
+        app.apply_mailbox_loader_update(MailboxLoadUpdate::Started { total: 5 });
+        assert!(shown_ids(&app).is_empty());
+        assert_eq!(app.mailbox.selected, None);
+
+        for ids in [2..=3, 4..=5] {
+            let batch = ids
+                .map(|id| Message {
+                    automated: id == 5,
+                    seq: id as u32,
+                    ..make_message(id, MessageStatus::Read)
+                })
+                .collect();
+            app.apply_mailbox_loader_update(MailboxLoadUpdate::Batch(batch));
+        }
+        let (_sender, events) = mpsc::channel();
+        app.apply_mailbox_loader_update(MailboxLoadUpdate::Finished {
+            events,
+            status: None,
+        });
+
+        assert_eq!(shown_ids(&app), [2, 3, 4]);
+        assert_eq!(app.selected_message_id(), Some(4));
+    }
+
+    #[test]
+    fn refreshing_people_keeps_the_selection() {
+        let mut app = people_app();
+        app.reselect = Some(4);
+        let (_sender, events) = mpsc::channel();
+        app.apply_mailbox_loader_update(MailboxLoadUpdate::Finished {
+            events,
+            status: None,
+        });
+        assert_eq!(app.selected_message_id(), Some(4));
+    }
+
+    #[test]
+    fn mail_arriving_in_people_is_listed_only_from_a_person() {
+        let mut app = people_app();
+        let events = subscribe(&mut app);
+        for (id, automated) in [(7, true), (8, false)] {
+            let message = Message {
+                automated,
+                seq: 0,
+                ..make_message(id, MessageStatus::New)
+            };
+            events.send(BackendEvent::NewMessage(message)).unwrap();
+        }
+        app.poll_backend_events();
+
+        assert_eq!(shown_ids(&app), [2, 4, 6, 8]);
+        assert_eq!(app.selected_message_id(), Some(6));
+    }
+
+    #[test]
+    fn a_search_in_people_stays_among_them() {
+        let mut app = people_app();
+        app.mailbox.messages[0].subject = "lunch".to_string();
+        app.mailbox.messages[1].subject = "lunch".to_string();
+
+        press(&mut app, KeyCode::Char('/'));
+        for ch in "lunch".chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        assert_eq!(shown_ids(&app), [2]);
+
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(shown_ids(&app), [2, 4, 6]);
+        assert_eq!(app.selected_message_id(), Some(6));
+    }
+
+    #[test]
+    fn deleting_in_people_takes_the_selected_message() {
+        let mut app = people_app();
+        app.mailbox.selected = Some(1);
+        press(&mut app, KeyCode::Char('d'));
+        assert_eq!(app.scheduled_actions[0].message_id, 4);
+
+        press(&mut app, KeyCode::Char('$'));
+        assert_eq!(shown_ids(&app), [2, 6]);
+        assert_eq!(app.selected_message_id(), Some(6));
+    }
+
     fn select_match(app: &mut App, id: MessageId) {
         let real = app
             .mailbox
@@ -10814,10 +11040,9 @@ mod tests {
             .position(|msg| msg.id == id)
             .unwrap();
         let visible = app
-            .search
+            .shown
             .as_ref()
             .unwrap()
-            .filtered_indices
             .iter()
             .position(|&idx| idx == real)
             .unwrap();
@@ -12523,7 +12748,7 @@ mod tests {
             .loading_overlay()
             .expect("an account that has not connected yet must explain itself");
         assert_eq!(name, "Work");
-        assert_eq!(mailbox, MailboxKind::Inbox);
+        assert_eq!(mailbox, MailboxKind::Inbox.into());
         assert_eq!(state.phase, LoadPhase::Connecting);
 
         release.send(()).expect("release the backend");
@@ -12650,7 +12875,7 @@ mod tests {
         let (_, mailbox, state) = app
             .loading_overlay()
             .expect("an empty list mid-switch must explain itself");
-        assert_eq!(mailbox, MailboxKind::Archive);
+        assert_eq!(mailbox, MailboxKind::Archive.into());
         // Not `Connecting`: the session from the inbox load is still up, and
         // claiming otherwise reads as though every folder switch reconnected.
         assert_eq!(state.phase, LoadPhase::Opening);

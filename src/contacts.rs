@@ -1,6 +1,7 @@
 //! The people to suggest as recipients: those the user has written to, which
 //! are remembered in a file, and those in the messages that are loaded.
 
+use crate::automation;
 use crate::backend::compose_address;
 use anyhow::{Context, Result};
 use lettre::Address;
@@ -59,17 +60,7 @@ impl Contact {
 
     /// Whether nobody reads what is sent there.
     fn is_automatic(&self) -> bool {
-        let local: String = self
-            .address
-            .split('@')
-            .next()
-            .unwrap_or_default()
-            .chars()
-            .filter(|ch| ch.is_alphanumeric())
-            .collect();
-        ["noreply", "donotreply", "mailerdaemon", "bounce"]
-            .iter()
-            .any(|word| local.contains(word))
+        automation::is_noreply(&self.address)
     }
 
     /// Whether every one of the words begins a part of the name or address.
