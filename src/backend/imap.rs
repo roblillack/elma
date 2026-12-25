@@ -2354,6 +2354,9 @@ impl ImapInner {
             );
             if let Err(err) = self.ensure_connected().await {
                 log_backend_event("BACKEND", &format!("backfill could not reconnect: {err:?}"));
+                // The IDLE task tries for as long as it takes, and starts
+                // another backfill once it gets through.
+                self.state.lock().await.backfill_due = true;
                 return;
             }
         }
@@ -3243,7 +3246,7 @@ impl ImapInner {
                 .await
                 .context("reading FETCH response")?
             else {
-                return Err(anyhow!("IMAP connection closed during FETCH"));
+                return Err(ConnectionLost.into());
             };
 
             let parsed = response.parsed();
@@ -5836,6 +5839,8 @@ mod fake_server {
         pub(super) refuse_backfill: bool,
         /// Refuse to log anyone in.
         pub(super) refuse_logins: bool,
+        /// Refuse to do so once.
+        pub(super) refuse_next_login: bool,
         /// What Gmail has in All Mail, all of it one thread: the UID there,
         /// the number in the Message-ID, and that of the message it answers.
         pub(super) all_mail: Vec<(u32, u32, u32)>,
@@ -5871,6 +5876,12 @@ mod fake_server {
     }
 
     impl Account {
+        pub(super) fn hang_up(&mut self) {
+            for connection in self.connections.drain(..) {
+                let _ = connection.shutdown(Shutdown::Both);
+            }
+        }
+
         /// Change whether `uid` is read, and take note of that.
         pub(super) fn mark(&mut self, uid: u32, is_read: bool) {
             self.seen.retain(|seen| *seen != uid);
@@ -5940,9 +5951,7 @@ mod fake_server {
         pub(super) fn disconnect(&self, change: impl FnOnce(&mut Account)) {
             let mut account = self.account();
             change(&mut account);
-            for connection in account.connections.drain(..) {
-                let _ = connection.shutdown(Shutdown::Both);
-            }
+            account.hang_up();
         }
 
         /// Wait until the client has nothing left to do but listen.
@@ -6122,7 +6131,9 @@ mod fake_server {
             let mut account = self.account();
             let count = account.uids.len();
             let ok = format!("{tag} OK done\r\n");
-            if command.starts_with("LOGIN") && account.refuse_logins {
+            if command.starts_with("LOGIN")
+                && (account.refuse_logins | std::mem::take(&mut account.refuse_next_login))
+            {
                 return format!("{tag} NO try again later\r\n");
             }
             if account
@@ -8647,6 +8658,20 @@ mod tests {
         // And carries on from there.
         server.account().uids.push(11);
         assert_eq!(events_until(&events, 11), ["new 11"]);
+    }
+
+    /// The machine goes to sleep with only part of the mailbox loaded.
+    #[test]
+    fn loading_a_mailbox_goes_on_once_the_connection_is_back() {
+        let server = cached_account(1..=450, None);
+        server.account().meanwhile = Some(("FETCH 151:250 ", |account| {
+            account.refuse_next_login = true;
+            account.hang_up();
+            String::new()
+        }));
+        let backend = plain_account(&server, server.address());
+        let (_snapshot, _events) = backend.load_mailbox(MailboxKind::Inbox).expect("the inbox");
+        wait_for_backfill(&server, &backend);
     }
 
     /// The same number of messages as before is no sign of nothing having
