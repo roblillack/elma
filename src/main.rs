@@ -10,6 +10,7 @@ mod command_history;
 mod compose_body;
 mod contacts;
 mod help;
+mod links;
 mod mail_html;
 mod mailto;
 mod model;

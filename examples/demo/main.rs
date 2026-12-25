@@ -46,6 +46,8 @@ mod compose_body;
 mod contacts;
 #[path = "../../src/help.rs"]
 mod help;
+#[path = "../../src/links.rs"]
+mod links;
 #[path = "../../src/mail_html.rs"]
 mod mail_html;
 #[path = "../../src/mailto.rs"]

@@ -15,6 +15,7 @@ use crate::app::{
 use crate::calendar::{Answer, Invitation};
 use crate::clock;
 use crate::help::HelpTopic;
+use crate::links::{Link, LinkPicker};
 use crate::model::{MailboxKind, MessageAttachment, SecurityInfo, SecurityLevel, format_size};
 use crate::mouse::{Click, Clicks};
 use crate::signatures;
@@ -160,6 +161,10 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App, theme: Theme) {
         if let Some(cursor) = render_text_prompt(frame, area, &prompt, theme.focused(), &clicks) {
             frame.set_cursor_position(cursor);
         }
+    }
+
+    if let Some(picker) = app.link_picker() {
+        render_link_picker(frame, picker, theme.focused(), &clicks);
     }
 
     render_piped_message(frame, app, theme.focused());
@@ -2292,6 +2297,128 @@ fn render_folder_picker(
     let max_x = layout[0].x + layout[0].width.saturating_sub(1);
     let cursor_x = (layout[0].x + label_width + cursor_col).min(max_x);
     Some((cursor_x, layout[0].y))
+}
+
+/// List the links of a message, with the full address of the selected one below.
+fn render_link_picker(
+    frame: &mut Frame<'_>,
+    picker: &LinkPicker,
+    surface: Surface,
+    clicks: &Clicks,
+) {
+    const HINTS: [(&str, &str); 3] = [("Up/Down", "Pick"), ("Enter", "Open"), ("Esc", "Close")];
+    // The frame, and a line between the list and the address.
+    const AROUND: u16 = 3;
+    let screen = frame.area();
+    let width = screen.width.saturating_sub(4).min(80);
+    let max_height = screen.height.saturating_sub(2);
+    if width < 20 || max_height < AROUND + 2 {
+        return;
+    }
+    let text_width = usize::from(width) - 4;
+
+    // Sized by the longest address, so that the box holds still while another
+    // one is picked.
+    let links = picker.links();
+    let url_rows = links
+        .iter()
+        .map(|link| link.url.as_str().len().div_ceil(text_width))
+        .max()
+        .unwrap_or(1);
+    let rows = max_height - AROUND;
+    let url_rows = url_rows.min(usize::from(rows / 2).max(1)) as u16;
+    let list_rows = links.len().min(usize::from(rows - url_rows)) as u16;
+    let height = list_rows + url_rows + AROUND;
+    let area = Rect::new(
+        screen.x + (screen.width - width) / 2,
+        screen.y + (screen.height - height) / 2,
+        width,
+        height,
+    );
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .style(surface.style())
+        .border_style(surface.border_style())
+        .border_type(surface.border_type())
+        .title_top(surface.title("Links"))
+        .title_bottom(surface.key_hints(&HINTS))
+        .padding(Padding::horizontal(1));
+    let [list_area, _, url_area] = Layout::vertical([
+        Constraint::Length(list_rows),
+        Constraint::Length(1),
+        Constraint::Length(url_rows),
+    ])
+    .areas(block.inner(area));
+    clicks.add(screen, Click::Dismiss);
+    clicks.add(area, Click::Nothing);
+    clicks.add_hints(area, &HINTS);
+    frame.render_widget(Clear, area);
+    frame.render_widget(block, area);
+
+    let top = (picker.selected() + 1).saturating_sub(list_rows.into());
+    for ((index, link), row) in links.iter().enumerate().skip(top).zip(list_area.rows()) {
+        clicks.add(row, Click::Link(index));
+        let is_selected = index == picker.selected();
+        let marker = if is_selected { "▶ " } else { "  " };
+        let text = match link.text.as_str() {
+            "" => link.url.as_str(),
+            text => text,
+        };
+        let text = fit_text_with_padding(text, text_width - 2, true);
+        let style = match is_selected {
+            true => surface.select_style(),
+            false => surface.text_style(),
+        };
+        frame.render_widget(Line::styled(format!("{marker}{text}"), style), row);
+    }
+    frame.render_widget(
+        Paragraph::new(link_target_lines(
+            picker.selected_link(),
+            text_width,
+            url_rows.into(),
+            surface,
+        )),
+        url_area,
+    );
+}
+
+/// The address of a link, with the part that says whose it is standing out.
+///
+/// It is cut off if it takes more than `max_rows`, but never at the start.
+fn link_target_lines(
+    link: &Link,
+    width: usize,
+    max_rows: usize,
+    surface: Surface,
+) -> Vec<Line<'static>> {
+    // A URL is ASCII all the way through, once it was parsed.
+    let url = link.url.as_str();
+    let host = link.url.host_str().map_or(0..0, |host| {
+        let start = link.url[..url::Position::BeforeHost].len();
+        start..start + host.len()
+    });
+    let mut chars: Vec<(char, bool)> = url
+        .char_indices()
+        .map(|(at, ch)| (ch, host.contains(&at)))
+        .collect();
+    if chars.len() > width * max_rows {
+        chars.truncate(width * max_rows - 1);
+        chars.push(('…', false));
+    }
+    chars
+        .chunks(width)
+        .map(|row| {
+            let runs = row.chunk_by(|(_, one), (_, other)| one == other);
+            let spans = runs.map(|run| {
+                let text: String = run.iter().map(|(ch, _)| ch).collect();
+                match run[0].1 {
+                    true => Span::styled(text, surface.hot_style()),
+                    false => Span::styled(text, surface.text_style()),
+                }
+            });
+            Line::from(spans.collect::<Vec<_>>())
+        })
+        .collect()
 }
 
 fn render_save_attachment_dialog(

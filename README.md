@@ -453,6 +453,7 @@ shows everything as it is.
 - While a message is open, `j` / `k` jump to the next/previous message and `u` toggles raw HTML.
   `d`, `y`, `!`, `m` and `$` work as in the list: scheduling an action opens the next message.
 - `h` in an open message shows all of its headers.
+- `L` in an open message lists its links, with the full address of the selected one. `Enter` opens it in the browser or, if it is an email address, starts a message to it.
 - `U` in an open message unsubscribes from the mailing list it came over, if its `List-Unsubscribe` header says how: with a single request (RFC 8058), by mail, or on a page in the browser. Elma asks first, naming where the request goes.
 - An invitation (`text/calendar`) is shown in a box with its time, in your time zone, its place and its participants.
   A large green check mark, red cross or yellow question mark says that it was accepted, declined or tentatively
