@@ -446,6 +446,13 @@ impl MockBackend {
                 };
                 target_kind = to;
             }
+            ActionType::AddLabel(label) => mock.message.set_label(label, true),
+            ActionType::RemoveLabel(label) => {
+                mock.message.set_label(label, false);
+                if source_kind == label {
+                    target_kind = MailboxKind::Archive;
+                }
+            }
             ActionType::MoveToInboxUnread => {
                 mock.message.status = MessageStatus::New;
                 mock.message.labels.retain(|label| {
@@ -646,6 +653,17 @@ impl MailBackend for MockBackend {
         vec![DEFAULT_SENDER.to_string()]
     }
 
+    fn has_labels(&self) -> bool {
+        true
+    }
+
+    fn create_label(&self, name: &str) -> Result<MailboxKind> {
+        let label = demo_folder(name);
+        let mut mailboxes = self.mailboxes.lock().expect("mailboxes mutex poisoned");
+        mailboxes.entry(label).or_default();
+        Ok(label)
+    }
+
     /// The standard mailboxes and whatever folders hold mail.
     fn list_folders(&self) -> Result<Vec<MailboxKind>> {
         let mailboxes = self.mailboxes.lock().expect("mailboxes mutex poisoned");
@@ -679,6 +697,18 @@ impl MailBackend for MockBackend {
                     }
                 }
                 collected
+            } else if matches!(mailbox, MailboxKind::Folder(_)) {
+                // Including what is somewhere else and has it as a label.
+                let is_in = |kind: MailboxKind, message: &Message| {
+                    let is_gone = matches!(kind, MailboxKind::Trash | MailboxKind::Spam);
+                    kind == mailbox || !is_gone && message.has_label(mailbox)
+                };
+                mailboxes
+                    .iter()
+                    .flat_map(|(kind, list)| list.iter().map(|mock| (*kind, &mock.message)))
+                    .filter(|(kind, message)| is_in(*kind, message))
+                    .map(|(_, message)| message.clone())
+                    .collect()
             } else {
                 mailboxes
                     .get(&mailbox)
@@ -1432,6 +1462,30 @@ mod tests {
         assert_eq!(inbox.len(), 1);
         assert_eq!(inbox[0].status, MessageStatus::New);
         assert!(!has_label(&inbox[0], "Archive"));
+    }
+
+    #[test]
+    fn a_labelled_message_is_listed_in_both_places() {
+        let backend = MockBackend::empty();
+        let receipts = demo_folder("Receipts");
+        backend.insert(receipts, message(1));
+        backend.insert(MailboxKind::Inbox, message(2));
+        let listed = || {
+            let (snapshot, _events) = backend.load_mailbox(receipts).expect("the folder");
+            let mut ids: Vec<_> = snapshot.messages.iter().map(|msg| msg.id).collect();
+            ids.sort_unstable();
+            ids
+        };
+
+        apply(&backend, ActionType::AddLabel(receipts), 2);
+        assert_eq!(listed(), [1, 2]);
+        let inbox = backend.messages_in(MailboxKind::Inbox);
+        assert_eq!(inbox[0].labels, ["Receipts"]);
+
+        apply(&backend, ActionType::RemoveLabel(receipts), 2);
+        assert_eq!(listed(), [1]);
+        let inbox = backend.messages_in(MailboxKind::Inbox);
+        assert!(inbox[0].labels.is_empty());
     }
 
     #[test]

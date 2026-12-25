@@ -1186,6 +1186,17 @@ impl MailBackend for ImapBackend {
         Ok(folders)
     }
 
+    fn has_labels(&self) -> bool {
+        self.inner.features().gmail
+    }
+
+    fn create_label(&self, name: &str) -> Result<MailboxKind> {
+        if !self.has_labels() {
+            return Err(anyhow!("this account has no labels"));
+        }
+        self.inner.runtime.block_on(self.inner.create_label(name))
+    }
+
     fn has_web_interface(&self) -> bool {
         self.inner
             .account
@@ -1476,6 +1487,20 @@ impl ImapInner {
         messages.retain(|message| !message.draft);
         messages.sort_by_key(|message| message.uid);
         Ok(messages)
+    }
+
+    /// Labels are folders to Gmail, and any connection will do to make one.
+    async fn create_label(&self, name: &str) -> Result<MailboxKind> {
+        let id = encode_mailbox_name(name);
+        self.look_up(async |session| {
+            bounded(session.create(&id))
+                .await
+                .with_context(|| format!("creating {name}"))
+        })
+        .await?;
+        let label = MailboxKind::Folder(Folder::intern(&id, name));
+        self.folders.lock().await.push(label);
+        Ok(label)
     }
 
     /// Run `work` on a connection of its own, which opens folders read-only.
@@ -2300,7 +2325,7 @@ impl ImapInner {
                     Response::MailboxData(MailboxDatum::List(entry)) => {
                         let entry = entry.clone().into_owned();
                         listed.push(ListedMailbox {
-                            name: entry.name.into_owned(),
+                            name: unescape(&entry.name),
                             delimiter: entry.delimiter.map(Cow::into_owned),
                             attributes: entry.name_attributes,
                         });
@@ -3652,11 +3677,27 @@ impl SharedState {
     }
 }
 
-/// The labels in the answer to a `FETCH` that asked for them.
+/// What a quoted string says, which the parser leaves as it was sent.
+fn unescape(quoted: &str) -> String {
+    let mut text = String::with_capacity(quoted.len());
+    let mut chars = quoted.chars().peekable();
+    while let Some(ch) = chars.next() {
+        // Flags such as `\Inbox` are not quoted, and keep their backslash.
+        match chars.next_if(|next| ch == '\\' && matches!(next, '\\' | '"')) {
+            Some(escaped) => text.push(escaped),
+            None => text.push(ch),
+        }
+    }
+    text
+}
+
+/// The labels in the answer to a `FETCH` that asked for them, named like the
+/// folders they are listed as.
 fn gmail_labels(attrs: &[AttributeValue<'_>]) -> Option<Vec<String>> {
     attrs.iter().find_map(|attr| match attr {
         AttributeValue::GmailLabels(labels) => {
-            Some(labels.iter().map(|label| label.to_string()).collect())
+            let name = |label: &Cow<'_, str>| decode_mailbox_name(&unescape(label));
+            Some(labels.iter().map(name).collect())
         }
         _ => None,
     })
@@ -3887,6 +3928,31 @@ fn decode_mailbox_name(name: &str) -> String {
     decoded
 }
 
+/// The opposite of [`decode_mailbox_name`].
+fn encode_mailbox_name(name: &str) -> String {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD_NO_PAD;
+
+    let mut encoded = String::with_capacity(name.len());
+    let mut rest = name;
+    while let Some(first) = rest.chars().next() {
+        let is_plain = |ch: char| matches!(ch, ' '..='~');
+        let end = rest
+            .find(|ch| is_plain(ch) != is_plain(first))
+            .unwrap_or(rest.len());
+        let (run, after) = rest.split_at(end);
+        if is_plain(first) {
+            encoded.push_str(&run.replace('&', "&-"));
+        } else {
+            let bytes: Vec<u8> = run.encode_utf16().flat_map(u16::to_be_bytes).collect();
+            let run = STANDARD_NO_PAD.encode(bytes).replace('/', ",");
+            encoded.push_str(&format!("&{run}-"));
+        }
+        rest = after;
+    }
+    encoded
+}
+
 /// The IMAP command behind an action, whichever folder it runs in.
 enum ActionCommand {
     /// `UID MOVE` to the named mailbox.
@@ -3927,10 +3993,23 @@ impl ActionCommand {
             ActionType::MarkAsUnimportant if gmail => {
                 vec![Self::Labels("-X-GM-LABELS (\\Important)".into())]
             }
+            ActionType::AddLabel(label) if gmail => vec![Self::label('+', &labels.name(label)?)],
+            ActionType::RemoveLabel(label) if gmail => {
+                vec![Self::label('-', &labels.name(label)?)]
+            }
+            ActionType::AddLabel(_) | ActionType::RemoveLabel(_) => {
+                return Err(anyhow!("this account has no labels"));
+            }
             // The keyword RFC 8457 has for it.
             ActionType::MarkAsImportant => vec![Self::Flags("+FLAGS.SILENT ($Important)")],
             ActionType::MarkAsUnimportant => vec![Self::Flags("-FLAGS.SILENT ($Important)")],
         })
+    }
+
+    /// Add the label `name` with `+`, or remove it with `-`.
+    fn label(change: char, name: &str) -> Self {
+        let name = name.replace('\\', "\\\\").replace('"', "\\\"");
+        Self::Labels(format!("{change}X-GM-LABELS (\"{name}\")").into())
     }
 
     /// Move a message listed in `folder` to the mailbox `target`, on Gmail.
@@ -3944,13 +4023,10 @@ impl ActionCommand {
             | MailboxKind::Trash
             | MailboxKind::Spam
             | MailboxKind::Folder(_) => vec![Self::Move(target)],
-            _ => {
-                let label = target.replace('\\', "\\\\").replace('"', "\\\"");
-                vec![
-                    Self::Labels(format!("+X-GM-LABELS (\"{label}\")").into()),
-                    Self::Labels("-X-GM-LABELS (\\Inbox)".into()),
-                ]
-            }
+            _ => vec![
+                Self::label('+', &target),
+                Self::Labels("-X-GM-LABELS (\\Inbox)".into()),
+            ],
         }
     }
 
@@ -6558,6 +6634,110 @@ mod tests {
             assert_eq!(add, r#"+X-GM-LABELS ("Bills \"old\"")"#);
             assert_eq!(remove, r"-X-GM-LABELS (\Inbox)");
         }
+    }
+
+    #[test]
+    fn labels_are_named_like_their_folders() {
+        let sent = [
+            r"\Inbox",
+            r"\\Important",
+            "Entw&APw-rfe",
+            r#"Bills \"old\""#,
+        ];
+        let attrs = [AttributeValue::GmailLabels(
+            sent.into_iter().map(Cow::Borrowed).collect(),
+        )];
+
+        let labels = gmail_labels(&attrs).expect("labels");
+
+        assert_eq!(
+            labels,
+            [r"\Inbox", r"\Important", "Entwürfe", r#"Bills "old""#]
+        );
+        assert!(has_important_label(&labels));
+    }
+
+    #[test]
+    fn a_label_is_added_and_removed_where_the_message_is() {
+        let server = FakeServer::start([5]);
+        {
+            let mut account = server.account();
+            account.capabilities = "X-GM-EXT-1 IDLE";
+            account.folders = "* LIST () \"/\" \"Entw&APw-rfe \\\"alt\\\"\"\r\n";
+        }
+        let backend = plain_account(&server, server.address());
+        let (snapshot, _events) = backend.load_mailbox(MailboxKind::Inbox).expect("the inbox");
+        server.wait_for_idle();
+        assert!(backend.has_labels());
+        let mut folders = backend.list_folders().expect("the folders").into_iter();
+        let label = folders
+            .find(|folder| folder.title() == "Entwürfe \"alt\"")
+            .expect("the label");
+
+        let id = snapshot.messages[0].id;
+        apply(&backend, Action::new(ActionType::AddLabel(label), id)).expect("added");
+        apply(&backend, Action::new(ActionType::RemoveLabel(label), id)).expect("removed");
+
+        let account = server.account();
+        let stored: Vec<_> = account
+            .commands
+            .iter()
+            .filter(|command| command.starts_with("UID STORE"))
+            .collect();
+        assert_eq!(
+            stored,
+            [
+                r#"UID STORE 5 +X-GM-LABELS ("Entw&APw-rfe \"alt\"")"#,
+                r#"UID STORE 5 -X-GM-LABELS ("Entw&APw-rfe \"alt\"")"#,
+            ]
+        );
+    }
+
+    #[test]
+    fn mailbox_names_are_encoded_the_way_they_are_decoded() {
+        for (name, encoded) in [
+            ("Receipts/2026", "Receipts/2026"),
+            ("Entwürfe", "Entw&APw-rfe"),
+            ("R&D", "R&-D"),
+            ("Tom & 台北", "Tom &- &U,BTFw-"),
+            ("🎉", "&2DzfiQ-"),
+        ] {
+            assert_eq!(encode_mailbox_name(name), encoded);
+            assert_eq!(decode_mailbox_name(encoded), name);
+        }
+    }
+
+    #[test]
+    fn a_new_label_is_created_as_a_folder() {
+        let server = FakeServer::start([5]);
+        server.account().capabilities = "X-GM-EXT-1 IDLE";
+        let backend = plain_account(&server, server.address());
+        let _inbox = backend.load_mailbox(MailboxKind::Inbox).expect("the inbox");
+        server.wait_for_idle();
+        server.account().commands.clear();
+
+        let label = backend.create_label("Entwürfe").expect("the label");
+
+        assert_eq!(label.title(), "Entwürfe");
+        assert!(backend.list_folders().unwrap().contains(&label));
+        let commands = server.account().commands.clone();
+        assert!(commands.contains(&r#"CREATE "Entw&APw-rfe""#.to_string()));
+        assert!(!commands.iter().any(|command| command.starts_with("SELECT")));
+    }
+
+    #[test]
+    fn without_gmail_there_are_no_labels() {
+        let server = FakeServer::start([5]);
+        server.account().folders = PLAIN_FOLDERS;
+        let backend = plain_account(&server, server.address());
+        let (snapshot, _events) = backend.load_mailbox(MailboxKind::Inbox).expect("the inbox");
+        assert!(!backend.has_labels());
+
+        let label = MailboxKind::Folder(Folder::intern("Receipts", "Receipts"));
+        let action = Action::new(ActionType::AddLabel(label), snapshot.messages[0].id);
+        let err = apply(&backend, action).expect_err("a refusal");
+        assert!(err.contains("no labels"), "{err}");
+        assert!(backend.create_label("Work").is_err());
     }
 
     /// Restoring is decided by the folder the message was listed in, which
