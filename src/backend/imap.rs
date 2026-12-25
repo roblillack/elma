@@ -2542,6 +2542,8 @@ impl ImapInner {
             // The answer may come before or after a message is removed, and
             // does not say which.
             let mut has_shrunk = false;
+            // Nor does it have to include one that arrives in the meantime.
+            let mut has_grown = false;
             let tag = bounded(session.run_command("UID SEARCH ALL")).await?;
             loop {
                 let Some(response) = bounded(session.read_response())
@@ -2552,7 +2554,10 @@ impl ImapInner {
                 };
                 match response.parsed() {
                     Response::MailboxData(MailboxDatum::Search(found)) => uids.extend(found),
-                    Response::MailboxData(MailboxDatum::Exists(exists)) => count = *exists,
+                    Response::MailboxData(MailboxDatum::Exists(exists)) => {
+                        count = *exists;
+                        has_grown = true;
+                    }
                     Response::Expunge(_) => {
                         count = count.saturating_sub(1);
                         has_shrunk = true;
@@ -2573,12 +2578,13 @@ impl ImapInner {
                     _ => {}
                 }
             }
-            if !has_shrunk {
-                // Within a mailbox UIDs and sequence numbers ascend together
-                // (RFC 3501 section 2.3.1.1), so sorting puts each at its
-                // sequence number.
-                uids.sort_unstable();
-                uids.dedup();
+            // Within a mailbox UIDs and sequence numbers ascend together
+            // (RFC 3501 section 2.3.1.1), so sorting puts each at its sequence
+            // number.
+            uids.sort_unstable();
+            uids.dedup();
+            let is_behind = has_grown && uids.len() < count as usize;
+            if !has_shrunk && !is_behind {
                 return Ok((uids, count));
             }
         }
@@ -5694,6 +5700,11 @@ mod fake_server {
         pub(super) refuse: Option<&'static str>,
         /// Messages to remove while their UIDs are being listed.
         pub(super) removed_while_listing: Vec<u32>,
+        /// Messages that arrive right after their UIDs have been listed, the
+        /// last one first.
+        pub(super) arriving_while_listing: Vec<u32>,
+        /// A message that is there, but not listed.
+        pub(super) unlisted: Option<u32>,
         /// Every command received, without its tag.
         pub(super) commands: Vec<String>,
         connections: Vec<TcpStream>,
@@ -6020,7 +6031,9 @@ mod fake_server {
                 );
             }
             if command.starts_with("UID SEARCH") {
-                let uids: String = account.uids.iter().map(|uid| format!(" {uid}")).collect();
+                let listed = account.uids.iter();
+                let listed = listed.filter(|uid| account.unlisted != Some(**uid));
+                let uids: String = listed.map(|uid| format!(" {uid}")).collect();
                 let mut removed = String::new();
                 if let Some(uid) = account.removed_while_listing.pop()
                     && let Some(seq) = account.uids.iter().position(|known| *known == uid)
@@ -6028,7 +6041,12 @@ mod fake_server {
                     account.uids.remove(seq);
                     removed = format!("* {} EXPUNGE\r\n", seq + 1);
                 }
-                return format!("* SEARCH{uids}\r\n{removed}{ok}");
+                let mut arrived = String::new();
+                if let Some(uid) = account.arriving_while_listing.pop() {
+                    account.uids.push(uid);
+                    arrived = format!("* {} EXISTS\r\n", account.uids.len());
+                }
+                return format!("* SEARCH{uids}\r\n{removed}{arrived}{ok}");
             }
             if command.contains("BODY.PEEK[]") {
                 if account.refuse_bodies {
@@ -7918,6 +7936,24 @@ mod tests {
         }
     }
 
+    /// The server has already put together the list when the message arrives,
+    /// but announces it before it is done.
+    #[test]
+    fn mail_that_arrives_while_a_mailbox_is_opened_is_no_reason_for_distrust() {
+        for mod_seq in WITH_AND_WITHOUT_MOD_SEQ {
+            let folder = tempfile::tempdir().unwrap();
+            let server = cached_account(1..=20, mod_seq);
+            let open = || open_with_cache(&server, folder.path(), ContentLimit::Nothing);
+            quit(open().0);
+            server.account().arriving_while_listing = vec![22, 21];
+            let (_backend, snapshot, events) = open();
+            assert_eq!(cache_trouble(&events), None);
+            assert_eq!(snapshot.total, 22);
+            assert_eq!(listed(&server, &snapshot), ((1..=22).collect(), vec![]));
+            assert_eq!(server.account().take_fetched().0, ["21:22"]);
+        }
+    }
+
     fn cache_trouble(events: &Receiver<BackendEvent>) -> Option<String> {
         events.try_iter().find_map(|event| match event {
             BackendEvent::CacheTrouble(message) => Some(message),
@@ -7930,7 +7966,7 @@ mod tests {
     #[test]
     fn a_server_that_cannot_be_relied_upon_is_not_cached() {
         type Change = fn(&mut fake_server::Account);
-        let cases: [(&str, Option<u64>, Change); 6] = [
+        let cases: [(&str, Option<u64>, Change); 7] = [
             (
                 "the server numbers the messages in Inbox anew each time",
                 None,
@@ -7964,6 +8000,11 @@ mod tests {
                     account.mark(7, true);
                     account.seen.push(5);
                 },
+            ),
+            (
+                "the server does not list all of its messages",
+                None,
+                |account| account.unlisted = Some(5),
             ),
             ("the server refuses: certainly not", None, |account| {
                 account.refuse = Some("UID SEARCH");
