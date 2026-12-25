@@ -1060,7 +1060,7 @@ fn threads_in_the_message_list() {
         ..ThreadSettings::default()
     });
     assert_svg("threads_folded", &mut app);
-    assert_on_screen(&app, "[+4] Release plan");
+    assert_on_screen(&app, "[+4] Re: Release plan");
 
     // A click finds the message in the row, whatever its place in the mailbox.
     app.app.set_threads(ThreadSettings::default());

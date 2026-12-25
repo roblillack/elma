@@ -431,14 +431,14 @@ forward such a message, but to star, move or delete it, go to its folder. See
 this.
 
 `t` switches between threads and messages in the order they arrived. `:` folds
-the selected thread into its first message, and `;` unfolds it. `[+4]` says
+the selected thread into its latest message, and `;` unfolds it. `[+4]` says
 that four more messages are folded into the row. Opening a folded thread unfolds
 it and shows its first unread message or, if all are read, the latest one.
 
 `Ctrl+Y` archives and `Ctrl+D` deletes the whole thread, once you commit with
 `$`. `Ctrl+U` takes that back or, if nothing is scheduled, marks the thread as
 read or unread. In a search, only the matches are affected. All other keys apply
-to a single message, which is the first one in a folded thread.
+to a single message, which is the latest one in a folded thread.
 
 These are the defaults in `~/.config/elma/config.toml`:
 

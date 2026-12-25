@@ -8256,25 +8256,20 @@ impl App {
         Ok(())
     }
 
-    /// Which message to open for the selected row.  With a thread folded into
-    /// it, that is the first unread one or, if there is none, the latest.
+    /// Which message to open for the selected row: the one it shows, unless a
+    /// thread is folded into it that has unread ones.  Then it is the first of
+    /// those.
     fn index_to_open(&self) -> Option<usize> {
-        let first = self.real_selected_index()?;
-        let rows = self.mailbox.rows.as_ref();
-        let folded = rows
-            .and_then(|rows| rows.get(self.mailbox.selected?))
-            .map_or(&[][..], |row| &row.folded);
-        if folded.is_empty() {
-            return Some(first);
+        let shown = self.real_selected_index()?;
+        if !self.is_thread_folded(shown) {
+            return Some(shown);
         }
-        let messages = &self.mailbox.messages;
-        let thread = std::iter::once(first)
-            .chain(folded.iter().copied())
-            .filter(|index| !messages[*index].is_placeholder());
-        let is_unread = |index: &usize| messages[*index].status == MessageStatus::New;
-        // They are in the mailbox in the order they arrived.
-        let latest = thread.clone().max();
-        thread.clone().find(is_unread).or(latest).or(Some(first))
+        let mut thread = self.thread_of(shown).iter().map(|row| row.index);
+        let unread = thread.find(|index| {
+            let message = &self.mailbox.messages[*index];
+            message.status == MessageStatus::New && !message.is_placeholder()
+        });
+        Some(unread.unwrap_or(shown))
     }
 
     fn try_open_selected_draft(&mut self) -> Result<bool> {
@@ -15752,17 +15747,17 @@ mod tests {
     }
 
     #[test]
-    fn a_thread_is_folded_into_its_first_message() {
+    fn a_thread_is_folded_into_its_latest_message() {
         let mut app = threaded_app();
         app.mailbox.messages[2].status = MessageStatus::New;
-        select_id(&mut app, 4);
+        select_id(&mut app, 1);
         press(&mut app, KeyCode::Char(';'));
         assert_eq!(rows_shown(&app), [2, 5, 1, 3, 4], "not folded yet");
         press(&mut app, KeyCode::Char(':'));
-        assert_eq!(rows_shown(&app), [2, 5, 1]);
+        assert_eq!(rows_shown(&app), [2, 5, 4]);
         press(&mut app, KeyCode::Char(':'));
-        assert_eq!(rows_shown(&app), [2, 5, 1], "folded already");
-        assert_eq!(app.selected_message_id(), Some(1));
+        assert_eq!(rows_shown(&app), [2, 5, 4], "folded already");
+        assert_eq!(app.selected_message_id(), Some(4));
         let row = app.message_row(2, OffsetDateTime::UNIX_EPOCH).unwrap();
         assert_eq!(row.folded, 2);
         assert!(
@@ -15773,10 +15768,12 @@ mod tests {
         // Only what is shown is acted upon.
         press(&mut app, KeyCode::Char('d'));
         assert_eq!(app.scheduled_actions.len(), 1);
+        assert_eq!(app.scheduled_actions[0].message_id, 4);
         press(&mut app, KeyCode::Char('u'));
 
         press(&mut app, KeyCode::Char(';'));
         assert_eq!(rows_shown(&app), [2, 5, 1, 3, 4]);
+        assert_eq!(app.selected_message_id(), Some(4));
         select_id(&mut app, 2);
         press(&mut app, KeyCode::Char(':'));
         assert_eq!(rows_shown(&app).len(), 5);
@@ -15827,6 +15824,7 @@ mod tests {
         assert_eq!(rows_shown(&app), [2, 5, 1, 3, 4, 7, 6]);
         select_id(&mut app, 1);
         press(&mut app, KeyCode::Char(':'));
+        assert_eq!(rows_shown(&app), [2, 5, 7]);
         press(&mut app, KeyCode::Enter);
         assert_eq!(loading_id(&app), Some(7));
 
@@ -15855,9 +15853,9 @@ mod tests {
             folded: true,
             ..ThreadSettings::default()
         });
-        assert_eq!(rows_shown(&app), [5, 1, 2]);
+        assert_eq!(rows_shown(&app), [5, 4, 6]);
         view(&mut app, 1);
-        assert_eq!(rows_shown(&app), [5, 1, 3, 4, 2]);
+        assert_eq!(rows_shown(&app), [5, 1, 3, 4, 6]);
         assert_eq!(app.selected_message_id(), Some(1));
 
         // An answer that arrives does not fold it again.
@@ -15866,10 +15864,10 @@ mod tests {
             .send(BackendEvent::NewMessage(answer(7, &[1, 3, 4])))
             .unwrap();
         app.poll_backend_events();
-        assert_eq!(rows_shown(&app), [5, 2, 1, 3, 4, 7]);
+        assert_eq!(rows_shown(&app), [5, 6, 1, 3, 4, 7]);
 
         press(&mut app, KeyCode::Char('q'));
-        select_id(&mut app, 2);
+        select_id(&mut app, 6);
         press(&mut app, KeyCode::Char(';'));
         assert_eq!(rows_shown(&app).len(), 7);
     }

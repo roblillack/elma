@@ -157,19 +157,23 @@ pub(crate) fn arrange(messages: &[Message], shown: &[usize], order: ThreadOrder)
     rows
 }
 
-/// Fold the threads that `is_folded` into their first row.
+/// Fold the threads that `is_folded` into a row for their latest message.
 pub(crate) fn fold(rows: &[ListRow], is_folded: impl Fn(&[ListRow]) -> bool) -> Vec<ListRow> {
     let mut result = Vec::with_capacity(rows.len());
     for thread in rows.chunk_by(|a, b| a.thread == b.thread) {
-        if thread.len() > 1 && is_folded(thread) {
-            result.push(ListRow {
-                index: thread[0].index,
-                thread: thread[0].thread,
-                folded: thread[1..].iter().map(|row| row.index).collect(),
-                ..ListRow::default()
-            });
-        } else {
-            result.extend_from_slice(thread);
+        // They are in the mailbox in the order they arrived.
+        let latest = thread.iter().map(|row| row.index).max();
+        match latest {
+            Some(latest) if thread.len() > 1 && is_folded(thread) => {
+                let all = thread.iter().map(|row| row.index);
+                result.push(ListRow {
+                    index: latest,
+                    thread: thread[0].thread,
+                    folded: all.filter(|index| *index != latest).collect(),
+                    ..ListRow::default()
+                });
+            }
+            _ => result.extend_from_slice(thread),
         }
     }
     result
@@ -807,7 +811,7 @@ mod tests {
         assert!(!is_plain(&rows));
         let folded = fold(&rows, |_| true);
         assert_eq!(folded.len(), 2);
-        assert_eq!((folded[0].index, &folded[0].folded[..]), (0, &[1][..]));
+        assert_eq!((folded[0].index, &folded[0].folded[..]), (1, &[0][..]));
         assert!(folded[1].folded.is_empty(), "there is nothing to fold");
         assert_eq!(fold(&rows, |_| false), rows);
 
