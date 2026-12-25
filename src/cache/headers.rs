@@ -111,17 +111,14 @@ impl HeaderStore {
             database,
             path: path.to_path_buf(),
         };
+        match store.format()?.as_deref() {
+            Some(FORMAT) => return Ok(store),
+            Some(_) => return Err(OtherFormat.into()),
+            None => {}
+        }
         let transaction = store.database.begin_write()?;
         {
-            let mut meta = transaction.open_table(META)?;
-            let format = meta.get(FORMAT_KEY)?.map(|it| it.value().to_string());
-            match format.as_deref() {
-                Some(FORMAT) => {}
-                Some(_) => return Err(OtherFormat.into()),
-                None => {
-                    meta.insert(FORMAT_KEY, FORMAT)?;
-                }
-            }
+            transaction.open_table(META)?.insert(FORMAT_KEY, FORMAT)?;
             // So that they are there to be read.
             transaction.open_table(FOLDERS)?;
             transaction.open_table(MESSAGES)?;
@@ -129,6 +126,18 @@ impl HeaderStore {
         }
         transaction.commit()?;
         Ok(store)
+    }
+
+    /// The format of the file, or `None` for a new one.  All tables come with it.
+    fn format(&self) -> Result<Option<String>> {
+        let transaction = self.database.begin_read()?;
+        let meta = match transaction.open_table(META) {
+            Ok(meta) => meta,
+            Err(TableError::TableDoesNotExist(_)) => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
+        let format = meta.get(FORMAT_KEY)?.map(|it| it.value().to_string());
+        Ok(format)
     }
 
     /// Delete the file, whose path is returned.  The store is of no use after
@@ -555,6 +564,22 @@ mod tests {
         store.clear().unwrap();
         assert_eq!(store.state().unwrap(), None);
         assert_eq!(known(&store), "");
+    }
+
+    /// Apart from its first page, where the database notes that it is open.
+    #[cfg(unix)]
+    #[test]
+    fn opening_a_file_does_not_write_to_it() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("cache.redb");
+        let content = || fs::read(&path).unwrap().split_off(4096);
+        let store = HeaderStore::open(&path).unwrap().unwrap();
+        store.begin_folder("INBOX", 1, None).unwrap();
+        drop(store);
+        let before = content();
+        let store = HeaderStore::open(&path).unwrap().unwrap();
+        assert!(content() == before);
+        assert_eq!(uids(&store, "INBOX", 1), Some(vec![]));
     }
 
     #[test]

@@ -34,6 +34,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
 };
+use tokio::runtime::{Handle, RuntimeFlavor};
 
 pub(crate) use headers::Folder;
 
@@ -250,6 +251,10 @@ impl AccountCache {
     /// Run `f` on the open file, if it can be used.  It is not used again once
     /// something has gone wrong.
     fn with_headers<T>(&self, f: impl FnOnce(&HeaderStore) -> Result<T>) -> Option<T> {
+        blocking(|| self.with_headers_here(f))
+    }
+
+    fn with_headers_here<T>(&self, f: impl FnOnce(&HeaderStore) -> Result<T>) -> Option<T> {
         let mut headers = lock(&self.headers);
         if let Headers::Unopened(path) = &*headers {
             *headers = match HeaderStore::open(path) {
@@ -384,7 +389,7 @@ impl AccountCache {
 
     fn with_content<T>(&self, f: impl FnOnce(&ContentStore) -> io::Result<T>) -> Option<T> {
         let store = lock(&self.content).clone()?;
-        match f(&store) {
+        match blocking(|| f(&store)) {
             Ok(value) => Some(value),
             Err(err) => {
                 self.report(&format!("messages cannot be kept: {err}"));
@@ -420,6 +425,18 @@ impl AccountCache {
     /// Delete everything right below `path` whose name `keep` has no use for.
     pub(crate) fn retain_content(&self, path: &[&str], keep: impl Fn(&str) -> bool) {
         self.with_content(|store| store.retain(&self.at(path), keep));
+    }
+}
+
+/// Run `f`, which may take its time with the disk, without holding up what else
+/// is to run on this thread.
+fn blocking<T>(f: impl FnOnce() -> T) -> T {
+    let is_shared = Handle::try_current()
+        .is_ok_and(|runtime| runtime.runtime_flavor() == RuntimeFlavor::MultiThread);
+    if is_shared {
+        tokio::task::block_in_place(f)
+    } else {
+        f()
     }
 }
 
@@ -560,6 +577,31 @@ mod tests {
         assert!(!folder.path().join("headers").exists());
         assert!(!none.account("rob", &[]).keeps_headers());
         assert!(!folder.path().join("headers").exists());
+    }
+
+    /// The backends share a few threads among all that they do at once.
+    #[test]
+    fn a_slow_disk_does_not_hold_up_anything_else() {
+        let folder = tempfile::tempdir().unwrap();
+        let account = Arc::new(cache(folder.path()).account("rob", &[]));
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        for is_header in [true, false] {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let account = Arc::clone(&account);
+            let slow = runtime.spawn(async move {
+                tokio::spawn(async move { sender.send(()) });
+                let wait = || receiver.recv_timeout(Duration::from_secs(2)).is_ok();
+                if is_header {
+                    account.with_headers(|_| Ok(wait()))
+                } else {
+                    account.with_content(|_| Ok(wait()))
+                }
+            });
+            assert_eq!(runtime.block_on(slow).unwrap(), Some(true));
+        }
     }
 
     /// An Elma that was killed leaves files behind that it was still writing.
