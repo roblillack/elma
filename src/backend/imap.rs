@@ -9,6 +9,7 @@
 
 use super::web::percent_encode;
 use crate::{
+    automation,
     backend::{
         ActionStatus, BackendEvent, FAILURES_BEFORE_REPORT, LeafPart, MailBackend, MailboxSnapshot,
         NotStored, OutgoingMessage,
@@ -28,7 +29,7 @@ use async_imap::{
 use futures::TryStreamExt;
 use imap_proto::{
     AttributeValue, BodyContentCommon, BodyContentSinglePart, BodyParams, BodyStructure,
-    MailboxDatum, NameAttribute, Response, Status,
+    MailboxDatum, MessageSection, NameAttribute, Response, SectionPath, Status,
 };
 use lettre::{
     Message as LettreEmail, SmtpTransport, Transport,
@@ -655,6 +656,12 @@ const FETCH_MESSAGE_QUERY: &str = "(FLAGS INTERNALDATE RFC822.SIZE ENVELOPE UID 
 /// [`FETCH_MESSAGE_QUERY`] for a message whose BODYSTRUCTURE the parser
 /// cannot read.  The message is listed without an attachment marker.
 const FETCH_MESSAGE_QUERY_WITHOUT_STRUCTURE: &str = "(FLAGS INTERNALDATE RFC822.SIZE ENVELOPE UID)";
+/// `query` with the headers added that tell automated mail apart.
+fn with_automation_headers(query: &str) -> String {
+    let query = query.strip_suffix(')').unwrap_or(query);
+    let names = automation::HEADERS.join(" ").to_uppercase();
+    format!("{query} BODY.PEEK[HEADER.FIELDS ({names})])")
+}
 /// Format of the IMAP `INTERNALDATE` attribute (RFC 3501 section 2.3.3).
 const INTERNAL_DATE_FORMAT: &str = "%d-%b-%Y %H:%M:%S %z";
 /// How many times [`ImapInner::drain_exists`] re-enters
@@ -2078,6 +2085,10 @@ impl ImapInner {
         };
 
         let mailbox = *self.current_mailbox.lock().await;
+        let query = match mailbox {
+            MailboxKind::Archive => Cow::Owned(with_automation_headers(query)),
+            _ => Cow::Borrowed(query),
+        };
         let command = format!("FETCH {range} {query}");
         let tag = bounded(session.run_command(&command))
             .await
@@ -3751,6 +3762,7 @@ fn build_message_from_attrs(
     let mut internal_date_str: Option<&str> = None;
     let mut size = 0u32;
     let mut body_structure: Option<&BodyStructure<'_>> = None;
+    let mut headers: &[u8] = &[];
 
     for attr in attrs {
         match attr {
@@ -3760,6 +3772,11 @@ fn build_message_from_attrs(
             AttributeValue::InternalDate(d) => internal_date_str = Some(d.as_ref()),
             AttributeValue::Rfc822Size(s) => size = *s,
             AttributeValue::BodyStructure(bs) => body_structure = Some(bs),
+            AttributeValue::BodySection {
+                section: Some(SectionPath::Full(MessageSection::Header)),
+                data: Some(data),
+                ..
+            } => headers = data,
             _ => {}
         }
     }
@@ -3789,6 +3806,19 @@ fn build_message_from_attrs(
         .map(body_contains_attachment)
         .unwrap_or(false);
 
+    let headers: Vec<(String, String)> = mailparse::parse_headers(headers)
+        .map(|(headers, _)| headers)
+        .unwrap_or_default()
+        .iter()
+        .map(|header| (header.get_key(), header.get_value()))
+        .collect();
+    let automated = automation::is_automated(
+        &sender,
+        headers
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str())),
+    );
+
     let message = Message {
         id: message_id(mailbox, uid),
         sent,
@@ -3806,6 +3836,7 @@ fn build_message_from_attrs(
         uid,
         seq,
         has_attachments,
+        automated,
     };
 
     let header_id = envelope
@@ -4571,6 +4602,7 @@ mod tests {
             uid: id as u32,
             seq,
             has_attachments: false,
+            automated: false,
         };
 
         StoredMessage {
@@ -4599,6 +4631,7 @@ mod tests {
             uid,
             seq,
             has_attachments: false,
+            automated: false,
         };
 
         StoredMessage {
@@ -6486,6 +6519,35 @@ mod tests {
         assert!(!stored.message.has_attachments);
         // The envelope's own Date header wins over INTERNALDATE.
         assert_eq!(stored.message.sent.unix_timestamp(), 1_772_002_800);
+    }
+
+    #[test]
+    fn the_archive_asks_for_the_headers_that_give_automation_away() {
+        assert_eq!(
+            with_automation_headers("(FLAGS UID)"),
+            "(FLAGS UID BODY.PEEK[HEADER.FIELDS \
+             (LIST-ID LIST-UNSUBSCRIBE AUTO-SUBMITTED PRECEDENCE)])"
+        );
+
+        let automated = |headers: &str| {
+            let line = format!(
+                "* 3 FETCH (UID 9 ENVELOPE (NIL \"Hi\" \
+                 ((NIL NIL \"ada\" \"example.com\")) NIL NIL NIL NIL NIL NIL NIL) \
+                 BODY[HEADER.FIELDS (LIST-ID LIST-UNSUBSCRIBE AUTO-SUBMITTED PRECEDENCE)] \
+                 {{{}}}\r\n{headers})\r\n",
+                headers.len()
+            );
+            let (seq, attrs) = fetch_line(line.as_bytes());
+            build_message_from_attrs(MailboxKind::Archive, seq, &attrs)
+                .expect("building the message")
+                .expect("a FETCH with UID and ENVELOPE is a message")
+                .message
+                .automated
+        };
+
+        assert!(automated("List-Id: Dev\r\n <dev.example.com>\r\n\r\n"));
+        assert!(!automated("Auto-Submitted: no\r\n\r\n"));
+        assert!(!automated("\r\n"));
     }
 
     /// A reply addresses whatever the list holds for the sender, so that has

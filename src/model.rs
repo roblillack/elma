@@ -136,6 +136,10 @@ pub struct Message {
     pub uid: u32,
     pub seq: u32,
     pub has_attachments: bool,
+    /// Whether a machine sent it, as far as the backend can tell.  The headers
+    /// that say so are only looked at in the archive, which is where People
+    /// needs them; elsewhere this goes by the sender alone.
+    pub automated: bool,
 }
 
 impl Message {

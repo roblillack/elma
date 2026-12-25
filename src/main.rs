@@ -1,6 +1,7 @@
 mod action_bar;
 mod action_menu;
 mod app;
+mod automation;
 mod backend;
 mod calendar;
 mod clock;

@@ -219,6 +219,7 @@ impl MockBackend {
                     MailboxKind::Archive => {
                         message.labels = vec!["Archive".to_string()];
                         message.starred = rng.one_in(5);
+                        message.automated = rng.one_in(2);
                         if rng.one_in(6) {
                             message.status = MessageStatus::New;
                         }
@@ -575,6 +576,7 @@ impl MockBackend {
             uid: id as u32,
             seq: 0,
             has_attachments,
+            automated: false,
         };
 
         if !label.is_empty() {
@@ -889,6 +891,7 @@ fn new_random_message(
         uid: id as u32,
         seq: 0,
         has_attachments,
+        automated: false,
     };
 
     update_mailer(&mut content, message.status);
@@ -1198,6 +1201,7 @@ mod tests {
             uid: id as u32,
             seq: 0,
             has_attachments: false,
+            automated: false,
         }
     }
 

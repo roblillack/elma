@@ -39,6 +39,7 @@ use time::{OffsetDateTime, macros::datetime};
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::{AccountDescriptor, App};
+use crate::automation::is_automated;
 use crate::backend::{ActionStatus, BackendEvent, MailBackend, MailboxSnapshot, OutgoingMessage};
 use crate::clock;
 use crate::model::{
@@ -836,6 +837,7 @@ impl Fixture {
             uid: 1000 + self.id as u32,
             seq,
             has_attachments: self.has_attachments,
+            automated: is_automated(self.sender, []),
         }
     }
 }
