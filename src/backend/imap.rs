@@ -655,6 +655,9 @@ const DEFAULT_DRAFTS_LABEL: &str = "[Gmail]/Drafts";
 const DEFAULT_TRASH_LABEL: &str = "[Gmail]/Trash";
 const INITIAL_FETCH_LIMIT: u32 = 100;
 const BACKFILL_BATCH_SIZE: u32 = 100;
+/// How many messages to refresh the flags of at once.  Whoever wants to use the
+/// connection meanwhile has to wait for that long.
+const REFRESH_BATCH_SIZE: u32 = 500;
 const FETCH_MESSAGE_QUERY: &str = "(FLAGS INTERNALDATE RFC822.SIZE ENVELOPE UID BODYSTRUCTURE \
      BODY.PEEK[HEADER.FIELDS (REFERENCES)])";
 /// The same for messages that are in the cache.  All that is asked for is what
@@ -940,8 +943,8 @@ struct SharedState {
     mailbox: Option<MailboxKind>,
     /// The `UIDVALIDITY` the UIDs were handed out under.
     uid_validity: Option<u32>,
-    /// Set when a changed mailbox has left older messages to load, for the
-    /// next IDLE to start a backfill.
+    /// Set when a reconnect has left older messages to load or to refresh, for
+    /// the next IDLE to start a backfill.
     backfill_due: bool,
     /// Messages from this sequence number on have been asked for.  Any that is
     /// missing nevertheless is one the server does not come up with.
@@ -949,6 +952,9 @@ struct SharedState {
     /// Whether the server has refused to hand out some of them, which it may
     /// not do the next time.
     was_refused: bool,
+    /// The flags of the messages below this sequence number may have changed
+    /// while there was no connection.
+    refresh_below: Option<u32>,
     /// The mod-sequence that all flags in here are at least as new as.
     mod_seq: Option<u64>,
     /// The name of the mailbox, if it may be cached.
@@ -2022,7 +2028,7 @@ impl ImapInner {
             let end = state.expected_exists();
             let known = state.messages.len() as u32;
             let start = end + 1 - known.min(INITIAL_FETCH_LIMIT).min(end);
-            let oldest = state.seq_to_id.keys().next().copied();
+            let oldest = state.loaded(..).next();
             let recent = oldest.map(|oldest| (oldest, start, end));
             (reconciled, recent, state.mod_seq)
         };
@@ -2038,9 +2044,10 @@ impl ImapInner {
             self.emit_event(BackendEvent::MessageDeleted(*id));
         }
 
-        // Flags and labels as well: for all messages on the list, unless the
-        // server knows which have changed.  Then the newest will do on top.
-        if let Some((oldest, mut start, end)) = recent {
+        // Flags and labels as well: for the messages most likely to be looked
+        // at, and for all others if the server knows which have changed.  If it
+        // does not, the backfill asks for those, as that may take a while.
+        if let Some((oldest, start, end)) = recent {
             let mut is_complete = start <= oldest;
             if let Some(since) = since
                 && !is_complete
@@ -2051,17 +2058,12 @@ impl ImapInner {
                 is_complete = refreshed.is_ok();
                 tolerate("refreshing changed flags", refreshed)?;
             }
-            if !is_complete {
-                start = oldest;
-                is_complete = true;
+            {
+                let mut state = self.state.lock().await;
+                state.refresh_below = (!is_complete).then_some(start);
+                state.backfill_due |= !is_complete;
             }
-            let labels = if self.features().gmail {
-                " X-GM-LABELS"
-            } else {
-                ""
-            };
-            let command = format!("FETCH {start}:{end} (UID FLAGS{labels})");
-            let refreshed = self.run_for_outcome(session, &command).await;
+            let refreshed = self.refresh_flags(session, start, end).await;
             let refreshed = refreshed.and_then(|(_, outcome)| outcome);
             is_complete &= refreshed.is_ok();
             tolerate("refreshing flags", refreshed)?;
@@ -2212,12 +2214,14 @@ impl ImapInner {
     async fn start_backfill_if_needed(self: &Arc<Self>) -> Result<()> {
         let has_work = {
             let mut state = self.state.lock().await;
+            state.backfill_due = false;
             if std::mem::take(&mut state.was_refused) {
                 state.backfill_below = Some(state.expected_exists() + 1);
             }
-            state
-                .next_backfill_range(BACKFILL_BATCH_SIZE as usize)
-                .is_some()
+            state.next_refresh_range().is_some()
+                || state
+                    .next_backfill_range(BACKFILL_BATCH_SIZE as usize)
+                    .is_some()
         };
 
         if !has_work {
@@ -2248,7 +2252,8 @@ impl ImapInner {
         Ok(())
     }
 
-    /// Work backwards through the mailbox, a batch at a time.
+    /// Work backwards through the mailbox, a batch at a time: once to refresh the
+    /// flags of what is on the list, if need be, and then to load what is not.
     ///
     /// IDLE is stopped once for the whole run instead of around every batch.
     /// Cycling it per batch cost an IDLE/DONE round trip and roughly 340ms of
@@ -2325,16 +2330,20 @@ impl ImapInner {
                 }
             }
 
-            let range = {
+            let (stale, missing) = {
                 let state = self.state.lock().await;
-                state.next_backfill_range(BACKFILL_BATCH_SIZE as usize)
+                (
+                    state.next_refresh_range(),
+                    state.next_backfill_range(BACKFILL_BATCH_SIZE as usize),
+                )
             };
 
-            let Some((start, end)) = range else {
-                return;
+            let done = match (stale, missing) {
+                (Some((start, end)), _) => self.refresh_batch(start, end).await,
+                (None, Some((start, end))) => self.load_backfill_batch(start, end, cancel).await,
+                (None, None) => return,
             };
-
-            let err = match self.load_backfill_batch(start, end, cancel).await {
+            let err = match done {
                 Ok(()) => {
                     failed_reconnects = 0;
                     continue;
@@ -2365,6 +2374,41 @@ impl ImapInner {
                 return;
             }
         }
+    }
+
+    /// Bring the flags and labels of the messages `start..=end` up to date.
+    async fn refresh_batch(&self, start: u32, end: u32) -> Result<()> {
+        let mut session_guard = self.session.lock().await;
+        let session = session_guard
+            .as_mut()
+            .ok_or_else(|| anyhow!("IMAP session is not available"))?;
+        // Before asking, so that it moves along if messages are removed
+        // meanwhile.  Should the connection fail, all of this starts over.
+        self.state.lock().await.refresh_below = Some(start);
+        let refreshed = async {
+            let (exists, outcome) = self.refresh_flags(session, start, end).await?;
+            tolerate("refreshing flags", outcome)?;
+            self.drain_exists(session, exists).await
+        }
+        .await;
+        retire_if_lost(&mut session_guard, refreshed)
+    }
+
+    /// Ask for the flags and labels of the messages `start..=end`.
+    async fn refresh_flags(
+        &self,
+        session: &mut AsyncSession,
+        start: u32,
+        end: u32,
+    ) -> Result<(Option<u32>, Result<()>)> {
+        let labels = if self.features().gmail {
+            " X-GM-LABELS"
+        } else {
+            ""
+        };
+        let range = sequence_range(start, end);
+        let command = format!("FETCH {range} (UID FLAGS{labels})");
+        self.run_for_outcome(session, &command).await
     }
 
     async fn load_backfill_batch(
@@ -4559,6 +4603,14 @@ impl SharedState {
         Some((start, end))
     }
 
+    /// The next messages to refresh the flags of, working backwards.
+    fn next_refresh_range(&self) -> Option<(u32, u32)> {
+        let below = self.refresh_below?;
+        let oldest = self.loaded(..).next()?;
+        let start = oldest.max(below.saturating_sub(REFRESH_BATCH_SIZE));
+        (oldest < below).then_some((start, below - 1))
+    }
+
     /// Whether the message `seq` is in the cache, but not on the list yet.
     fn is_unconfirmed(&self, seq: u32) -> bool {
         (seq as usize)
@@ -4590,10 +4642,12 @@ impl SharedState {
         if (1..=self.uids.len()).contains(&(seq as usize)) {
             self.uids.remove(seq as usize - 1);
         }
-        if let Some(below) = self.backfill_below.as_mut()
-            && seq < *below
-        {
-            *below -= 1;
+        for below in [&mut self.backfill_below, &mut self.refresh_below] {
+            if let Some(below) = below
+                && seq < *below
+            {
+                *below -= 1;
+            }
         }
         self.remove_by_seq(seq)
     }
@@ -4612,6 +4666,7 @@ impl SharedState {
             || selected.is_restored(newest.copied().unwrap_or(0), self.mod_seq);
         self.uid_validity = uid_validity.or(self.uid_validity);
         self.backfill_below = None;
+        self.refresh_below = None;
         if reset {
             self.mod_seq = selected.highest_mod_seq;
             self.unconfirmed.clear();
@@ -8563,15 +8618,56 @@ mod tests {
                 account.mark(2, true);
                 account.mark(240, true);
             });
-            // The new message comes last.
-            server.wait_for_idle();
-            server.account().uids.push(251);
-            assert_eq!(
-                events_until(&events, 251),
-                ["Read 2", "Read 240", "new 251"],
-                "{capabilities}"
-            );
+            for uid in [240, 2] {
+                let changed = wait_for(&events, |event| match event {
+                    BackendEvent::MessageFlagsChanged(message) => Some(message),
+                    _ => None,
+                });
+                assert_eq!(
+                    (changed.uid, changed.status),
+                    (uid, MessageStatus::Read),
+                    "{capabilities}"
+                );
+            }
         }
+    }
+
+    /// Nobody wants to wait for the flags of a large mailbox to read a message.
+    #[test]
+    fn all_flags_are_refreshed_a_few_at_a_time() {
+        let folder = tempfile::tempdir().unwrap();
+        let server = cached_account(1..=1800, None);
+        fill_cache(&server, folder.path(), 1..=1800);
+        let (backend, snapshot, events) =
+            open_with_cache(&server, folder.path(), ContentLimit::Nothing);
+        wait_for_backfill(&server, &backend);
+        server.wait_for_idle();
+        while events.try_recv().is_ok() {}
+        server.disconnect(|account| {
+            account.commands.clear();
+            account.mark(2, true);
+        });
+        let id = snapshot.messages.last().expect("a message").id;
+        backend.load_raw_message(id).expect("a message");
+        wait_for(&events, |event| match event {
+            BackendEvent::MessageFlagsChanged(message) => (message.uid == 2).then_some(()),
+            _ => None,
+        });
+        let account = server.account();
+        let mut refreshed = vec![0; 1801];
+        for command in &account.commands {
+            let Some(range) = command
+                .strip_prefix("FETCH ")
+                .and_then(|command| command.strip_suffix(" (UID FLAGS)"))
+            else {
+                continue;
+            };
+            let (start, end) = range.split_once(':').unwrap_or((range, range));
+            let (start, end): (usize, usize) = (start.parse().unwrap(), end.parse().unwrap());
+            assert!(end - start < 500, "{range}");
+            refreshed[start..=end].iter_mut().for_each(|it| *it += 1);
+        }
+        assert!(refreshed[1..].iter().all(|count| *count > 0));
     }
 
     /// The mailbox may also start over while it is open.
