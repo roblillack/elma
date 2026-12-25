@@ -30,6 +30,7 @@ use jmap_client::{
     client::{Client, Credentials},
     core::{
         error::MethodErrorType,
+        query::{Filter, QueryResponse},
         response::{EmailSetResponse, EmailSubmissionSetResponse, TaggedMethodResponse},
         session::Session,
         set::SetObject,
@@ -53,6 +54,10 @@ use tokio::{runtime::Runtime, sync::Mutex as AsyncMutex, task::JoinHandle};
 
 const INITIAL_FETCH_LIMIT: usize = 128;
 const BACKFILL_BATCH_SIZE: usize = 128;
+/// How many ids to ask for at a time.  The server may well give less.
+const ID_PAGE_SIZE: usize = 5000;
+/// How many matches of a search are fetched ahead of the backfill.
+const MAX_FETCHED_AHEAD: usize = 512;
 /// How much text to take of each part of a message at first.
 ///
 /// This asks for attached text files along with the body, as the server only
@@ -781,6 +786,11 @@ impl MailBackend for JmapBackend {
         inner.noting_refusal(inner.runtime.block_on(inner.load_thread(message_id)))
     }
 
+    fn search(&self, mailbox: MailboxKind, query: &str) -> Result<Vec<MessageId>> {
+        let inner = self.inner()?;
+        inner.noting_refusal(inner.runtime.block_on(inner.search(mailbox, query)))
+    }
+
     fn apply_actions(&self, actions: Vec<Action>) -> Result<mpsc::Receiver<ActionStatus>> {
         let (tx, rx) = mpsc::channel();
         let inner = self.inner()?;
@@ -1259,6 +1269,109 @@ impl JmapInner {
             });
         }
         Ok(messages)
+    }
+
+    /// See [`MailBackend::search`].
+    async fn search(&self, mailbox: MailboxKind, query: &str) -> Result<Vec<MessageId>> {
+        let text = email::query::Filter::text(query);
+        let filter = match self.mailboxes.lock().await.filter_for(mailbox)? {
+            Some(filter) => Filter::and([filter, text]),
+            None => text.into(),
+        };
+        let mut found = Vec::new();
+        loop {
+            let mut page = self
+                .query_emails(Some(filter.clone()), found.len(), ID_PAGE_SIZE)
+                .await
+                .with_context(|| format!("searching {mailbox}"))?;
+            let ids = page.take_ids();
+            let is_last = ids.is_empty();
+            found.extend(ids);
+            if is_last || page.total().is_some_and(|total| found.len() >= total) {
+                break;
+            }
+        }
+
+        // Without this, they turn up later.
+        if let Err(err) = self.load_ahead(mailbox, &found).await {
+            debug_logging::log_session(format_args!("loading matches failed: {err:?}"));
+        }
+        let mut state = self.state.lock().await;
+        Ok(found.iter().map(|id| state.ensure_ids(id).0).collect())
+    }
+
+    /// List those of `found`, latest first, that the backfill has yet to get to.
+    async fn load_ahead(&self, mailbox: MailboxKind, found: &[String]) -> Result<()> {
+        let (mut missing, mut position) = {
+            let state = self.state.lock().await;
+            if state.current_mailbox != Some(mailbox) {
+                return Ok(());
+            }
+            let listed: HashSet<MessageId> = state.current_sequence.iter().copied().collect();
+            let is_listed = |id: &String| {
+                let id = state.jmap_to_id.get(id);
+                id.is_some_and(|id| listed.contains(id))
+            };
+            let missing = found.iter().filter(|id| !is_listed(id)).cloned();
+            (
+                missing.take(MAX_FETCHED_AHEAD).collect::<HashSet<_>>(),
+                state.next_cursor_index(),
+            )
+        };
+
+        // Where they are in the mailbox, which is where they go in the list.
+        // The answer to the search does not tell.
+        let filter = self.mailboxes.lock().await.filter_for(mailbox)?;
+        let mut places = Vec::new();
+        while !missing.is_empty() {
+            let page = self
+                .query_emails(filter.clone().map(Filter::from), position, ID_PAGE_SIZE)
+                .await?;
+            let ids = page.ids();
+            if ids.is_empty() {
+                break;
+            }
+            let total = page.total().unwrap_or(position + ids.len());
+            for (offset, id) in ids.iter().enumerate() {
+                if missing.remove(id) {
+                    let seq = total.saturating_sub(position + offset).max(1) as u32;
+                    places.push((id.clone(), seq));
+                }
+            }
+            position += ids.len();
+        }
+
+        let mailboxes = self.mailboxes.lock().await.clone();
+        for places in places.chunks(BACKFILL_BATCH_SIZE) {
+            let ids: Vec<&str> = places.iter().map(|(id, _)| id.as_str()).collect();
+            let mut emails = self.fetch_listed(&ids).await?;
+
+            let mut state = self.state.lock().await;
+            if state.current_mailbox != Some(mailbox) {
+                return Ok(());
+            }
+            let mut entries = Vec::new();
+            for (id, seq) in places {
+                let Some(data) = emails.remove(id) else {
+                    continue;
+                };
+                let (message_id, uid) = state.ensure_ids(id);
+                if state.current_sequence.contains(&message_id) {
+                    continue;
+                }
+                let message = build_message(message_id, uid, *seq, &data, &mailboxes, mailbox)?;
+                let stored = StoredMessage {
+                    message,
+                    jmap_id: data.jmap_id,
+                    received_at: data.received_at,
+                };
+                entries.push((message_id, stored));
+            }
+            for message in state.append_backfill(entries) {
+                self.emit_event(mailbox, BackendEvent::NewMessage(message));
+            }
+        }
+        Ok(())
     }
 
     /// Everything [`build_message_content`] needs: with `limit`, up to that
@@ -2315,27 +2428,9 @@ impl JmapInner {
         let filter = cache.filter_for(mailbox)?;
         drop(cache);
 
-        let client = self.client();
-        let mut request = client.build();
-        let query = request.query_email();
-        if let Some(filter) = filter {
-            query.filter(filter);
-        }
-        query
-            .sort([email::query::Comparator::received_at().descending()])
-            .limit(limit)
-            .calculate_total(true);
-        if position > 0 {
-            query.position(position as i32);
-        }
-        let trace = debug_logging::request(
-            "Email/query",
-            format_args!("mailbox={mailbox} position={position} limit={limit}"),
-        );
-        let mut query_response = trace
-            .response(request.send_query_email().await, |response| {
-                format!("total={:?} ids={}", response.total(), response.ids().len())
-            })
+        let mut query_response = self
+            .query_emails(filter.map(Filter::from), position, limit)
+            .await
             .context("querying mailbox messages")?;
         let total = query_response
             .total()
@@ -2351,27 +2446,7 @@ impl JmapInner {
             });
         }
 
-        let client = self.client();
-        let mut request = client.build();
-        let get = request.get_email();
-        get.ids(ids.iter().map(|id| id.as_str()));
-        get.properties(listed_properties());
-        let trace = debug_logging::request(
-            "Email/get",
-            format_args!("mailbox={mailbox} ids={} properties=envelope", ids.len()),
-        );
-        let mut response = trace
-            .response(request.send_get_email().await, |response| {
-                format!("emails={}", response.list().len())
-            })
-            .context("fetching mailbox messages")?;
-
-        let mut email_map: HashMap<String, FetchedEmail> = response
-            .take_list()
-            .into_iter()
-            .filter_map(FetchedEmail::from_email)
-            .map(|e| (e.jmap_id.clone(), e))
-            .collect();
+        let mut email_map = self.fetch_listed(&ids).await?;
         let emails: Vec<FetchedEmail> = ids
             .iter()
             .filter_map(|id| email_map.remove(id.as_str()))
@@ -2389,6 +2464,63 @@ impl JmapInner {
             has_more,
             start_position: position,
         })
+    }
+
+    /// The ids of the emails that match `filter`, latest first, from `position`
+    /// on.
+    async fn query_emails(
+        &self,
+        filter: Option<Filter<email::query::Filter>>,
+        position: usize,
+        limit: usize,
+    ) -> Result<QueryResponse, JmapError> {
+        let client = self.client();
+        let mut request = client.build();
+        let query = request.query_email();
+        if let Some(filter) = filter {
+            query.filter(filter);
+        }
+        query
+            .sort([email::query::Comparator::received_at().descending()])
+            .limit(limit)
+            .calculate_total(true);
+        if position > 0 {
+            query.position(position as i32);
+        }
+        let trace = debug_logging::request(
+            "Email/query",
+            format_args!("position={position} limit={limit}"),
+        );
+        trace.response(request.send_query_email().await, |response| {
+            format!("total={:?} ids={}", response.total(), response.ids().len())
+        })
+    }
+
+    /// What the message list shows of these emails, by their ids.
+    async fn fetch_listed<S: AsRef<str>>(
+        &self,
+        ids: &[S],
+    ) -> Result<HashMap<String, FetchedEmail>> {
+        let client = self.client();
+        let mut request = client.build();
+        let get = request.get_email();
+        get.ids(ids.iter().map(|id| id.as_ref()));
+        get.properties(listed_properties());
+        let trace = debug_logging::request(
+            "Email/get",
+            format_args!("ids={} properties=envelope", ids.len()),
+        );
+        let mut response = trace
+            .response(request.send_get_email().await, |response| {
+                format!("emails={}", response.list().len())
+            })
+            .context("fetching mailbox messages")?;
+        Ok(response
+            .take_list()
+            .into_iter()
+            .filter_map(FetchedEmail::from_email)
+            .map(|email| (email.jmap_id.clone(), email))
+            .collect())
     }
 
     async fn load_mailboxes(client: &Client) -> Result<MailboxCache> {
@@ -4284,6 +4416,84 @@ mod tests {
         assert_eq!(calls[1][1]["#ids"]["path"], "/list/*/threadId");
         assert_eq!(calls[2][1]["#ids"]["path"], "/list/*/emailIds");
         assert_eq!(calls[2][1]["#ids"]["resultOf"], calls[1][2]);
+    }
+
+    /// Of a mailbox with ten messages, two have been listed when a search finds
+    /// one of those and two others.
+    #[test]
+    fn a_search_brings_up_messages_before_the_backfill_does() {
+        let (port, server) = fake_jmap_server_with(6, 0, move |_, body| {
+            if body.contains("Mailbox/get") {
+                return Some(method_responses(&[(
+                    "Mailbox/get",
+                    serde_json::json!({
+                        "accountId": "u1", "state": "1", "notFound": [],
+                        "list": [{"id": "inbox", "name": "Inbox", "role": "inbox"}]
+                    }),
+                )]));
+            }
+            let query = |position: usize, total: usize, ids: &[&str]| {
+                let answer = serde_json::json!({
+                    "accountId": "u1", "queryState": "1", "canCalculateChanges": false,
+                    "position": position, "total": total, "ids": ids
+                });
+                Some(method_responses(&[("Email/query", answer)]))
+            };
+            if body.contains("\"text\"") {
+                return query(0, 3, &["M2", "M5", "M9"]);
+            }
+            if body.contains("Email/query") {
+                return query(2, 10, &["M3", "M4", "M5", "M6", "M7", "M8", "M9", "M10"]);
+            }
+            body.contains("Email/get").then(|| {
+                let email = |id: &str| {
+                    serde_json::json!({
+                        "id": id, "subject": id, "mailboxIds": {"inbox": true},
+                        "keywords": {}, "size": 10
+                    })
+                };
+                let answer = serde_json::json!({
+                    "accountId": "u1", "state": "1", "notFound": [],
+                    "list": [email("M5"), email("M9")]
+                });
+                method_responses(&[("Email/get", answer)])
+            })
+        });
+        let backend = backend_at(port);
+        let inner = backend.inner().expect("a session");
+        let (sender, events) = mpsc::channel();
+        *inner.events.lock().unwrap() = Some(sender);
+        inner.runtime.block_on(async {
+            let mut state = inner.state.lock().await;
+            *state = listing(&[1, 2], 2);
+            state.next_message_id = 2;
+            state.jmap_to_id = [("M1".to_string(), 1), ("M2".to_string(), 2)].into();
+        });
+
+        let found = backend.search(MailboxKind::Inbox, "plan");
+        assert_eq!(found.expect("matches"), [2, 3, 4]);
+        let announced: Vec<_> = events
+            .try_iter()
+            .map(|event| match event {
+                BackendEvent::NewMessage(message) => (message.id, message.subject, message.seq),
+                other => panic!("unexpected: {other:?}"),
+            })
+            .collect();
+        // The latest message is the last of the ten.
+        assert_eq!(
+            announced,
+            [(4, "M9".to_string(), 2), (3, "M5".to_string(), 6)]
+        );
+        let cursor = inner
+            .runtime
+            .block_on(async { inner.state.lock().await.next_cursor_index() });
+        assert_eq!(cursor, 2, "the backfill goes on where it was");
+
+        let seen = server.join().expect("the server thread to finish");
+        let request: serde_json::Value = serde_json::from_str(&seen[3].body).unwrap();
+        let conditions = &request["methodCalls"][0][1]["filter"]["conditions"];
+        assert_eq!(conditions[0]["inMailbox"], "inbox");
+        assert_eq!(conditions[1]["text"], "plan");
     }
 
     #[test]

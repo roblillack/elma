@@ -43,7 +43,7 @@ use mailparse;
 use rustls_platform_verifier::ConfigVerifierExt;
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     pin::Pin,
     str,
     sync::{
@@ -663,6 +663,12 @@ const FETCH_MESSAGE_QUERY_WITHOUT_STRUCTURE: &str = "(FLAGS INTERNALDATE RFC822.
 /// the whole thread.
 const FETCH_THREAD_QUERY: &str = "(FLAGS INTERNALDATE RFC822.SIZE ENVELOPE UID X-GM-LABELS \
      BODY.PEEK[HEADER.FIELDS (REFERENCES)])";
+/// What there is to know about a match of a search, until the backfill gets to
+/// it.  Without its BODYSTRUCTURE, for the same reason.
+const FETCH_AHEAD_QUERY: &str = "(FLAGS INTERNALDATE RFC822.SIZE ENVELOPE UID \
+     BODY.PEEK[HEADER.FIELDS (REFERENCES)])";
+/// How many matches of a search are fetched ahead of the backfill.
+const MAX_FETCHED_AHEAD: usize = 500;
 /// Format of the IMAP `INTERNALDATE` attribute (RFC 3501 section 2.3.3).
 const INTERNAL_DATE_FORMAT: &str = "%d-%b-%Y %H:%M:%S %z";
 /// How many times [`ImapInner::drain_exists`] re-enters
@@ -684,6 +690,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// limit the command waiting on it holds the session, and everything queued
 /// behind the session, for good.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
+/// The same for a search: without an index, the server reads the whole mailbox.
+const SEARCH_TIMEOUT: Duration = Duration::from_secs(3 * 60);
 /// The slowest a message body may download, or a draft upload, before it
 /// counts as stalled: 8 kbit/s.  See [`transfer_timeout`].
 const MIN_TRANSFER_RATE: usize = 1024;
@@ -904,6 +912,8 @@ struct SharedState {
     seq_to_id: BTreeMap<u32, MessageId>,
     uid_to_id: HashMap<u32, MessageId>,
     expected_exists: u32,
+    /// The messages a search has turned up before the backfill got to them.
+    ahead: HashSet<MessageId>,
     /// The mailbox all of this is about, once its first messages are in.
     /// `None` while one is being opened, when there is nothing to reconcile.
     mailbox: Option<MailboxKind>,
@@ -1335,6 +1345,12 @@ impl MailBackend for ImapBackend {
             .block_on(self.inner.fetch_thread(message_id))
     }
 
+    fn search(&self, mailbox: MailboxKind, query: &str) -> Result<Vec<MessageId>> {
+        self.inner
+            .runtime
+            .block_on(self.inner.search(mailbox, query))
+    }
+
     /// Schedule a batch of actions on the internal runtime.
     ///
     /// Each action is processed sequentially so we can interleave the IMAP commands
@@ -1487,6 +1503,97 @@ impl ImapInner {
         messages.retain(|message| !message.draft);
         messages.sort_by_key(|message| message.uid);
         Ok(messages)
+    }
+
+    /// See [`MailBackend::search`].
+    ///
+    /// The search has a connection of its own, as it can take a while, and
+    /// messages can be opened in the meantime.
+    async fn search(self: &Arc<Self>, mailbox: MailboxKind, query: &str) -> Result<Vec<MessageId>> {
+        let Some(command) = search_command(query, self.features().gmail) else {
+            return Ok(Vec::new());
+        };
+        let name = self.mailbox_name(mailbox).await?;
+        let mut uids = self
+            .look_up(async |session| {
+                examine(session, &name).await?;
+                bounded_by(SEARCH_TIMEOUT, run_search(session, &command))
+                    .await
+                    .with_context(|| format!("searching {mailbox}"))
+            })
+            .await?;
+        uids.sort_unstable_by(|a, b| b.cmp(a));
+
+        // Without this, they turn up later.
+        if let Err(err) = self.load_ahead(mailbox, &uids).await {
+            log_backend_event("BACKEND", &format!("loading matches failed: {err:?}"));
+        }
+        Ok(uids.iter().map(|uid| message_id(mailbox, *uid)).collect())
+    }
+
+    /// List those of `uids`, latest first, that the backfill has yet to get to.
+    async fn load_ahead(self: &Arc<Self>, mailbox: MailboxKind, uids: &[u32]) -> Result<()> {
+        let _actions = self.action_lock.lock().await;
+        let mut missing = {
+            let state = self.state.lock().await;
+            if state.mailbox != Some(mailbox) {
+                return Ok(());
+            }
+            state.missing_among(uids)
+        };
+        missing.truncate(MAX_FETCHED_AHEAD);
+        if missing.is_empty() {
+            return Ok(());
+        }
+
+        self.stop_backfill_task().await;
+        let loaded = async {
+            self.pause_idle().await?;
+            self.ensure_connected().await?;
+            for uids in missing.chunks(BACKFILL_BATCH_SIZE as usize) {
+                self.fetch_ahead(uids).await?;
+            }
+            Ok(())
+        }
+        .await;
+
+        self.start_backfill_if_needed().await?;
+        self.start_idle_loop().await?;
+        loaded
+    }
+
+    async fn fetch_ahead(&self, uids: &[u32]) -> Result<()> {
+        let uids: Vec<String> = uids.iter().map(u32::to_string).collect();
+        let command = format!("UID FETCH {}", uids.join(","));
+
+        let mut guard = self.session.lock().await;
+        let session = guard
+            .as_mut()
+            .ok_or_else(|| anyhow!("IMAP session is not available"))?;
+        let fetched = async {
+            let mut collected = Vec::new();
+            let query = format!("{command} {FETCH_AHEAD_QUERY}");
+            let exists = self.fetch_messages(session, &query, &mut collected).await?;
+            let ids: Vec<MessageId> = collected.iter().map(|it| it.message.id).collect();
+            {
+                let mut state = self.state.lock().await;
+                for stored in collected {
+                    state.insert_ahead(stored);
+                }
+            }
+            let label_exists = self.fetch_labels(session, &command).await?;
+            self.drain_exists(session, max_exists(exists, label_exists))
+                .await?;
+            Ok(ids)
+        }
+        .await;
+        let ids = retire_if_lost(&mut guard, fetched)?;
+
+        let state = self.state.lock().await;
+        for stored in ids.iter().filter_map(|id| state.messages.get(id)) {
+            self.emit_event(BackendEvent::NewMessage(stored.message.clone()));
+        }
+        Ok(())
     }
 
     /// Labels are folders to Gmail, and any connection will do to make one.
@@ -2153,7 +2260,11 @@ impl ImapInner {
 
         while next <= end {
             let fetched = self
-                .fetch_messages(session, next, end, FETCH_MESSAGE_QUERY, &mut collected)
+                .fetch_messages(
+                    session,
+                    &format!("FETCH {} {FETCH_MESSAGE_QUERY}", sequence_range(next, end)),
+                    &mut collected,
+                )
                 .await;
             let err = match fetched {
                 Ok(exists) => {
@@ -2188,9 +2299,7 @@ impl ImapInner {
             let exists = self
                 .fetch_messages(
                     session,
-                    broken,
-                    broken,
-                    FETCH_MESSAGE_QUERY_WITHOUT_STRUCTURE,
+                    &format!("FETCH {broken} {FETCH_MESSAGE_QUERY_WITHOUT_STRUCTURE}"),
                     &mut collected,
                 )
                 .await
@@ -2233,35 +2342,22 @@ impl ImapInner {
         Ok(Some(uids.len() as u32))
     }
 
-    /// Issue one FETCH for `start..=end` with `query` and add each message it
-    /// returns to `collected`, unless one with the same sequence number is
-    /// already there.  Returns the highest EXISTS seen.
+    /// Run `command`, some form of `FETCH`, and add each message it returns to
+    /// `collected`, unless one with the same sequence number is already there.
+    /// Returns the highest EXISTS seen.
     ///
     /// Messages go into `collected` as they arrive, so a FETCH that breaks off
     /// halfway leaves the ones before the break behind for the caller.
     async fn fetch_messages(
         &self,
         session: &mut AsyncSession,
-        start: u32,
-        end: u32,
-        query: &str,
+        command: &str,
         collected: &mut Vec<StoredMessage>,
     ) -> Result<Option<u32>> {
-        if start == 0 || end == 0 || start > end {
-            return Ok(None);
-        }
-
-        let range = if start == end {
-            start.to_string()
-        } else {
-            format!("{start}:{end}")
-        };
-
         let mailbox = *self.current_mailbox.lock().await;
-        let command = format!("FETCH {range} {query}");
-        let tag = bounded(session.run_command(&command))
+        let tag = bounded(session.run_command(command))
             .await
-            .with_context(|| format!("issuing FETCH command for range {range}"))?;
+            .with_context(|| format!("issuing command `{command}`"))?;
 
         let mut highest_exists: Option<u32> = None;
 
@@ -2291,6 +2387,11 @@ impl ImapInner {
                 }
                 Response::Expunge(seq) => {
                     self.handle_expunge(*seq).await;
+                    // Allowed in the middle of a `UID FETCH`.
+                    collected.retain(|stored| stored.seq != *seq);
+                    for stored in collected.iter_mut().filter(|stored| stored.seq > *seq) {
+                        stored.seq -= 1;
+                    }
                 }
                 Response::MailboxData(MailboxDatum::Exists(count)) => {
                     highest_exists =
@@ -3510,8 +3611,22 @@ impl SharedState {
         self.expected_exists
     }
 
+    /// How far down the backfill has got.
     fn lowest_loaded_seq(&self) -> Option<u32> {
-        self.seq_to_id.keys().next().copied()
+        self.seq_to_id
+            .iter()
+            .find(|(_, id)| !self.ahead.contains(id))
+            .map(|(seq, _)| *seq)
+    }
+
+    /// Those of `uids` that the backfill is going to come across.  New mail is
+    /// not among them, as the server has yet to announce it.
+    fn missing_among(&self, uids: &[u32]) -> Vec<u32> {
+        let newest = self.uid_to_id.keys().max().copied().unwrap_or(0);
+        uids.iter()
+            .copied()
+            .filter(|uid| *uid < newest && !self.uid_to_id.contains_key(uid))
+            .collect()
     }
 
     fn next_backfill_range(&self, batch_size: usize) -> Option<(u32, u32)> {
@@ -3566,6 +3681,7 @@ impl SharedState {
                 _ => {
                     self.uid_to_id.remove(&stored.uid);
                     self.messages.remove(&id);
+                    self.ahead.remove(&id);
                     result.removed.push(id);
                 }
             }
@@ -3583,8 +3699,18 @@ impl SharedState {
         result
     }
 
+    /// Insert a message out of turn, which leaves the backfill where it is.
+    fn insert_ahead(&mut self, stored: StoredMessage) {
+        let id = stored.message.id;
+        if !self.messages.contains_key(&id) {
+            self.insert(stored);
+            self.ahead.insert(id);
+        }
+    }
+
     fn insert(&mut self, mut stored: StoredMessage) {
         stored.message.seq = stored.seq;
+        self.ahead.remove(&stored.message.id);
         self.seq_to_id.insert(stored.seq, stored.message.id);
         self.uid_to_id.insert(stored.uid, stored.message.id);
         self.messages.insert(stored.message.id, stored);
@@ -3594,6 +3720,7 @@ impl SharedState {
         let removed = self.seq_to_id.remove(&seq).and_then(|id| {
             let stored = self.messages.remove(&id)?;
             self.uid_to_id.remove(&stored.uid);
+            self.ahead.remove(&id);
             Some(stored.message)
         });
 
@@ -3719,6 +3846,89 @@ async fn examine(session: &mut AsyncSession, name: &str) -> Result<()> {
         .await
         .with_context(|| format!("opening mailbox {name}"))?;
     Ok(())
+}
+
+/// The command that searches the open folder for `query`, in the pieces to send
+/// it in: the server has to ask for what comes after each but the last.  None
+/// if there is nothing to search for.
+///
+/// Gmail understands all that its own search field does.  Any other server
+/// looks for messages with every word and every quoted phrase in them.
+fn search_command(query: &str, gmail: bool) -> Option<Vec<String>> {
+    let query = query.replace(char::is_control, " ");
+    let (key, terms) = if gmail {
+        ("X-GM-RAW", vec![query.trim()])
+    } else {
+        let mut terms = Vec::new();
+        for (index, text) in query.split('"').enumerate() {
+            if index % 2 == 1 {
+                terms.push(text.trim());
+            } else {
+                terms.extend(text.split_whitespace());
+            }
+        }
+        ("TEXT", terms)
+    };
+
+    let mut pieces = Vec::new();
+    let mut piece = "UID SEARCH".to_string();
+    if !query.is_ascii() {
+        piece.push_str(" CHARSET UTF-8");
+    }
+    let mut is_empty = true;
+    for term in terms.into_iter().filter(|term| !term.is_empty()) {
+        is_empty = false;
+        if term.is_ascii() {
+            let term = term.replace('\\', "\\\\").replace('"', "\\\"");
+            piece.push_str(&format!(" {key} \"{term}\""));
+        } else {
+            // Quotes are for ASCII only.
+            piece.push_str(&format!(" {key} {{{}}}", term.len()));
+            pieces.push(std::mem::replace(&mut piece, term.to_string()));
+        }
+    }
+    pieces.push(piece);
+    (!is_empty).then_some(pieces)
+}
+
+/// Run a [`search_command`] and collect the UIDs it finds.
+///
+/// `Session::uid_search` takes a refusal for an answer without matches.
+async fn run_search(session: &mut AsyncSession, command: &[String]) -> Result<Vec<u32>> {
+    let (first, rest) = command.split_first().context("an empty command")?;
+    let mut rest = rest.iter();
+    let tag = session.run_command(first).await?;
+    let mut uids = Vec::new();
+    loop {
+        let Some(response) = session.read_response().await? else {
+            return Err(ConnectionLost.into());
+        };
+        match response.parsed() {
+            Response::Continue { .. } => {
+                let piece = rest.next().context("the server expects more")?;
+                session.run_command_untagged(piece).await?;
+            }
+            Response::MailboxData(MailboxDatum::Search(found)) => uids.extend(found),
+            Response::Done {
+                tag: done,
+                status,
+                outcome,
+            } if *done == tag => {
+                return match status {
+                    Status::Ok => Ok(uids),
+                    _ => Err(anyhow!(
+                        "the server refuses: {}",
+                        outcome.information.as_deref().unwrap_or("no reason given")
+                    )),
+                };
+            }
+            Response::Data {
+                status: Status::Bye,
+                ..
+            } => return Err(ConnectionLost.into()),
+            _ => {}
+        }
+    }
 }
 
 /// Run `command`, some form of `FETCH`, and collect what `read` makes of the
@@ -4577,6 +4787,11 @@ mod fake_server {
         pub(super) appended: Vec<String>,
         /// Refuse to hand out message bodies.
         pub(super) refuse_bodies: bool,
+        /// The UIDs every search but one for a thread comes up with.  Without
+        /// any, it is refused.
+        pub(super) matches: Vec<u32>,
+        /// Hand out nothing but the latest messages of the mailbox.
+        pub(super) refuse_backfill: bool,
         /// Refuse to log anyone in.
         pub(super) refuse_logins: bool,
         /// What Gmail has in All Mail, all of it one thread: the UID there,
@@ -4667,6 +4882,15 @@ mod fake_server {
                 let mut line = String::new();
                 if reader.read_line(&mut line).ok()? == 0 {
                     return None;
+                }
+                while line.starts_with(|ch: char| ch.is_ascii_alphanumeric())
+                    && line.contains("UID SEARCH")
+                    && line.ends_with("}\r\n")
+                {
+                    out.write_all(b"+ go on\r\n").ok()?;
+                    line.truncate(line.len() - 2);
+                    line.push(' ');
+                    reader.read_line(&mut line).ok()?;
                 }
                 let (tag, command) = line.trim_end().split_once(' ')?;
                 self.account().commands.push(command.to_string());
@@ -4760,6 +4984,13 @@ mod fake_server {
             }
             if command == "UID SEARCH X-GM-THRID 1278455344230334865" {
                 let uids = account.all_mail.iter().map(|(uid, ..)| format!(" {uid}"));
+                return format!("* SEARCH{}\r\n{ok}", uids.collect::<String>());
+            }
+            if command.starts_with("UID SEARCH") {
+                if account.matches.is_empty() {
+                    return format!("{tag} NO not like this\r\n");
+                }
+                let uids = account.matches.iter().map(|uid| format!(" {uid}"));
                 return format!("* SEARCH{}\r\n{ok}", uids.collect::<String>());
             }
             let mut out = String::new();
@@ -4869,12 +5100,25 @@ mod fake_server {
                     body.len()
                 );
             }
-            if let Some(rest) = command.strip_prefix("FETCH ") {
+            let by_uid = command.strip_prefix("UID FETCH ");
+            if let Some(rest) = by_uid.or(command.strip_prefix("FETCH ")) {
                 let (range, query) = rest.split_once(' ').expect("a query");
-                let (start, end) = range.split_once(':').unwrap_or((range, range));
-                let (start, end): (usize, usize) = (start.parse().unwrap(), end.parse().unwrap());
+                let mut seqs: Vec<usize> = if by_uid.is_some() {
+                    let uids = range.split(',').map(|uid| uid.parse::<u32>().unwrap());
+                    uids.filter_map(|uid| account.uids.iter().position(|it| *it == uid))
+                        .map(|index| index + 1)
+                        .collect()
+                } else {
+                    let (start, end) = range.split_once(':').unwrap_or((range, range));
+                    let end = end.parse::<usize>().unwrap();
+                    if account.refuse_backfill && end < count {
+                        return format!("{tag} NO not now\r\n");
+                    }
+                    (start.parse().unwrap()..=end.min(count)).collect()
+                };
+                seqs.sort_unstable();
                 let mut out = String::new();
-                for seq in start..=end.min(count) {
+                for seq in seqs {
                     let uid = account.uids[seq - 1];
                     let mut items = format!("UID {uid}");
                     if query.contains("FLAGS") {
@@ -5861,6 +6105,89 @@ mod tests {
         assert!(text(thread[1].id).contains("Archived 41"));
         // Messages of the open folder still come from there.
         assert!(text(snapshot.messages[0].id).contains("Body 5"));
+    }
+
+    #[test]
+    fn a_search_brings_up_messages_before_the_backfill_does() {
+        let server = FakeServer::start(1001..=1250);
+        {
+            let mut account = server.account();
+            account.capabilities = "X-GM-EXT-1 IDLE";
+            account.refuse_backfill = true;
+            account.matches = vec![1003, 1040, 1240];
+        }
+        let backend = plain_account(&server, server.address());
+        let (snapshot, events) = backend.load_mailbox(MailboxKind::Inbox).expect("the inbox");
+        assert_eq!(snapshot.messages[0].uid, 1151);
+
+        let found = backend
+            .search(MailboxKind::Inbox, "from:ada \"to do\"")
+            .expect("matches");
+        let id = |uid| message_id(MailboxKind::Inbox, uid);
+        assert_eq!(found, [id(1240), id(1040), id(1003)]);
+        // Announced by the time the search is done, and where they belong.
+        let announced: Vec<_> = events
+            .try_iter()
+            .filter_map(|event| match event {
+                BackendEvent::NewMessage(message) => Some((message.uid, message.seq)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(announced, [(1003, 3), (1040, 40)]);
+        {
+            let commands = &server.account().commands;
+            let sent = |command: &str| commands.iter().any(|it| it.starts_with(command));
+            assert!(sent(r#"UID SEARCH X-GM-RAW "from:ada \"to do\"""#));
+            assert!(sent("UID FETCH 1040,1003 (FLAGS"), "{commands:?}");
+        }
+
+        // They can be used like any other, and the backfill leaves nothing out.
+        apply(&backend, Action::new(ActionType::MarkAsRead, id(1003))).expect("the action");
+        server.account().refuse_backfill = false;
+        backend.load_message(id(1003)).expect("the message");
+        let mut missing: HashSet<u32> = (1001..=1150).collect();
+        while !missing.is_empty() {
+            missing.remove(&wait_for(&events, new_uid));
+        }
+        let state = backend.inner.runtime.block_on(backend.inner.state.lock());
+        assert_eq!(state.messages.len(), 250);
+        assert!(state.ahead.is_empty());
+    }
+
+    #[test]
+    fn a_refused_search_is_not_one_without_matches() {
+        let server = FakeServer::start([5]);
+        let backend = plain_account(&server, server.address());
+        let (_snapshot, _events) = backend.load_mailbox(MailboxKind::Inbox).expect("the inbox");
+        let refusal = backend.search(MailboxKind::Inbox, "plan").unwrap_err();
+        assert!(format!("{refusal:#}").contains("not like this"));
+
+        server.account().matches = vec![5];
+        let found = backend.search(MailboxKind::Inbox, "grüße \"to do\" an");
+        assert_eq!(found.unwrap(), [message_id(MailboxKind::Inbox, 5)]);
+        let commands = &server.account().commands;
+        let search = commands
+            .iter()
+            .rfind(|command| command.starts_with("UID SEARCH"));
+        assert_eq!(
+            search.unwrap(),
+            r#"UID SEARCH CHARSET UTF-8 TEXT {7} grüße TEXT "to do" TEXT "an""#
+        );
+    }
+
+    #[test]
+    fn a_query_cannot_break_out_of_the_search_command() {
+        let command = |query, gmail| search_command(query, gmail).map(|it| it.join("|"));
+        assert_eq!(
+            command("a\r\nb \\", false).as_deref(),
+            Some(r#"UID SEARCH TEXT "a" TEXT "b" TEXT "\\""#)
+        );
+        assert_eq!(
+            command("ü \"a b\"", true).as_deref(),
+            Some("UID SEARCH CHARSET UTF-8 X-GM-RAW {8}|ü \"a b\"")
+        );
+        assert_eq!(command(" \"\" ", false), None);
+        assert_eq!(command(" ", true), None);
     }
 
     #[test]

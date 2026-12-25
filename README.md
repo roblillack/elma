@@ -11,7 +11,7 @@ offering a modern feature set out-of-the-box.
 Features include:
 
 - Crisp HTML email rendering,
-- Server-side search, spam handling, and draft management,
+- Full-text search on the server, spam handling, and draft management,
 - Threads, drawn the way Mutt does it,
 - Support for special-use mailboxes and labels, like starring and marking as important,
 - Multiple account support,
@@ -135,6 +135,7 @@ there is something better, Elma can do more:
 | --- | --- | --- | --- |
 | [Threads](#threads) in an open message | across folders | across folders | in the open folder |
 | Archive, Sent, Trash and so on | known | named by the server | named by the server, or guessed |
+| [Search](#searching) on the server | with Gmail's search operators | full text | full text, slow on some servers |
 | Labels | yes | the other folders a message is in | no |
 | Sending | SMTP, already set up | JMAP, nothing to set up | SMTP, to be set up |
 | Copy in Sent | kept by the server | kept by the server | uploaded separately |
@@ -452,6 +453,29 @@ thread_map = true          # false: no map of the thread in an open message
 
 `threads` is only about the message list. The map, and `n` / `p` in an open
 message, work without it, and those keys also work without the map.
+
+### Searching
+
+`/` searches the open folder. While you type, the list is filtered by sender,
+recipients and subject, among the messages that are loaded. `Enter` keeps the
+filter and goes back to the list, and `Esc` ends the search.
+
+`Tab` has the server search instead, before or after `Enter`. That also finds what
+is in the text of the messages, and messages that have not been loaded yet. Up to
+500 or so of these are loaded right away, the latest first. If there are more, they
+are added to the list as the folder goes on loading. `Tab` again goes back to the
+filter.
+
+What a query can say is up to the server:
+
+- `gmail` accounts take everything Gmail's own search field does, such as
+  `from:ada has:attachment older_than:1y`.
+- `jmap` accounts look for all of the words, and for `"quoted phrases"`. Servers may
+  support more than that.
+- `imap` accounts look for all of the words and `"quoted phrases"`. A server without
+  an index has to read the whole folder for that, which can take a while.
+
+To search all of your mail on Gmail, go to _Archive_ first, which is _All Mail_ there.
 
 ### Acting on messages
 

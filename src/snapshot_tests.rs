@@ -925,6 +925,44 @@ fn search_without_matches() {
     assert_svg("search_without_matches", &mut app);
 }
 
+/// `Tab` has the server search, which finds what is only in the text.
+#[test]
+fn search_on_the_server() {
+    let mut app = inbox();
+    app.char('/');
+    app.key(KeyCode::Tab);
+    app.type_text("payable");
+    assert_svg("search_on_the_server_typing", &mut app);
+
+    app.key_without_settling(KeyCode::Enter);
+    assert_on_screen(&app, "Searching the server");
+    assert_svg("search_on_the_server_waiting", &mut app);
+
+    app.settle();
+    app.draw();
+    assert_on_screen(&app, "Found on the server for:");
+    assert_on_screen(&app, "Invoice 2026-0342");
+    assert_svg("search_on_the_server_found", &mut app);
+
+    app.click("Tab:Filter list");
+    assert_on_screen(&app, "Showing results for:");
+    app.click("Tab:Search server");
+    assert_on_screen(&app, "Found on the server for:");
+}
+
+/// The list falls back to what it can find by itself, and says so.
+#[test]
+fn search_the_server_refuses() {
+    let mut app = inbox();
+    app.char('/');
+    app.type_text("refuse");
+    app.key(KeyCode::Enter);
+    app.key(KeyCode::Tab);
+    assert_on_screen(&app, "The server did not search for:");
+    assert_on_screen(&app, "the server refuses");
+    assert_svg("search_the_server_refuses", &mut app);
+}
+
 // -- Loading overlay -------------------------------------------------------
 
 /// The cold start: the mailbox is empty because the backend has not answered

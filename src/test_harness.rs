@@ -826,6 +826,24 @@ impl MailBackend for FixtureBackend {
         Ok(self.archived.clone())
     }
 
+    /// Looks at the text alone, which the list does not.
+    fn search(&self, mailbox: MailboxKind, query: &str) -> Result<Vec<MessageId>> {
+        if query == "refuse" {
+            return Err(anyhow!("the server refuses"));
+        }
+        let messages = self.mailboxes.get(&mailbox).into_iter().flatten();
+        Ok(messages
+            .map(|message| message.id)
+            .filter(|id| {
+                let parts = self.contents.get(id).map(|content| &content.parts);
+                parts
+                    .into_iter()
+                    .flatten()
+                    .any(|part| String::from_utf8_lossy(&part.content).contains(query))
+            })
+            .collect())
+    }
+
     fn apply_actions(&self, actions: Vec<Action>) -> Result<Receiver<ActionStatus>> {
         let (sender, receiver) = mpsc::channel();
         for action in actions {

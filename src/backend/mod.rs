@@ -400,6 +400,17 @@ pub trait MailBackend: Send + Sync {
     fn load_thread(&self, _message_id: MessageId) -> Result<Vec<Message>> {
         Ok(Vec::new())
     }
+    /// Search the text and the headers of everything in `mailbox`, the open one,
+    /// and answer with what matches.
+    ///
+    /// Matches that have not been listed yet are announced as
+    /// [`BackendEvent::NewMessage`], the latest of them right away and the rest
+    /// as the mailbox goes on loading.
+    ///
+    /// Called from a worker thread, so blocking here is expected.
+    fn search(&self, _mailbox: MailboxKind, _query: &str) -> Result<Vec<MessageId>> {
+        Err(anyhow::anyhow!("this account cannot be searched"))
+    }
     /// Begin processing a batch of actions and return a channel with completion updates.
     fn apply_actions(&self, actions: Vec<Action>) -> Result<Receiver<ActionStatus>>;
     /// Submit actions that should be executed ahead of any pending queued work.

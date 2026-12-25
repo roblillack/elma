@@ -45,6 +45,7 @@ const MESSAGE_LIST: &[HelpSection] = &[
             ("Enter", "Open the message, or edit the draft"),
             ("Right", "Open the message"),
             ("/", "Search the list"),
+            ("Tab", "Have the server search, or just filter the list"),
             ("Esc", "End the search"),
         ],
     },

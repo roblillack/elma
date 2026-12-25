@@ -495,6 +495,57 @@ struct SearchState {
     input: TextFieldState,
     focused: bool,
     pre_search_selected: Option<MessageId>,
+    /// Whether to have the server search, rather than filter what is loaded.
+    on_server: bool,
+    /// The last search on the server.
+    server: Option<ServerSearch>,
+}
+
+impl SearchState {
+    /// The search on the server that belongs to the query as it is now, and is
+    /// to be shown.
+    fn current_server_search(&self) -> Option<&ServerSearch> {
+        self.server
+            .as_ref()
+            .filter(|server| self.on_server && server.query == self.input.value.trim())
+    }
+
+    fn is_running(&self) -> bool {
+        self.server
+            .as_ref()
+            .is_some_and(|server| matches!(server.progress, ServerSearchProgress::Running { .. }))
+    }
+}
+
+struct ServerSearch {
+    query: String,
+    progress: ServerSearchProgress,
+}
+
+enum ServerSearchProgress {
+    Running {
+        receiver: Receiver<Result<Vec<MessageId>, String>>,
+        started: Instant,
+    },
+    Done {
+        found: HashSet<MessageId>,
+        /// Those that are not in the list yet.
+        missing: HashSet<MessageId>,
+    },
+    Failed(String),
+}
+
+/// Where the messages come from that the list shows during a search.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SearchSource<'a> {
+    /// What is loaded, by sender, recipients and subject.
+    Loaded,
+    /// The same, until the server answers.
+    Waiting(std::time::Duration),
+    Server,
+    /// The same as [`Self::Loaded`], as the server did not search, for this
+    /// reason.
+    Failed(&'a str),
 }
 
 /// Said when a key needs threads to be shown.
@@ -4620,6 +4671,7 @@ impl App {
         // right before switching accounts settles in the account it was made
         // in, instead of waiting for the user to come back to it.
         for index in 0..self.accounts.len() {
+            self.with_account(index, Self::poll_server_search);
             self.with_account(index, |app| app.poll_commit_updates());
             let is_shown = index == self.active_account;
             self.with_account(index, |app| app.poll_label_creation(is_shown));
@@ -5164,6 +5216,25 @@ impl App {
             .map(|s| (s.input.value.as_str(), s.input.cursor, s.focused))
     }
 
+    /// Whether the search is set to be done by the server.
+    pub(crate) fn searches_server(&self) -> bool {
+        self.search.as_ref().is_some_and(|search| search.on_server)
+    }
+
+    pub(crate) fn search_source(&self) -> SearchSource<'_> {
+        let search = self.search.as_ref();
+        match search.and_then(SearchState::current_server_search) {
+            None => SearchSource::Loaded,
+            Some(server) => match &server.progress {
+                ServerSearchProgress::Running { started, .. } => {
+                    SearchSource::Waiting(clock::elapsed(*started))
+                }
+                ServerSearchProgress::Done { .. } => SearchSource::Server,
+                ServerSearchProgress::Failed(reason) => SearchSource::Failed(reason),
+            },
+        }
+    }
+
     /// The id of the selected message, read through the rows of the list.
     ///
     /// Only meaningful while the rows still match the messages, so
@@ -5187,9 +5258,7 @@ impl App {
     /// pass the id they read before they did.
     fn rearrange_keeping(&mut self, keep: Option<MessageId>) {
         let ThreadSettings { enabled, order, .. } = self.threads;
-        let matches = self
-            .search_query()
-            .map(|query| compute_filtered_indices(&self.mailbox.messages, query));
+        let matches = self.matching_indices();
 
         let mailbox = &mut self.mailbox;
         let everything: Vec<usize> = (0..mailbox.messages.len()).collect();
@@ -5220,6 +5289,28 @@ impl App {
         });
         self.normalize_scroll();
         self.refresh_open_thread();
+    }
+
+    /// The messages that a search leaves in the list, if there is one.
+    fn matching_indices(&mut self) -> Option<Vec<usize>> {
+        let account = self.current_account_mut();
+        let messages = &account.mailbox.messages;
+        if let Some(search) = account.search.as_mut()
+            && search.current_server_search().is_some()
+            && let Some(server) = search.server.as_mut()
+            && let ServerSearchProgress::Done { found, missing } = &mut server.progress
+        {
+            let mut indices = Vec::new();
+            for (index, message) in messages.iter().enumerate() {
+                if !message.is_placeholder() && found.contains(&message.id) {
+                    missing.remove(&message.id);
+                    indices.push(index);
+                }
+            }
+            return Some(indices);
+        }
+        self.search_query()
+            .map(|query| compute_filtered_indices(&self.mailbox.messages, query))
     }
 
     /// What is searched for, once there is something.
@@ -5601,9 +5692,17 @@ impl App {
             .selected
             .map(|idx| format!("{}", idx + 1))
             .unwrap_or_else(|| "-".to_string());
-        if self.search.is_some() {
+        if let Some(search) = &self.search {
+            let missing = match search.current_server_search().map(|it| &it.progress) {
+                Some(ServerSearchProgress::Done { missing, .. }) => missing.len(),
+                _ => 0,
+            };
+            let loading = match missing {
+                0 => String::new(),
+                missing => format!(" ({missing} more loading)"),
+            };
             format!(
-                "{} • {} — {visible} matches of {total} messages, message {selected}/{visible}, {} scheduled",
+                "{} • {} — {visible} matches{loading} of {total} messages, message {selected}/{visible}, {} scheduled",
                 self.name,
                 self.current_mailbox,
                 self.scheduled_actions.len(),
@@ -5773,6 +5872,8 @@ impl App {
             input: TextFieldState::default(),
             focused: true,
             pre_search_selected,
+            on_server: false,
+            server: None,
         });
     }
 
@@ -5781,6 +5882,79 @@ impl App {
         self.search = None;
         // Restore selection to the pre-search message.
         self.rearrange_keeping(pre_search_id);
+    }
+
+    /// Switch between having the server search and filtering what is loaded.
+    ///
+    /// While the query is being typed, the server is only asked on `Enter`.
+    fn toggle_server_search(&mut self) {
+        let Some(search) = self.search.as_mut() else {
+            return;
+        };
+        search.on_server = !search.on_server;
+        let is_known = search
+            .current_server_search()
+            .is_some_and(|server| !matches!(server.progress, ServerSearchProgress::Failed(_)));
+        if search.on_server && !search.focused && !is_known {
+            self.begin_server_search();
+        }
+        self.rearrange();
+    }
+
+    fn begin_server_search(&mut self) {
+        let mailbox = self.current_mailbox;
+        let backend = Arc::clone(&self.backend);
+        let Some(search) = self.search.as_mut() else {
+            return;
+        };
+        let query = search.input.value.trim().to_string();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        search.server = Some(ServerSearch {
+            query: query.clone(),
+            progress: ServerSearchProgress::Running {
+                receiver,
+                started: Instant::now(),
+            },
+        });
+        thread::spawn(move || {
+            let found = backend.search(mailbox, &query);
+            let _ = sender.send(found.map_err(|err| format!("{err:#}")));
+        });
+    }
+
+    fn poll_server_search(&mut self) {
+        let Some(server) = self.search.as_mut().and_then(|it| it.server.as_mut()) else {
+            return;
+        };
+        let ServerSearchProgress::Running { receiver, .. } = &server.progress else {
+            return;
+        };
+        let result = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => {
+                Err("the worker thread exited unexpectedly".to_string())
+            }
+        };
+        match result {
+            Ok(ids) => {
+                let found: HashSet<MessageId> = ids.into_iter().collect();
+                server.progress = ServerSearchProgress::Done {
+                    missing: found.clone(),
+                    found,
+                };
+            }
+            Err(err) => {
+                server.progress = ServerSearchProgress::Failed(err);
+            }
+        }
+        let had_selection = self.mailbox.selected.is_some();
+        // What was loaded ahead for this has been announced by now.
+        self.drain_backend_events();
+        self.rearrange();
+        if !had_selection {
+            self.select_last();
+        }
     }
 
     fn handle_search_key(&mut self, key: KeyEvent) -> Result<()> {
@@ -5803,8 +5977,13 @@ impl App {
                     self.close_search();
                 } else if let Some(search) = self.search.as_mut() {
                     search.focused = false;
+                    if search.on_server {
+                        self.begin_server_search();
+                        self.rearrange();
+                    }
                 }
             }
+            KeyCode::Tab => self.toggle_server_search(),
             KeyCode::Backspace => {
                 if let Some(search) = self.search.as_mut() {
                     search.input.backspace();
@@ -5899,6 +6078,7 @@ impl App {
             KeyCode::Char('t' | 'T') => self.toggle_threads(),
             KeyCode::Char(';') => self.fold_selected_thread(false),
             KeyCode::Char(':') => self.fold_selected_thread(true),
+            KeyCode::Tab if self.search.is_some() => self.toggle_server_search(),
             KeyCode::Esc if self.search.is_some() => {
                 self.close_search();
             }
@@ -10413,6 +10593,7 @@ impl App {
             account.mailbox_loader.is_some()
                 || account.message_loader.is_some()
                 || account.open_thread.lookup.is_some()
+                || account.search.as_ref().is_some_and(SearchState::is_running)
                 || !account.commit_batches.is_empty()
                 || account.label_creation.is_some()
         }) || self.outgoing.is_some()
@@ -12537,6 +12718,171 @@ mod tests {
         )]));
 
         assert_eq!(app.selected_message_id(), Some(2));
+    }
+
+    // -- Searching on the server -----------------------------------------------
+
+    /// Answers searches with what the test sends.
+    struct SearchBackend(Mutex<mpsc::Receiver<anyhow::Result<Vec<MessageId>>>>);
+
+    impl MailBackend for SearchBackend {
+        fn load_mailbox(
+            &self,
+            mailbox: MailboxKind,
+        ) -> anyhow::Result<(MailboxSnapshot, mpsc::Receiver<BackendEvent>)> {
+            NoopBackend.load_mailbox(mailbox)
+        }
+
+        fn load_message(&self, id: MessageId) -> anyhow::Result<MessageContent> {
+            NoopBackend.load_message(id)
+        }
+
+        fn search(&self, _: MailboxKind, _: &str) -> anyhow::Result<Vec<MessageId>> {
+            self.0.lock().unwrap().recv().expect("an answer")
+        }
+
+        fn apply_actions(
+            &self,
+            actions: Vec<Action>,
+        ) -> anyhow::Result<mpsc::Receiver<ActionStatus>> {
+            NoopBackend.apply_actions(actions)
+        }
+
+        fn send_message(&self, message: OutgoingMessage) -> anyhow::Result<()> {
+            NoopBackend.send_message(message)
+        }
+
+        fn save_draft(&self, message: OutgoingMessage) -> anyhow::Result<()> {
+            NoopBackend.save_draft(message)
+        }
+    }
+
+    /// Five messages, of which the first has yet to be loaded, and a search for
+    /// "3" just sent to the server.
+    fn app_searching_the_server() -> (App, mpsc::Sender<anyhow::Result<Vec<MessageId>>>) {
+        let (answers, receiver) = mpsc::channel();
+        let mut messages = vec![placeholder_message(1)];
+        messages.extend((2..=5).map(|id| make_message(id, MessageStatus::Read)));
+        resequence_messages(&mut messages);
+        let backend = Arc::new(SearchBackend(Mutex::new(receiver)));
+        let mut app = test_app_with_backend(messages, backend);
+        app.mailbox.selected = Some(4);
+        for code in [KeyCode::Char('/'), KeyCode::Tab, KeyCode::Char('3')] {
+            press(&mut app, code);
+        }
+        assert!(!app.has_work_in_flight(), "nothing is sent while typing");
+        press(&mut app, KeyCode::Enter);
+        (app, answers)
+    }
+
+    fn settle_search(app: &mut App) {
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        while app.has_work_in_flight() {
+            assert!(Instant::now() < deadline, "the search never finished");
+            thread::sleep(std::time::Duration::from_millis(1));
+            app.poll_backend_events();
+        }
+    }
+
+    fn shown_ids(app: &App) -> Vec<MessageId> {
+        (0..app.visible_message_count())
+            .map(|row| app.mailbox.messages[app.message_in_row(row).unwrap()].id)
+            .collect()
+    }
+
+    #[test]
+    fn the_server_replaces_what_the_filter_found() {
+        let (mut app, answers) = app_searching_the_server();
+        assert!(matches!(app.search_source(), SearchSource::Waiting(_)));
+        assert_eq!(shown_ids(&app), [3], "the filter fills in until then");
+
+        answers.send(Ok(vec![5, 2, 1])).unwrap();
+        settle_search(&mut app);
+        assert_eq!(app.search_source(), SearchSource::Server);
+        assert_eq!(shown_ids(&app), [2, 5]);
+        assert!(app.inbox_info_bar().contains("2 matches (1 more loading)"));
+
+        let events = subscribe(&mut app);
+        let mut late = make_message(1, MessageStatus::Read);
+        late.seq = 1;
+        events.send(BackendEvent::NewMessage(late)).unwrap();
+        app.poll_backend_events();
+        assert_eq!(shown_ids(&app), [1, 2, 5]);
+        assert!(app.inbox_info_bar().contains("3 matches of"));
+    }
+
+    #[test]
+    fn the_latest_match_is_selected_if_nothing_was() {
+        let (mut app, answers) = app_searching_the_server();
+        app.mailbox.messages.remove(2);
+        app.rearrange();
+        assert_eq!(app.mailbox.selected, None);
+
+        let events = subscribe(&mut app);
+        let mail = make_message(6, MessageStatus::New);
+        events.send(BackendEvent::NewMessage(mail)).unwrap();
+        answers.send(Ok(vec![2, 5])).unwrap();
+        settle_search(&mut app);
+        assert_eq!(app.selected_message_id(), Some(5));
+    }
+
+    #[test]
+    fn tab_switches_between_the_filter_and_the_server() {
+        let (mut app, answers) = app_searching_the_server();
+        answers.send(Ok(vec![5])).unwrap();
+        settle_search(&mut app);
+
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.search_source(), SearchSource::Loaded);
+        assert_eq!(shown_ids(&app), [3]);
+
+        press(&mut app, KeyCode::Tab);
+        assert!(!app.has_work_in_flight(), "the answer is known");
+        assert_eq!(shown_ids(&app), [5]);
+
+        // Another query is another search, once it is complete.
+        press(&mut app, KeyCode::Char('/'));
+        press(&mut app, KeyCode::Backspace);
+        press(&mut app, KeyCode::Char('2'));
+        assert_eq!(shown_ids(&app), [2]);
+        assert!(!app.has_work_in_flight());
+        press(&mut app, KeyCode::Enter);
+        answers.send(Ok(vec![4])).unwrap();
+        settle_search(&mut app);
+        assert_eq!(shown_ids(&app), [4]);
+    }
+
+    #[test]
+    fn tab_searches_the_server_for_what_was_filtered_by() {
+        let (mut app, answers) = app_searching_the_server();
+        press(&mut app, KeyCode::Esc);
+        assert!(!app.has_work_in_flight(), "nobody waits for it anymore");
+        answers.send(Ok(vec![5])).unwrap();
+
+        for code in [KeyCode::Char('/'), KeyCode::Char('3'), KeyCode::Enter] {
+            press(&mut app, code);
+        }
+        assert!(!app.has_work_in_flight());
+        press(&mut app, KeyCode::Tab);
+        assert!(app.has_work_in_flight());
+        answers.send(Ok(vec![5])).unwrap();
+        settle_search(&mut app);
+        assert_eq!(shown_ids(&app), [5]);
+    }
+
+    #[test]
+    fn a_failed_search_leaves_the_filter_and_can_be_repeated() {
+        let (mut app, answers) = app_searching_the_server();
+        answers.send(Err(anyhow::anyhow!("no index"))).unwrap();
+        settle_search(&mut app);
+        assert_eq!(app.search_source(), SearchSource::Failed("no index"));
+        assert_eq!(shown_ids(&app), [3]);
+
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Tab);
+        answers.send(Ok(vec![2, 5])).unwrap();
+        settle_search(&mut app);
+        assert_eq!(shown_ids(&app), [2, 5]);
     }
 
     // -- Paste routing --------------------------------------------------------
