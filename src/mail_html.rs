@@ -6,6 +6,7 @@
 //! in Elma, such as scripts and comments, and with its style sheets limited to
 //! the element.
 
+use crate::mailto::percent_decode;
 use std::ops::Range;
 
 /// Marks the parts of a message Elma has to find again: in the editor, and in a
@@ -368,6 +369,130 @@ pub(crate) fn without_part_images(page: &str) -> String {
             _ => token.raw.to_string(),
         })
         .collect()
+}
+
+/// `page` as a browser may show it: without anything that runs, opens another
+/// page or says how to load this one, and with `part` telling what to put in
+/// for the parts of the message that it refers to.  Style sheets of others are
+/// only left in with `is_remote_allowed`.
+///
+/// This is the smaller half of what keeps a message from doing harm.  The other
+/// one is the policy of [`crate::browser_page`], which the browser enforces.
+pub(crate) fn for_browser(
+    page: &str,
+    is_remote_allowed: bool,
+    part: &mut dyn FnMut(&str) -> Option<String>,
+) -> String {
+    const DROPPED: [&str; 13] = [
+        "applet", "embed", "frame", "iframe", "math", "noembed", "noframes", "object", "script",
+        "svg", "template", "title", "xmp",
+    ];
+    const UNWRAPPED: [&str; 5] = ["base", "frameset", "link", "meta", "noscript"];
+
+    let mut output = String::new();
+    let mut tokens = Scanner::new(page);
+    let mut is_style = false;
+    while let Some(token) = tokens.next() {
+        let name = token.name.as_str();
+        let is_style_text = std::mem::replace(&mut is_style, false);
+        match token.kind {
+            Kind::Other => {}
+            Kind::Text if is_style_text => output.push_str(&with_parts(token.raw, part)),
+            Kind::Text => output.push_str(token.raw),
+            Kind::Start if DROPPED.contains(&name) => {
+                if !is_void(name) {
+                    skip_element(&mut tokens, name);
+                }
+            }
+            Kind::Start if is_remote_allowed && is_style_sheet(&token) => {
+                output.push_str(&token.with_attributes(|attribute| {
+                    matches!(attribute.name.as_str(), "rel" | "href" | "type" | "media")
+                }));
+            }
+            Kind::Start | Kind::End if DROPPED.contains(&name) || UNWRAPPED.contains(&name) => {}
+            Kind::Start => {
+                is_style = name == "style";
+                let tag = token.with_attributes(|attribute| {
+                    is_harmless(name, attribute)
+                        && (is_remote_allowed || !loads_from_elsewhere(name, attribute))
+                });
+                // A link would lead to the part on its own.
+                output.push_str(&match name {
+                    "a" | "area" => tag,
+                    _ => with_parts(&tag, part),
+                });
+            }
+            Kind::End => output.push_str(token.raw),
+        }
+    }
+    output
+}
+
+/// Whether the attribute has the browser load something that is not a part of
+/// the message.
+///
+/// The policy of the page forbids that, too, but Firefox looks ahead for images
+/// to load before it knows of the policy.
+fn loads_from_elsewhere(element: &str, attribute: &Attribute) -> bool {
+    let is_link = matches!(element, "a" | "area");
+    match attribute.name.as_str() {
+        "srcset" | "imagesrcset" => true,
+        "background" | "data" | "dynsrc" | "lowsrc" | "poster" | "src" => {
+            !attribute.value.is_some_and(|value| {
+                let value = value.trim_start().to_ascii_lowercase();
+                value.starts_with("cid:") || value.starts_with("data:")
+            })
+        }
+        "href" | "xlink:href" => !is_link,
+        _ => false,
+    }
+}
+
+fn is_style_sheet(token: &Token) -> bool {
+    token.name == "link"
+        && token
+            .attribute("rel")
+            .is_some_and(|rel| rel.trim().eq_ignore_ascii_case("stylesheet"))
+}
+
+/// `source`, a tag or a style sheet, with every `cid:…` in it replaced by what
+/// `part` has for it.
+fn with_parts(source: &str, part: &mut dyn FnMut(&str) -> Option<String>) -> String {
+    const SCHEME: &str = "cid:";
+    let mut output = String::new();
+    let mut rest = source;
+    while let Some(at) = rest
+        .as_bytes()
+        .windows(SCHEME.len())
+        .position(|text| text.eq_ignore_ascii_case(SCHEME.as_bytes()))
+    {
+        let id_start = at + SCHEME.len();
+        let is_whole_word = !rest[..at].ends_with(|ch: char| ch.is_ascii_alphanumeric());
+        let ends = |ch: char| ch.is_whitespace() || "\"'()<>\\".contains(ch);
+        let end = rest[id_start..]
+            .find(ends)
+            .map_or(rest.len(), |length| id_start + length);
+        // The quotes around it in a `style` attribute may be entities.
+        let id = &rest[id_start..end];
+        let id = ["&quot;", "&#39;", "&#34;", "&apos;"]
+            .iter()
+            .filter_map(|quote| id.find(quote))
+            .min()
+            .map_or(id, |length| &id[..length]);
+        let end = id_start + id.len();
+        let found = is_whole_word
+            .then(|| part(&percent_decode(&id.replace("&amp;", "&"))))
+            .flatten();
+        match found {
+            Some(url) => {
+                output.push_str(&rest[..at]);
+                output.push_str(&url);
+            }
+            None => output.push_str(&rest[..end]),
+        }
+        rest = &rest[end..];
+    }
+    output + rest
 }
 
 /// `page` as it is sent: without what is only there for Elma and the editor.

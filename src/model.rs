@@ -431,6 +431,9 @@ pub struct MessageAttachment {
     /// attachment marker in the list and is not carried into a forward — but it
     /// is still a file, and the save dialog offers it like any other.
     pub inline: bool,
+    /// What the body calls this part in a `cid:…`: its `Content-ID`, without
+    /// angle brackets.
+    pub content_id: Option<String>,
 }
 
 #[derive(Clone, Debug)]

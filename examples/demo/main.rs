@@ -30,6 +30,8 @@ mod action_menu;
 mod app;
 #[path = "../../src/backend/mod.rs"]
 mod backend;
+#[path = "../../src/browser_page.rs"]
+mod browser_page;
 #[path = "../../src/calendar.rs"]
 mod calendar;
 #[path = "../../src/clock.rs"]

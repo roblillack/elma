@@ -1117,6 +1117,7 @@ fn fixture_contents() -> HashMap<MessageId, MessageContent> {
                     data: Some(b"%PDF-1.4 fixture".to_vec()),
                     blob_id: None,
                     inline: false,
+                    content_id: None,
                 },
                 MessageAttachment {
                     filename: Some("terms.txt".to_string()),
@@ -1125,6 +1126,7 @@ fn fixture_contents() -> HashMap<MessageId, MessageContent> {
                     data: Some(b"Payment terms: 14 days net.".to_vec()),
                     blob_id: None,
                     inline: false,
+                    content_id: None,
                 },
                 MessageAttachment {
                     filename: Some("logo.png".to_string()),
@@ -1133,6 +1135,7 @@ fn fixture_contents() -> HashMap<MessageId, MessageContent> {
                     data: Some(b"\x89PNG fixture".to_vec()),
                     blob_id: None,
                     inline: true,
+                    content_id: None,
                 },
             ],
             ..Default::default()

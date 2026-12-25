@@ -229,6 +229,12 @@ pub(crate) fn list_post_address(header: &str) -> Option<String> {
     })
 }
 
+/// The id in a `Content-ID` header, as the body refers to it.
+pub(crate) fn content_id(header: &str) -> Option<String> {
+    let id = header.trim().trim_start_matches('<').trim_end_matches('>');
+    (!id.is_empty()).then(|| id.to_string())
+}
+
 /// The MIME headers of a leaf body part that decide how to treat it.
 ///
 /// Filled in from whatever the backend has at hand: an IMAP `BODYSTRUCTURE`,

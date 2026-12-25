@@ -10,6 +10,7 @@ use crate::action_menu::{ActionItem, ActionMenu, MenuCommand, Trigger};
 use crate::backend::{
     ActionStatus, BackendEvent, MailBackend, NotStored, OutgoingAttachment, OutgoingMessage,
 };
+use crate::browser_page;
 use crate::calendar::{self, Invitation};
 use crate::clock;
 use crate::command_history::{CommandHistory, Recall};
@@ -634,6 +635,8 @@ pub struct App {
     /// The file a message is being saved to, once it is there.
     saving_message: Option<Receiver<Result<PathBuf, String>>>,
     piped_message: Option<PipedMessage>,
+    /// The page a message is being turned into, for the browser.
+    browser_page: Option<BrowserPage>,
     /// Send or draft-save running on a worker thread.
     outgoing: Option<OutgoingOperation>,
     unsubscribing: Option<UnsubscribeOperation>,
@@ -669,6 +672,11 @@ pub struct App {
 /// Opens a file or a URL outside of Elma.
 pub(crate) type Opener = Box<dyn Fn(&OsStr) -> io::Result<()>>;
 
+struct BrowserPage {
+    receiver: Receiver<Result<PathBuf, String>>,
+    has_remote_content: bool,
+}
+
 /// A request to leave a mailing list, on its way.
 struct UnsubscribeOperation {
     receiver: Receiver<Result<(), String>>,
@@ -701,6 +709,8 @@ enum Confirmation {
     /// Open the file at this path, although it is a program.
     OpenAttachment(PathBuf),
     Unsubscribe(Unsubscribe),
+    /// View this message in the browser, with everything it loads from others.
+    LoadRemoteContent(MessageId),
 }
 
 struct PendingConfirmation {
@@ -3094,6 +3104,7 @@ impl App {
             command_history: CommandHistory::default(),
             saving_message: None,
             piped_message: None,
+            browser_page: None,
             outgoing: None,
             unsubscribing: None,
             web_lookup: None,
@@ -3240,6 +3251,7 @@ impl App {
                     Confirmation::Quit => self.should_quit = true,
                     Confirmation::OpenAttachment(path) => self.open_written_attachment(&path),
                     Confirmation::Unsubscribe(way) => self.unsubscribe(way),
+                    Confirmation::LoadRemoteContent(id) => self.view_in_browser(id, true),
                 }
             }
             return Ok(());
@@ -3316,11 +3328,13 @@ impl App {
                     return Ok(());
                 }
                 KeyCode::Char('o') => {
-                    self.open_in_web(true);
+                    if let Some(message) = self.message_at_hand() {
+                        self.view_in_browser(message.id, false);
+                    }
                     return Ok(());
                 }
                 KeyCode::Char('O') => {
-                    self.open_in_web(false);
+                    self.open_in_web();
                     return Ok(());
                 }
                 KeyCode::Char('|') => {
@@ -3804,8 +3818,13 @@ impl App {
             _ => add(KeyCode::Char('!'), "Move to Spam"),
         }
         add(KeyCode::Char('m'), "Move to a folder...");
+        let may_have_html =
+            view.is_none_or(|view| view.body.iter().any(|section| section.document.is_some()));
+        if may_have_html {
+            add(KeyCode::Char('o'), "View in the browser");
+        }
         if self.backend.has_web_interface() {
-            add(KeyCode::Char('o'), "Open in the web interface");
+            add(KeyCode::Char('O'), "Open in the web interface");
         }
         add(KeyCode::Char('|'), "Pipe to a command...");
         if !self.scheduled_actions.is_empty() {
@@ -3845,6 +3864,12 @@ impl App {
         }
 
         // Without a key, these are quickest to get to at the end, by going up.
+        if may_have_html {
+            items.push(ActionItem::without_key(
+                MenuCommand::LoadRemoteContent,
+                "View with remote content...",
+            ));
+        }
         items.push(ActionItem::without_key(
             MenuCommand::SaveMessage,
             "Save as an .eml file...",
@@ -3870,6 +3895,9 @@ impl App {
             self.action_menu = None;
             match trigger {
                 Trigger::Key(key) => return self.handle_key(key),
+                Trigger::Command(MenuCommand::LoadRemoteContent) => {
+                    self.ask_to_load_remote_content()
+                }
                 Trigger::Command(MenuCommand::SaveMessage) => self.ask_where_to_save_message(),
             }
             return Ok(());
@@ -4315,6 +4343,7 @@ impl App {
         self.poll_web_lookup();
         self.poll_saved_message();
         self.poll_piped_message();
+        self.poll_browser_page();
 
         // Every account, not just the visible one -- for the same reason
         // `poll_mailbox_loader` does it: a background account has to stay
@@ -7237,8 +7266,8 @@ impl App {
     }
 
     /// Open the message at hand in the web interface of the account, or the
-    /// folder if there is none or it is what was asked for.
-    fn open_in_web(&mut self, message: bool) {
+    /// folder if there is none.
+    fn open_in_web(&mut self) {
         if self.web_lookup.is_some() {
             return;
         }
@@ -7247,7 +7276,7 @@ impl App {
             return;
         }
         let is_there = self.message_view.is_some() || self.mailbox.selected.is_some();
-        let message = if message && is_there {
+        let message = if is_there {
             let Some(id) = self.target_message().map(|message| message.id) else {
                 self.report("Message is still loading.".to_string());
                 return;
@@ -7446,6 +7475,84 @@ impl App {
 
     pub(crate) fn piped_message_mut(&mut self) -> Option<&mut PipedMessage> {
         self.piped_message.as_mut()
+    }
+
+    fn ask_to_load_remote_content(&mut self) {
+        if let Some(message) = self.message_at_hand() {
+            self.confirmation = Some(PendingConfirmation {
+                kind: Confirmation::LoadRemoteContent(message.id),
+                question: "Load remote content? The sender may see that you read this. (y/n)"
+                    .to_string(),
+            });
+        }
+    }
+
+    /// Open the HTML of a message in the browser.
+    fn view_in_browser(&mut self, message_id: MessageId, is_remote_allowed: bool) {
+        if self.browser_page.is_some() {
+            return;
+        }
+        let Some(message) = self.mailbox.messages.iter().find(|it| it.id == message_id) else {
+            return;
+        };
+        let subject = message.subject.clone();
+        let folder = match self.opened_files_folder() {
+            Ok(folder) => folder,
+            Err(err) => {
+                self.report(format!("Cannot create a temporary folder: {err}"));
+                return;
+            }
+        };
+        let shown = self
+            .message_view
+            .as_ref()
+            .filter(|view| view.message_id == message_id)
+            .map(|view| view.content.clone());
+        let backend = Arc::clone(&self.backend);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let result = (|| {
+                let content = match shown {
+                    Some(content) => content,
+                    None => backend.load_message(message_id)?,
+                };
+                let page =
+                    browser_page::build(&subject, &content, backend.as_ref(), is_remote_allowed)
+                        .context("there is no HTML in it")?;
+                let path = unique_path_in(&folder, "message.html");
+                write_private_file(&path, page.as_bytes())
+                    .with_context(|| format!("cannot write '{}'", path.display()))?;
+                Ok::<_, anyhow::Error>(path)
+            })();
+            let _ = sender.send(result.map_err(|err| format!("{err:#}")));
+        });
+        self.browser_page = Some(BrowserPage {
+            receiver,
+            has_remote_content: is_remote_allowed,
+        });
+        self.report("Opening the browser...".to_string());
+    }
+
+    fn poll_browser_page(&mut self) {
+        let Some(page) = self.browser_page.as_ref() else {
+            return;
+        };
+        let result = match page.receiver.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => {
+                Err("the worker thread exited unexpectedly".to_string())
+            }
+        };
+        let has_remote_content = page.has_remote_content;
+        self.browser_page = None;
+        let opened =
+            result.and_then(|path| (self.opener)(path.as_os_str()).map_err(|err| err.to_string()));
+        self.report(match opened {
+            Ok(()) if has_remote_content => "Opened in the browser".to_string(),
+            Ok(()) => "Opened in the browser without remote content (. to load it)".to_string(),
+            Err(err) => format!("Cannot view the message in the browser: {err}"),
+        });
     }
 
     fn poll_piped_message(&mut self) {
@@ -9275,6 +9382,7 @@ impl App {
             || self.unsubscribing.is_some()
             || self.web_lookup.is_some()
             || self.saving_message.is_some()
+            || self.browser_page.is_some()
             || self
                 .piped_message
                 .as_ref()
@@ -9550,6 +9658,7 @@ mod tests {
             command_history: CommandHistory::default(),
             saving_message: None,
             piped_message: None,
+            browser_page: None,
             outgoing: None,
             unsubscribing: None,
             web_lookup: None,
@@ -11845,6 +11954,7 @@ mod tests {
             data: data.map(<[u8]>::to_vec),
             blob_id: blob_id.map(str::to_string),
             inline: false,
+            content_id: None,
         }
     }
 
@@ -12147,6 +12257,72 @@ mod tests {
         press(&mut app, KeyCode::Esc);
         assert!(app.piped_message.is_none());
         assert!(app.scheduled_actions.is_empty());
+    }
+
+    #[test]
+    fn a_message_is_viewed_in_the_browser() {
+        let (mut app, opened) = app_opening(vec![MessageAttachment {
+            content_id: Some("logo".to_string()),
+            ..attachment(None, "image/png", Some(b"png"), None)
+        }]);
+        press(&mut app, KeyCode::Esc);
+        let view = |app: &mut App| {
+            pump_until(app, "the page", |app| app.browser_page.is_none());
+            app.message_view
+                .as_ref()
+                .unwrap()
+                .info_line
+                .clone()
+                .unwrap()
+        };
+
+        press(&mut app, KeyCode::Char('o'));
+        assert_eq!(
+            view(&mut app),
+            "Cannot view the message in the browser: there is no HTML in it"
+        );
+        assert!(opened.borrow().is_empty());
+
+        let view_state = app.message_view.as_ref().unwrap();
+        let (id, mut content) = (view_state.message_id, view_state.content.clone());
+        content.parts.push(MessageContentPart {
+            content_type: "text/html".to_string(),
+            content: b"<img src=\"cid:logo\"><img src=\"https://example.com/\">".to_vec(),
+            superseded: false,
+        });
+        app.show_loaded_message(id, content);
+        press(&mut app, KeyCode::Char('o'));
+        assert!(view(&mut app).contains("without remote content"));
+
+        // Remote content takes a yes.
+        choose(&mut app, "View with remote content...");
+        press(&mut app, KeyCode::Char('n'));
+        assert!(app.browser_page.is_none());
+        choose(&mut app, "View with remote content...");
+        press(&mut app, KeyCode::Char('y'));
+        assert_eq!(view(&mut app), "Opened in the browser");
+
+        let opened = opened.borrow().clone();
+        assert_eq!(opened.len(), 2);
+        let pages: Vec<_> = opened
+            .iter()
+            .map(|path| fs::read_to_string(path).expect("the page"))
+            .collect();
+        assert!(pages[0].contains("img-src data:;"), "{}", pages[0]);
+        assert!(
+            pages[1].contains("img-src data: https: http:;"),
+            "{}",
+            pages[1]
+        );
+        assert!(pages[0].contains("<img src=\"data:image/png;base64,cG5n\">"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&opened[0]).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o400);
+        }
+        drop(app);
+        assert!(!opened[0].exists());
     }
 
     #[test]
@@ -12770,14 +12946,16 @@ mod tests {
         };
         let message = Some("https://example.com/7".to_string());
         let folder = Some("https://example.com/".to_string());
-        assert_eq!(open(&mut app, 'o'), message);
-        assert_eq!(open(&mut app, 'O'), folder);
+        assert_eq!(open(&mut app, 'O'), message);
         app.show_loaded_message(7, MessageContent::default());
-        assert_eq!(open(&mut app, 'o'), message);
+        assert_eq!(open(&mut app, 'O'), message);
         press(&mut app, KeyCode::Char('.'));
-        assert_eq!(open(&mut app, 'o'), message);
+        assert_eq!(open(&mut app, 'O'), message);
 
+        // Without a message, there is still the folder.
         app.message_view = None;
+        app.mailbox.selected = None;
+        assert_eq!(open(&mut app, 'O'), folder);
         app.current_mailbox = MailboxKind::Starred;
         assert_eq!(open(&mut app, 'O'), None);
         let status = app.mailbox.status_line.clone();
@@ -12791,7 +12969,7 @@ mod tests {
     fn nothing_is_opened_without_a_web_interface() {
         let mut app = test_app(vec![make_message(1, MessageStatus::Read)]);
         app.set_opener(Box::new(|target| panic!("opened {target:?}")));
-        press(&mut app, KeyCode::Char('o'));
+        press(&mut app, KeyCode::Char('O'));
         assert!(app.web_lookup.is_none());
         assert_eq!(
             app.mailbox.status_line.as_deref(),
