@@ -510,6 +510,7 @@ impl SearchState {
             .filter(|server| self.on_server && server.query == self.input.value.trim())
     }
 
+    #[cfg(test)]
     fn is_running(&self) -> bool {
         self.server
             .as_ref()
