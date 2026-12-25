@@ -34,6 +34,8 @@ mod backend;
 mod browser_page;
 #[path = "../../src/calendar.rs"]
 mod calendar;
+#[path = "../../src/clipboard.rs"]
+mod clipboard;
 #[path = "../../src/clock.rs"]
 mod clock;
 #[path = "../../src/command_history.rs"]

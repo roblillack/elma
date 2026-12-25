@@ -190,6 +190,11 @@ impl TestApp {
         clock::freeze(NOW, OPERATION_AGE);
         let mut app = App::new(accounts).expect("build the application");
         app.set_opener(Box::new(|_| Ok(())));
+        app.set_clipboard(Box::new(|_| {
+            let (sender, receiver) = mpsc::channel();
+            let _ = sender.send(true);
+            Ok(receiver)
+        }));
         let terminal = Terminal::new(TestBackend::new(width, height)).expect("test terminal");
         let mut test_app = Self { app, terminal };
         test_app.draw();

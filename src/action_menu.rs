@@ -5,6 +5,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 /// What is too rare to have a key, and only to be found in the menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MenuCommand {
+    CopyAsMarkdown,
     LoadRemoteContent,
     SaveMessage,
 }

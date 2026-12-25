@@ -12,6 +12,7 @@ use crate::backend::{
 };
 use crate::browser_page;
 use crate::calendar::{self, Invitation};
+use crate::clipboard::{self, Clipboard};
 use crate::clock;
 use crate::command_history::{CommandHistory, Recall};
 use crate::compose_body::{Body, Quoted, Signature};
@@ -38,6 +39,7 @@ use crossterm::{
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
+use pulldown_cmark::{Event, Options, Parser};
 use shell_words::split as shell_split;
 use std::{
     borrow::Cow,
@@ -662,6 +664,10 @@ pub struct App {
     address_book: AddressBook,
     /// The number of rows the message list was last drawn in.
     list_height: usize,
+    clipboard: Clipboard,
+    /// Whether what is being copied is known to have arrived, once that is
+    /// known.
+    copying: Option<Receiver<bool>>,
     /// Hands a file or an address to whatever the system opens it with.
     opener: Opener,
     /// Where attachments go that are opened rather than saved.  Removed, with
@@ -3117,6 +3123,8 @@ impl App {
             default_signature: None,
             address_book: AddressBook::default(),
             list_height: 0,
+            clipboard: Box::new(clipboard::copy),
+            copying: None,
             opener: Box::new(|target| open::that_detached(target)),
             opened_files: None,
         };
@@ -3870,6 +3878,12 @@ impl App {
                 "View with remote content...",
             ));
         }
+        if view.is_some() {
+            items.push(ActionItem::without_key(
+                MenuCommand::CopyAsMarkdown,
+                "Copy as Markdown",
+            ));
+        }
         items.push(ActionItem::without_key(
             MenuCommand::SaveMessage,
             "Save as an .eml file...",
@@ -3895,6 +3909,7 @@ impl App {
             self.action_menu = None;
             match trigger {
                 Trigger::Key(key) => return self.handle_key(key),
+                Trigger::Command(MenuCommand::CopyAsMarkdown) => self.copy_as_markdown(),
                 Trigger::Command(MenuCommand::LoadRemoteContent) => {
                     self.ask_to_load_remote_content()
                 }
@@ -4344,6 +4359,7 @@ impl App {
         self.poll_saved_message();
         self.poll_piped_message();
         self.poll_browser_page();
+        self.poll_copying();
 
         // Every account, not just the visible one -- for the same reason
         // `poll_mailbox_loader` does it: a background account has to stay
@@ -5965,6 +5981,13 @@ impl App {
         self.opener = opener;
     }
 
+    /// Have `clipboard` take what is copied, for the test harness as well.
+    #[cfg(any(test, feature = "recorder"))]
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn set_clipboard(&mut self, clipboard: Clipboard) {
+        self.clipboard = clipboard;
+    }
+
     fn poll_save_attachment_operation(&mut self) {
         let Some(dialog) = self.save_attachment.as_mut() else {
             return;
@@ -7533,6 +7556,39 @@ impl App {
         self.report("Opening the browser...".to_string());
     }
 
+    /// Copy the text of the open message to the clipboard.
+    fn copy_as_markdown(&mut self) {
+        let Some(view) = self.message_view.as_ref() else {
+            return;
+        };
+        let copied = message_as_markdown(&view.content).and_then(|text| {
+            if text.is_empty() {
+                return Err(anyhow!("there is no text in it"));
+            }
+            Ok((self.clipboard)(text)?)
+        });
+        match copied {
+            Ok(receiver) => self.copying = Some(receiver),
+            Err(err) => self.report(format!("Cannot copy the message: {err:#}")),
+        }
+    }
+
+    fn poll_copying(&mut self) {
+        let Some(receiver) = self.copying.as_ref() else {
+            return;
+        };
+        let is_copied = match receiver.try_recv() {
+            Err(TryRecvError::Empty) => return,
+            result => result.unwrap_or(false),
+        };
+        self.copying = None;
+        self.report(match is_copied {
+            true => "Copied the message as Markdown".to_string(),
+            // Terminals do not answer.
+            false => "Asked the terminal to copy the message as Markdown".to_string(),
+        });
+    }
+
     fn poll_browser_page(&mut self) {
         let Some(page) = self.browser_page.as_ref() else {
             return;
@@ -8775,6 +8831,61 @@ fn sanitize_filename(name: &str) -> String {
     }
 }
 
+/// The body of a message as Markdown.  Plain text is left as it is: a patch or
+/// a log would only suffer from being escaped.
+fn message_as_markdown(content: &MessageContent) -> Result<String> {
+    let mut texts = Vec::new();
+    for section in body_sections(content) {
+        // The source of an invitation is of no use to anybody.
+        if section.is_calendar {
+            continue;
+        }
+        let text = match &section.document {
+            Some(document) => {
+                let mut buffer = Vec::new();
+                markdown::write(&mut buffer, document)?;
+                without_soft_breaks(&String::from_utf8(buffer)?)
+            }
+            None => section.source.replace("\r\n", "\n"),
+        };
+        let text = text.trim_end().trim_start_matches('\n');
+        if !text.is_empty() {
+            texts.push(format!("{text}\n"));
+        }
+    }
+    Ok(texts.join("\n"))
+}
+
+/// `source`, which is Markdown, with every paragraph on a single line.
+///
+/// tdoc wraps what it writes, and many of the places Markdown is pasted to take
+/// that for line breaks.
+fn without_soft_breaks(source: &str) -> String {
+    let options = Options::ENABLE_TABLES
+        | Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_DEFINITION_LIST
+        | Options::ENABLE_FOOTNOTES
+        | Options::ENABLE_GFM;
+    let mut text = String::with_capacity(source.len());
+    let mut copied = 0;
+    for (event, range) in Parser::new_ext(source, options).into_offset_iter() {
+        if !matches!(event, Event::SoftBreak | Event::Code(_)) {
+            continue;
+        }
+        for (at, _) in source[range.clone()].match_indices('\n') {
+            let at = range.start + at;
+            text.push_str(&source[copied..at]);
+            text.push(' ');
+            // The next line starts with what it is inside of: lists and quotes.
+            // A `>` of the text itself would be escaped.
+            let next = source[at + 1..].trim_start_matches([' ', '\t', '>']);
+            copied = source.len() - next.len();
+        }
+    }
+    text + &source[copied..]
+}
+
 /// A message as text: the headers that matter, and the body.
 fn readable_text(message: &Message, content: &MessageContent) -> Result<String> {
     let one_or = |addresses: &[String], fallback: &str| match addresses {
@@ -9383,6 +9494,7 @@ impl App {
             || self.web_lookup.is_some()
             || self.saving_message.is_some()
             || self.browser_page.is_some()
+            || self.copying.is_some()
             || self
                 .piped_message
                 .as_ref()
@@ -9671,6 +9783,8 @@ mod tests {
             default_signature: None,
             address_book: AddressBook::default(),
             list_height: 0,
+            clipboard: Box::new(|_| Err(io::Error::other("no clipboard"))),
+            copying: None,
             opener: Box::new(|_| Ok(())),
             opened_files: None,
         }
@@ -12257,6 +12371,105 @@ mod tests {
         press(&mut app, KeyCode::Esc);
         assert!(app.piped_message.is_none());
         assert!(app.scheduled_actions.is_empty());
+    }
+
+    fn part(content_type: &str, content: &str) -> MessageContentPart {
+        MessageContentPart {
+            content_type: content_type.to_string(),
+            content: content.as_bytes().to_vec(),
+            superseded: false,
+        }
+    }
+
+    #[test]
+    fn a_message_is_copied_as_markdown() {
+        let long = "word ".repeat(60);
+        let content = MessageContent {
+            parts: vec![
+                part(
+                    "text/html",
+                    &format!(
+                        "<h1>Hi</h1><p>A <b>bold</b> <a href=\"https://example.com/\">link</a></p>\
+                         <ul><li>one<li>two</ul><p>{long}</p>"
+                    ),
+                ),
+                part("text/calendar", "BEGIN:VCALENDAR"),
+                part("text/plain", "\r\n- * a_b_c\r\n  <x>\r\n\r\n"),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            message_as_markdown(&content).unwrap(),
+            format!(
+                "# Hi\n\nA **bold** [link](https://example.com/)\n\n- one\n- two\n\n{}\n\n\
+                 - * a_b_c\n  <x>\n",
+                long.trim_end()
+            )
+        );
+    }
+
+    /// All that is lost on the way are the line breaks nobody asked for.
+    #[test]
+    fn copied_paragraphs_are_not_wrapped() {
+        let long = "a > b - 1. *c* # d ".repeat(12);
+        let html = format!(
+            "<p>{long}</p><p>one<br>two</p><ul><li>{long}<ul><li>{long}</ul></ul>\
+             <blockquote><p>{long}<p>{long}</blockquote>\
+             <p><b>{long}</b> and <code>{long}</code></p><pre>x\n  y\n</pre>\
+             <table><tr><th>a<td>b<tr><td>{long}<td>c</table>"
+        );
+        let content = MessageContent {
+            parts: vec![part("text/html", &html)],
+            ..Default::default()
+        };
+        let text = message_as_markdown(&content).unwrap();
+        assert_eq!(text.matches("one\\\ntwo").count(), 1, "{text}");
+        assert!(text.contains("x\n  y\n"), "{text}");
+        for line in text.lines().filter(|line| line.contains("d a")) {
+            assert_eq!(line.matches("# d").count() % 12, 0, "{line}");
+        }
+
+        let mut wrapped = Vec::new();
+        let document = html::parse(Cursor::new(html)).unwrap();
+        markdown::write(&mut wrapped, &document).unwrap();
+        assert_eq!(
+            markdown::parse(Cursor::new(text)).unwrap(),
+            markdown::parse(Cursor::new(wrapped)).unwrap()
+        );
+    }
+
+    #[test]
+    fn copying_says_how_it_went() {
+        let mut app = test_app(vec![make_message(1, MessageStatus::Read)]);
+        let copied = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let log = std::rc::Rc::clone(&copied);
+        app.set_clipboard(Box::new(move |text| {
+            let (sender, receiver) = mpsc::channel();
+            let _ = sender.send(text.contains("sure"));
+            log.borrow_mut().push(text);
+            Ok(receiver)
+        }));
+        for (text, status) in [
+            ("sure", "Copied the message as Markdown"),
+            (
+                "maybe",
+                "Asked the terminal to copy the message as Markdown",
+            ),
+            (" ", "Cannot copy the message: there is no text in it"),
+        ] {
+            app.show_loaded_message(
+                1,
+                MessageContent {
+                    parts: vec![part("text/plain", text)],
+                    ..Default::default()
+                },
+            );
+            choose(&mut app, "Copy as Markdown");
+            app.poll_backend_events();
+            let view = app.message_view.as_ref().expect("the message is open");
+            assert_eq!(view.info_line.as_deref(), Some(status));
+        }
+        assert_eq!(*copied.borrow(), ["sure\n", "maybe\n"]);
     }
 
     #[test]
