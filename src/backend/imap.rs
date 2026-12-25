@@ -2762,17 +2762,15 @@ impl ImapInner {
         if uids.len() < listing.count as usize {
             return Err(Unreliable("does not list all of its messages").into());
         }
-        {
-            let listed: HashSet<String> = uids.iter().map(u32::to_string).collect();
-            cache.retain_content(&[&folder, &version], |name| {
-                listed.contains(name.split('-').next().unwrap_or(name))
-            });
-        }
-        let listed: HashSet<u32> = uids.iter().copied().collect();
+        let is_listed = |uid: &u32| uids.binary_search(uid).is_ok();
+        cache.retain_content(&[&folder, &version], |name| {
+            let uid = name.split('-').next().unwrap_or(name);
+            uid.parse().is_ok_and(|uid| is_listed(&uid))
+        });
         let gone: Vec<u32> = known
             .messages
             .keys()
-            .filter(|uid| !listed.contains(uid))
+            .filter(|uid| !is_listed(uid))
             .copied()
             .collect();
         for uid in &gone {
