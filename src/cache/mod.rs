@@ -37,9 +37,8 @@ use std::{
 pub(crate) use headers::Folder;
 
 /// How much of the messages themselves to keep.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ContentLimit {
-    #[default]
     Nothing,
     /// In all accounts together.
     Bytes(u64),

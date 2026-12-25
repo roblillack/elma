@@ -333,15 +333,17 @@ are.
 ### Cache
 
 Elma keeps what the message list shows -- senders, recipients, subjects, dates
-and flags -- so that it does not have to load it again each time. Messages can be
-kept as well once you have opened them, which is off by default:
+and flags -- as well as the messages you have opened, so that it does not have to
+load them again each time. There is no limit to how much that is, unless you set
+one:
 
 ```toml
 [cache]
-# Keep what the message list shows. Default: true.
+# Keep what the message list shows. Without it, no messages are kept, either.
+# Default: true.
 headers = true
-# Keep messages: up to this size for all accounts together, or true for no limit.
-# Default: false.
+# Keep messages: up to this size for all accounts together, true for no limit, or
+# false for none at all. Default: true.
 content = "500 MB"
 ```
 

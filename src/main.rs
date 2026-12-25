@@ -657,11 +657,12 @@ fn build_signature(
 fn open_cache(config: Option<&CacheConfig>, folder: Option<PathBuf>) -> Result<Option<Cache>> {
     let headers = config.and_then(|config| config.headers).unwrap_or(true);
     let content = match config.and_then(|config| config.content.as_ref()) {
-        None | Some(CachedContent::All(false)) => ContentLimit::Nothing,
-        Some(CachedContent::All(true)) => ContentLimit::Everything,
+        // Which messages are still there is known from the headers.
+        None if !headers => ContentLimit::Nothing,
+        None | Some(CachedContent::All(true)) => ContentLimit::Everything,
+        Some(CachedContent::All(false)) => ContentLimit::Nothing,
         Some(CachedContent::UpTo(size)) => ContentLimit::Bytes(parse_size(size)?),
     };
-    // Which messages are still there is known from the headers.
     if !headers && content != ContentLimit::Nothing {
         return Err(anyhow!("content cannot be kept without headers"));
     }
@@ -1349,8 +1350,8 @@ struct CacheConfig {
     /// Whether to keep what the message list shows.  Yes, unless told
     /// otherwise.
     headers: Option<bool>,
-    /// How much of the messages themselves to keep.  Nothing, unless told
-    /// otherwise.
+    /// How much of the messages themselves to keep.  All that were opened,
+    /// unless told otherwise.
     content: Option<CachedContent>,
 }
 
@@ -1622,8 +1623,8 @@ mod tests {
             let account = cache.expect("a cache").account("rob", &[]);
             Ok::<_, anyhow::Error>((account.keeps_headers(), account.keeps_content()))
         };
-        assert_eq!(open("").unwrap(), (true, false));
-        assert_eq!(open("[cache]").unwrap(), (true, false));
+        assert_eq!(open("").unwrap(), (true, true));
+        assert_eq!(open("[cache]").unwrap(), (true, true));
         assert_eq!(open("[cache]\nheaders = false").unwrap(), (false, false));
         assert_eq!(open("[cache]\ncontent = false").unwrap(), (true, false));
         assert_eq!(open("[cache]\ncontent = true").unwrap(), (true, true));

@@ -8039,8 +8039,8 @@ mod tests {
         quit(open(ContentLimit::Everything).0);
         assert_eq!(stored(), 0);
 
-        // Not to be kept, which is the default.
-        let (backend, snapshot, _events) = open(ContentLimit::default());
+        // Not to be kept.
+        let (backend, snapshot, _events) = open(ContentLimit::Nothing);
         for _ in 0..2 {
             backend
                 .load_raw_message(snapshot.messages[0].id)
