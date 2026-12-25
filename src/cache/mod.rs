@@ -29,8 +29,9 @@ use headers::HeaderStore;
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
     collections::{HashMap, HashSet},
-    fs, io,
-    path::PathBuf,
+    fs::{self, File, TryLockError},
+    io,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
 };
 
@@ -52,23 +53,36 @@ pub struct Cache {
     /// Whether to keep what the message list shows.
     keeps_headers: bool,
     content: Option<Arc<ContentStore>>,
+    in_use: Arc<InUse>,
+}
+
+/// Keeps other Elmas from deleting what this one keeps, for as long as it is
+/// around.
+struct InUse {
+    _locks: Vec<File>,
 }
 
 impl Cache {
     /// The caches in `folder`.  What is there from a time when more was to be
-    /// kept is deleted.
+    /// kept is deleted, unless another Elma still keeps it.
     pub fn new(folder: PathBuf, keeps_headers: bool, content: ContentLimit) -> Self {
         let content_folder = folder.join("content");
+        let header_folder = folder.join("headers");
         let limit = match content {
-            ContentLimit::Nothing => {
-                remove_folder(&content_folder);
-                None
-            }
+            ContentLimit::Nothing => None,
             ContentLimit::Bytes(limit) => Some(Some(limit)),
             ContentLimit::Everything => Some(None),
         };
-        if !keeps_headers {
-            remove_folder(&folder.join("headers"));
+        let mut locks = Vec::new();
+        for (folder, is_kept) in [
+            (&header_folder, keeps_headers),
+            (&content_folder, limit.is_some()),
+        ] {
+            if is_kept {
+                locks.extend(claim(folder));
+            } else {
+                remove_unclaimed(folder);
+            }
         }
         let content = limit.map(|limit| Arc::new(ContentStore::new(content_folder, limit)));
         if let Some(store) = &content {
@@ -80,6 +94,7 @@ impl Cache {
             folder,
             keeps_headers,
             content,
+            in_use: Arc::new(InUse { _locks: locks }),
         }
     }
 
@@ -99,11 +114,37 @@ impl Cache {
             name,
             trouble: Mutex::new(None),
             reported: Mutex::default(),
+            _in_use: Arc::clone(&self.in_use),
         }
     }
 }
 
-fn remove_folder(folder: &std::path::Path) {
+/// The file that is locked by every Elma that has a use for `folder`.
+fn open_lock(folder: &Path) -> io::Result<File> {
+    let options = File::options().create(true).append(true).clone();
+    options.open(folder.with_extension("lock"))
+}
+
+/// Have `folder` left alone by others until the result is dropped.  Where files
+/// cannot be locked, it has to do without.
+fn claim(folder: &Path) -> Option<File> {
+    crate::private_file::create_folder(folder.parent()?).ok()?;
+    let file = open_lock(folder).ok()?;
+    file.try_lock_shared().ok()?;
+    Some(file)
+}
+
+/// Delete `folder`, unless somebody else has [claimed](claim) it.
+fn remove_unclaimed(folder: &Path) {
+    if !folder.exists() {
+        return;
+    }
+    let lock = open_lock(folder);
+    if let Ok(file) = &lock
+        && let Err(TryLockError::WouldBlock) = file.try_lock()
+    {
+        return;
+    }
     if let Err(err) = fs::remove_dir_all(folder)
         && err.kind() != io::ErrorKind::NotFound
     {
@@ -159,6 +200,7 @@ pub struct AccountCache {
     trouble: Mutex<Option<String>>,
     /// All they were to be told.
     reported: Mutex<HashSet<String>>,
+    _in_use: Arc<InUse>,
 }
 
 impl AccountCache {
@@ -453,6 +495,31 @@ mod tests {
         assert!(!folder.path().join("headers").exists());
         assert!(!none.account("rob", &[]).keeps_headers());
         assert!(!folder.path().join("headers").exists());
+    }
+
+    /// Another Elma may be running with other settings.
+    #[test]
+    fn what_another_one_keeps_is_not_deleted() {
+        let folder = tempfile::tempdir().unwrap();
+        let first = cache(folder.path()).account("rob", &[]);
+        first.begin_folder("INBOX", 1, None);
+        first.add_content(&["1"], b"one");
+        let without = || Cache::new(folder.path().to_path_buf(), false, ContentLimit::Nothing);
+
+        let second = without().account("rob", &[]);
+        assert!(!second.keeps_headers() && !second.keeps_content());
+        assert_eq!(first.content(&["1"]).unwrap(), b"one");
+        assert_eq!(first.take_trouble(), None);
+        drop((first, second));
+        let first = cache(folder.path()).account("rob", &[]);
+        assert!(first.folder::<String>("INBOX", 1).is_some());
+        assert_eq!(first.content(&["1"]).unwrap(), b"one");
+        drop(first);
+
+        // Nobody has a use for it any more.
+        without();
+        assert!(!folder.path().join("headers").exists());
+        assert!(!folder.path().join("content").exists());
     }
 
     #[test]
