@@ -16,7 +16,7 @@ use std::{
 const CHECKSUM: usize = 32;
 
 /// How often to try to write a file whose folder another Elma keeps deleting.
-const MAX_ATTEMPTS: usize = 10;
+const MAX_ATTEMPTS: u64 = 10;
 
 /// Where files are until they are complete.
 const INCOMPLETE: &str = ".tmp";
@@ -97,8 +97,16 @@ impl ContentStore {
         let mut has_made_room = false;
         loop {
             match write(self, &path, &[&checksum, content]) {
-                // Another Elma has removed the folder, as it was still empty.
-                Err(err) if err.kind() == io::ErrorKind::NotFound && attempts < MAX_ATTEMPTS => {
+                // Another Elma has removed the folder, as it was still empty,
+                // if only right after it had created it itself.
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::AlreadyExists
+                    ) && attempts < MAX_ATTEMPTS =>
+                {
+                    // It may not be through with that yet.
+                    std::thread::sleep(Duration::from_millis(attempts));
                     attempts += 1;
                 }
                 Err(err) if is_disk_full(&err) && !has_made_room => {
@@ -126,13 +134,7 @@ impl ContentStore {
 
     fn write(&self, path: &Path, parts: &[&[u8]]) -> io::Result<()> {
         let incomplete = self.folder.join(INCOMPLETE);
-        for folder in [path.parent().unwrap_or(&self.folder), &incomplete] {
-            crate::private_file::create_folder(folder).map_err(|err| {
-                let cause = err.downcast_ref::<io::Error>();
-                let kind = cause.map_or(io::ErrorKind::Other, io::Error::kind);
-                io::Error::new(kind, format!("{err:#}"))
-            })?;
-        }
+        create_folder(&incomplete)?;
         // Private from the start: that is how tempfile creates one.
         let mut file = tempfile::Builder::new()
             .prefix(".")
@@ -140,6 +142,8 @@ impl ContentStore {
         for part in parts {
             file.write_all(part)?;
         }
+        // Not any sooner: while it is empty, another Elma may remove it.
+        create_folder(path.parent().unwrap_or(&self.folder))?;
         file.persist(path).map_err(|err| err.error)?;
         Ok(())
     }
@@ -266,6 +270,14 @@ impl ContentStore {
             }
         }
     }
+}
+
+fn create_folder(folder: &Path) -> io::Result<()> {
+    crate::private_file::create_folder(folder).map_err(|err| {
+        let cause = err.downcast_ref::<io::Error>();
+        let kind = cause.map_or(io::ErrorKind::Other, io::Error::kind);
+        io::Error::new(kind, format!("{err:#}"))
+    })
 }
 
 fn is_disk_full(err: &io::Error) -> bool {
