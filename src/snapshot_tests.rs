@@ -1085,9 +1085,13 @@ fn the_map_shows_the_thread_around_a_message() {
     app.key(KeyCode::Char('q'));
     app.click("┌─>");
     app.click("┌─>");
-    // It is in the corner, however small.
+    // It is in the corner and as high as the headers, however small.
     let lines = app.buffer_lines();
     assert!(lines[1].contains("Thread 1/2") && lines[1].ends_with('┐'));
+    let last_header = lines.iter().position(|line| line.starts_with("Labels:"));
+    let bottom = lines.iter().position(|line| line.ends_with('┘'));
+    assert!(bottom.is_some());
+    assert_eq!(bottom, last_header);
     app.char('q');
     app.click("Release plan");
     app.key(KeyCode::Enter);
@@ -1108,6 +1112,28 @@ fn the_map_shows_the_thread_around_a_message() {
     assert_on_screen(&app, "Subject: Lunch on Thursday?");
     assert!(!app.buffer_lines().join("\n").contains("Thread "));
     assert_eq!(text_row(&app), with_map, "the map takes no room of its own");
+}
+
+#[test]
+fn the_map_is_as_high_as_wrapped_headers() {
+    use crate::model::{EncryptionState, SecurityInfo};
+
+    let mut app = threaded_inbox();
+    app.click("├─>");
+    app.click("├─>");
+    let view = app.app.message_view_mut().unwrap();
+    let reason = "none of the secret keys in the keyring is one of its recipients";
+    view.content.security = Some(SecurityInfo {
+        encryption: Some(EncryptionState::Failed(reason.to_string())),
+        signatures: Vec::new(),
+    });
+    app.draw();
+
+    // The verdict only wraps next to the map.
+    let lines = app.buffer_lines();
+    let verdict = lines.iter().position(|line| line.starts_with("OpenPGP:"));
+    let bottom = lines.iter().position(|line| line.ends_with('┘'));
+    assert_eq!(bottom, verdict.map(|row| row + 1), "{}", lines.join("\n"));
 }
 
 #[test]

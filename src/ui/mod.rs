@@ -1738,12 +1738,13 @@ impl MapPopup {
         self.width + Self::GAP
     }
 
-    fn height(&self) -> u16 {
-        self.lines.len() as u16 + 2
-    }
-
+    /// Draw it at the right of `area`, from top to bottom.
     fn render(self, frame: &mut Frame<'_>, area: Rect, clicks: &Clicks) {
-        let popup = Rect::new(area.right() - self.width, area.y, self.width, self.height());
+        let popup = Rect {
+            x: area.right() - self.width,
+            width: self.width,
+            ..area
+        };
         clicks.add(popup, Click::Nothing);
         clicks.add_hints(popup, &self.hints);
 
