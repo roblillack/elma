@@ -17,6 +17,7 @@ use crate::clock;
 use crate::help::HelpTopic;
 use crate::model::{MailboxKind, MessageAttachment, SecurityInfo, SecurityLevel, format_size};
 use crate::mouse::{Click, Clicks};
+use crate::signatures;
 use crate::viewer;
 use crate::welcome::{self, Section};
 use ratatui::{
@@ -1395,24 +1396,23 @@ fn render_compose_body(frame: &mut Frame<'_>, area: Rect, app: &mut App, surface
         };
 
         let focused = state.is_body_focused();
-        if state.body().is_empty() {
+        if state.body_text().is_empty() {
             let placeholder =
                 Line::styled("Press [Edit message] to compose.", surface.muted_style());
             (focused, vec![placeholder])
         } else if state.is_plain_text() {
             // Shown as it goes out: what the formatting comes to without HTML
             // is exactly what is worth seeing before sending.
-            let lines = state
-                .body_plain()
-                .unwrap_or_default()
-                .lines()
-                .map(|line| Line::raw(line.to_string()))
-                .collect::<Vec<_>>();
+            let text = state.body_plain().unwrap_or_default();
+            let lines = signatures::text_lines(text, surface.muted_style());
             (focused, lines)
         } else {
-            match viewer::render_document(state.body(), area.width, surface.background()) {
+            match viewer::render_document(state.body_text(), area.width, surface.background()) {
                 Ok(lines) if lines.is_empty() => (focused, vec![Line::raw(String::new())]),
-                Ok(lines) => (focused, lines),
+                Ok(mut lines) => {
+                    signatures::dim_marked(&mut lines, surface.muted_style());
+                    (focused, lines)
+                }
                 Err(err) => (
                     focused,
                     vec![Line::styled(
@@ -2703,10 +2703,17 @@ fn message_lines(
         match &section.document {
             Some(document) if !view.unformatted => {
                 match viewer::render_document(document, content_width, theme) {
-                    Ok(rendered) => lines.extend(rendered),
+                    Ok(mut rendered) => {
+                        signatures::dim_marked(&mut rendered, theme.signature_style());
+                        lines.extend(rendered);
+                    }
                     Err(err) => lines.push(Line::raw(format!("Failed to render FTML: {err}"))),
                 }
             }
+            None if !view.unformatted => lines.extend(signatures::text_lines(
+                &section.source,
+                theme.signature_style(),
+            )),
             _ => lines.extend(
                 section
                     .source

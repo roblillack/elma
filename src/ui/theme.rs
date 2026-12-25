@@ -220,6 +220,16 @@ const HEADER_ON_LIGHT: Palette = Palette {
 };
 
 impl Theme {
+    /// A signature in an open message.
+    pub fn signature_style(self) -> Style {
+        match self {
+            Self::Dark => Style::new().fg(Color::Gray).add_modifier(Modifier::DIM),
+            // Dimming leaves too little contrast on a light background.
+            Self::Light => Style::new().fg(Color::DarkGray),
+            Self::Mono => Style::new().add_modifier(Modifier::DIM),
+        }
+    }
+
     /// The surface a popup in `focus` is drawn on.
     pub const fn surface(self, focus: Focus) -> Surface {
         match (self, focus) {

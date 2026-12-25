@@ -34,10 +34,14 @@ mod backend;
 mod calendar;
 #[path = "../../src/clock.rs"]
 mod clock;
+#[path = "../../src/compose_body.rs"]
+mod compose_body;
 #[path = "../../src/contacts.rs"]
 mod contacts;
 #[path = "../../src/help.rs"]
 mod help;
+#[path = "../../src/mail_html.rs"]
+mod mail_html;
 #[path = "../../src/mailto.rs"]
 mod mailto;
 #[path = "../../src/model.rs"]
@@ -46,6 +50,8 @@ mod model;
 mod mouse;
 #[path = "../../src/openpgp/mod.rs"]
 mod openpgp;
+#[path = "../../src/signatures.rs"]
+mod signatures;
 #[path = "../../src/test_harness.rs"]
 mod test_harness;
 #[path = "../../src/ui/mod.rs"]

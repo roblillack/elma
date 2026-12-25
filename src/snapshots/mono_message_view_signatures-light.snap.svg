@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="640" viewBox="0 0 1000 640" font-family="'DejaVu Sans Mono', Menlo, Consolas, monospace" font-size="16px">
+<rect width="100%" height="100%" fill="#eeeeec"/>
+<rect x="0" y="0" width="1000" height="20" fill="#2e3436"/>
+<text x="0" y="15" fill="#eeeeec" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">q:Close s:Star +/=:Important -:NotImportant r:Reply f:Forward y:Archive d:Delete !:Spam m:Move Up/Do</text>
+<text x="0" y="35" fill="#2e3436" textLength="800" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-style="italic">Date:    2026-03-14 08:15:00 +0000                                              </text>
+<text x="0" y="55" fill="#2e3436" textLength="800" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-style="italic">From:    billing@vendor.example                                                 </text>
+<text x="0" y="75" fill="#2e3436" textLength="800" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-style="italic">To:      rob@example.com, accounts@example.com                                  </text>
+<text x="0" y="95" fill="#2e3436" textLength="800" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-style="italic">Subject: Invoice 2026-0342 for February                                         </text>
+<text x="0" y="115" fill="#2e3436" textLength="800" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-style="italic">Mailer:  VendorBilling/2.1                                                      </text>
+<text x="0" y="135" fill="#2e3436" textLength="800" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-style="italic" text-decoration="underline">Labels:  Work, Invoices                                                         </text>
+<text x="800" y="135" fill="#2e3436" textLength="200" lengthAdjust="spacingAndGlyphs" xml:space="preserve" text-decoration="underline">                    </text>
+<text x="0" y="175" fill="#2e3436" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">See you on Monday!                                                                                  </text>
+<text x="0" y="215" fill="#2e3436" textLength="120" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold" opacity="0.6">Ada Lovelace</text>
+<text x="0" y="235" fill="#2e3436" textLength="180" lengthAdjust="spacingAndGlyphs" xml:space="preserve" opacity="0.6">Analytical Engines</text>
+<text x="0" y="255" fill="#2e3436" textLength="110" lengthAdjust="spacingAndGlyphs" xml:space="preserve" text-decoration="underline" opacity="0.6">example.com</text>
+<text x="110" y="255" fill="#2e3436" textLength="890" lengthAdjust="spacingAndGlyphs" xml:space="preserve">¹                                                                                        </text>
+<text x="0" y="295" fill="#2e3436" textLength="20" lengthAdjust="spacingAndGlyphs" xml:space="preserve" opacity="0.6">▌ </text>
+<text x="20" y="295" fill="#2e3436" textLength="980" lengthAdjust="spacingAndGlyphs" xml:space="preserve">When?                                                                                             </text>
+<text x="0" y="315" fill="#2e3436" textLength="20" lengthAdjust="spacingAndGlyphs" xml:space="preserve" opacity="0.6">▌ </text>
+<text x="0" y="335" fill="#2e3436" textLength="70" lengthAdjust="spacingAndGlyphs" xml:space="preserve" opacity="0.6">▌ Grace</text>
+<text x="0" y="375" fill="#2e3436" textLength="20" lengthAdjust="spacingAndGlyphs" xml:space="preserve">¹ </text>
+<text x="20" y="375" fill="#2e3436" textLength="190" lengthAdjust="spacingAndGlyphs" xml:space="preserve" text-decoration="underline">https://example.com</text>
+<text x="0" y="435" fill="#2e3436" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Monday it is.                                                                                       </text>
+<text x="0" y="475" fill="#2e3436" textLength="30" lengthAdjust="spacingAndGlyphs" xml:space="preserve" opacity="0.6">-- </text>
+<text x="0" y="495" fill="#2e3436" textLength="50" lengthAdjust="spacingAndGlyphs" xml:space="preserve" opacity="0.6">Grace</text>
+<text x="0" y="535" fill="#2e3436" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Ada wrote:                                                                                          </text>
+<text x="0" y="575" fill="#2e3436" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">&gt; See you!                                                                                          </text>
+<text x="0" y="595" fill="#2e3436" textLength="50" lengthAdjust="spacingAndGlyphs" xml:space="preserve" opacity="0.6">&gt; -- </text>
+<text x="0" y="615" fill="#2e3436" textLength="50" lengthAdjust="spacingAndGlyphs" xml:space="preserve" opacity="0.6">&gt; Ada</text>
+<rect x="0" y="620" width="1000" height="20" fill="#2e3436"/>
+</svg>

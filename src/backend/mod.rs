@@ -6,6 +6,7 @@
 //! intentionally asynchronous so the UI thread never blocks on network or disk I/O.
 //! See [`MailBackend`] for details about the required behaviour.
 
+use crate::compose_body::Signature;
 use crate::model::{Action, MailboxKind, Message, MessageContent, MessageId};
 use anyhow::Result;
 use lettre::{
@@ -422,6 +423,12 @@ pub trait MailBackend: Send + Sync {
     /// known, without blocking or touching the network.
     fn own_addresses(&self) -> Vec<String> {
         Vec::new()
+    }
+    /// The signature the server has for the account, if it is known by now.
+    ///
+    /// Called on the UI thread, just like [`Self::own_addresses`].
+    fn signature(&self) -> Option<Signature> {
+        None
     }
     /// Every mailbox the account can open, for the user to pick one from.
     ///

@@ -391,6 +391,15 @@ Message status is indicated by a four symbol character prefix in the message lis
    Opening, replying to, or forwarding a message parses the real MIME tree and
    corrects the marker in the list if the two disagree.
 
+### Signatures
+
+Signatures are dimmed in open messages, also those within quotes. In plain text,
+one starts below a line that consists of `-- `
+([RFC 3676](https://www.rfc-editor.org/rfc/rfc3676#section-4.3)). In HTML, Elma
+knows the elements that Gmail, Outlook, Apple Mail, Thunderbird, Proton Mail,
+Zoho, Zimbra, Evolution, and some others put around theirs. The raw view (`u`)
+shows everything as it is.
+
 ### Key bindings
 
 - `?` or `F1` lists the keys of the current view. While composing, `?` is text in a field, and `F1` works everywhere.
@@ -443,8 +452,51 @@ takes it. Whom you write to is remembered in `~/.elma/recipients.toml`, a file
 only you can read; delete it to start over.
 
 `Enter` on the body of a message in the compose view opens it in your editor:
-the one `$VISUAL` names, or else `$EDITOR`, or else `vi`. The body is Markdown,
-in a file ending in `.md`.
+the one `editor` names in the configuration, or else `$VISUAL`, or else
+`$EDITOR`, or else `vi`. The body is Markdown, in a file ending in `.md`.
+
+Replying to or forwarding an HTML message quotes its HTML, and the parts of the
+quote you don't edit are sent the way they were written. You can still trim the
+quote, or split it to answer in between. Scripts, comments and the like are
+removed, and images that are a part of the original message are replaced by their
+description.
+
+**Signature.** An account can have a signature in HTML, in plain text, or both:
+
+```toml
+signature = "~/.elma/signature.html"
+signature_text = "~/.elma/signature.txt"
+```
+
+In plain text, Elma puts the usual separator, a line with `-- `, above the
+signature, so the files don't need one.
+
+The plain text version of a message gets the text exactly as it is in the file,
+spaces and long lines included. Without a `signature_text`, it is derived from
+the HTML. With only a text, the HTML version of the message shows that text in a
+monospaced font. `signature` can also name a text file, which is any that doesn't
+end in `.html` or `.htm`.
+
+If neither is set, a JMAP account uses the signature stored on the server. An
+account that has no signature at all uses the text in `~/.signature`, if that file
+exists. In the editor, the line
+
+```markdown
+<!-- signature -->
+```
+
+stands for it: move the line to move the signature, delete it to send none, and
+type it to get it back. Images in a signature need an `https:` or `data:`
+address.
+
+**Editing HTML.** An editor that can handle HTML may get the message as such,
+including the signature. [Pure](https://github.com/roblillack/pure) does, and
+with `--locked-blocks` it keeps you from changing the signature by accident:
+
+```toml
+editor = "pure --locked-blocks"
+editor_format = "html"      # or "markdown", the default
+```
 
 ### Attachments
 

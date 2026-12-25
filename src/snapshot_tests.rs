@@ -274,6 +274,29 @@ fn message_view_rich_formatting() {
     assert_mono_svg("mono_message_view_rich_formatting", &mut app);
 }
 
+/// Signatures stand back behind the text, in HTML as well as in plain text.
+#[test]
+fn message_view_signatures() {
+    let mut app = message_view();
+    let source = r#"<p>See you on Monday!</p>
+<div class="gmail_signature"><b>Ada Lovelace</b><br>Analytical Engines<br>
+<a href="https://example.com">example.com</a></div>
+<blockquote><p>When?</p><div id="x_Signature">Grace</div></blockquote>"#;
+    let text = "Monday it is.\n\n-- \nGrace\n\nAda wrote:\n\n> See you!\n> -- \n> Ada\n";
+    let view = app.app_mut().message_view_mut().expect("a message is open");
+    view.content.attachments.clear();
+    view.body[0].source = source.to_string();
+    let marked = crate::signatures::mark_in_html(source);
+    view.body[0].document = Some(tdoc::html::parse(std::io::Cursor::new(&*marked)).unwrap());
+    view.body.push(crate::app::BodySection {
+        source: text.to_string(),
+        document: None,
+        is_calendar: false,
+    });
+    assert_svg("message_view_signatures", &mut app);
+    assert_mono_svg("mono_message_view_signatures", &mut app);
+}
+
 /// `.` toggles to the HTML the server actually sent.
 #[test]
 fn message_view_raw_html() {

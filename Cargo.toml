@@ -38,7 +38,7 @@ ratatui = { version = "0.30", default-features = false, features = ["crossterm",
 # `default-features = false` drops tdoc's `remote` feature, which pulls in a
 # second HTTP and TLS stack, and `cli`, which is its pager: we only convert and
 # render documents.
-tdoc = { version = "0.13", default-features = false, features = ["markdown"] }
+tdoc = { version = "0.14", default-features = false, features = ["markdown"] }
 # Turns the ANSI codes tdoc renders with into Ratatui styles.
 ansi-to-tui = { version = "9", default-features = false }
 time = { version = "0.3", features = ["formatting"] }
