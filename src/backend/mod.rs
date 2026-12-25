@@ -374,6 +374,15 @@ pub trait MailBackend: Send + Sync {
     ///
     /// Called from a worker thread, so blocking here is expected.
     fn load_message(&self, message_id: MessageId) -> Result<MessageContent>;
+    /// Load the source of a message: the bytes the server has, headers and all,
+    /// with nothing changed.
+    ///
+    /// Called from a worker thread, like [`load_message`](MailBackend::load_message).
+    fn load_raw_message(&self, _message_id: MessageId) -> Result<Vec<u8>> {
+        Err(anyhow::anyhow!(
+            "this backend does not have the source of its messages"
+        ))
+    }
     /// Begin processing a batch of actions and return a channel with completion updates.
     fn apply_actions(&self, actions: Vec<Action>) -> Result<Receiver<ActionStatus>>;
     /// Submit actions that should be executed ahead of any pending queued work.

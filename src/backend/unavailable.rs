@@ -38,6 +38,10 @@ impl MailBackend for UnavailableBackend {
         self.refuse()
     }
 
+    fn load_raw_message(&self, _message_id: MessageId) -> Result<Vec<u8>> {
+        self.refuse()
+    }
+
     fn apply_actions(&self, _actions: Vec<Action>) -> Result<Receiver<ActionStatus>> {
         self.refuse()
     }

@@ -1241,8 +1241,14 @@ impl MailBackend for ImapBackend {
         Ok((snapshot, receiver))
     }
 
-    /// Download the full MIME body for `message_id`.
     fn load_message(&self, message_id: MessageId) -> Result<MessageContent> {
+        let raw = self.load_raw_message(message_id)?;
+        let parsed = mailparse::parse_mail(&raw).context("parsing message MIME structure")?;
+        build_message_content(&parsed)
+    }
+
+    /// Download all of `message_id`.
+    fn load_raw_message(&self, message_id: MessageId) -> Result<Vec<u8>> {
         self.inner.runtime.block_on(async {
             // A load that outlived a folder switch.  The UI has stopped waiting
             // for it, so there is no point in interrupting IDLE to fetch it.
@@ -1255,9 +1261,9 @@ impl MailBackend for ImapBackend {
             // through would take the session away from under the fetch.
             let _actions = self.inner.action_lock.lock().await;
             self.inner.stop_backfill_task().await;
-            let content = async {
+            let raw = async {
                 self.inner.pause_idle().await?;
-                let fetched = self.inner.fetch_content(message_id).await;
+                let fetched = self.inner.fetch_raw(message_id).await;
                 match &fetched {
                     // A connection that died unnoticed, as it does while the
                     // machine sleeps, only shows once it is used.
@@ -1266,7 +1272,7 @@ impl MailBackend for ImapBackend {
                             "BACKEND",
                             &format!("opening a message lost the connection; retrying: {err:?}"),
                         );
-                        self.inner.fetch_content(message_id).await
+                        self.inner.fetch_raw(message_id).await
                     }
                     _ => fetched,
                 }
@@ -1276,7 +1282,7 @@ impl MailBackend for ImapBackend {
             // Whatever came of it, syncing goes on where it was interrupted.
             self.inner.start_backfill_if_needed().await?;
             self.inner.start_idle_loop().await?;
-            content
+            raw
         })
     }
 
@@ -1319,10 +1325,10 @@ impl MailBackend for ImapBackend {
 }
 
 impl ImapInner {
-    /// Fetch the body of `message_id`, connecting first if need be.
+    /// Fetch all of `message_id`, connecting first if need be.
     ///
     /// The caller has paused IDLE and backfill.
-    async fn fetch_content(&self, message_id: MessageId) -> Result<MessageContent> {
+    async fn fetch_raw(&self, message_id: MessageId) -> Result<Vec<u8>> {
         self.ensure_connected().await?;
         let (uid, size) = {
             let state = self.state.lock().await;
@@ -1341,8 +1347,8 @@ impl ImapInner {
         let loaded = async {
             // The body arrives as a single response, so its limit grows
             // with the message instead of allowing one round trip.
-            let content = bounded_by(transfer_timeout(size), async {
-                let mut content = None;
+            let raw = bounded_by(transfer_timeout(size), async {
+                let mut raw = None;
                 let mut fetches = session
                     .uid_fetch(uid.to_string(), "(BODY.PEEK[])")
                     .await
@@ -1350,12 +1356,10 @@ impl ImapInner {
 
                 while let Some(fetch) = fetches.try_next().await? {
                     if let Some(body) = fetch.body() {
-                        let parsed = mailparse::parse_mail(body)
-                            .context("parsing message MIME structure")?;
-                        content = Some(build_message_content(&parsed)?);
+                        raw = Some(body.to_vec());
                     }
                 }
-                Ok::<_, anyhow::Error>(content)
+                Ok::<_, anyhow::Error>(raw)
             })
             .await?;
 
@@ -1363,7 +1367,7 @@ impl ImapInner {
                 .fetch_labels(session, &format!("UID FETCH {uid}"))
                 .await?;
             self.drain_exists(session, label_exists).await?;
-            Ok::<_, anyhow::Error>(content)
+            Ok::<_, anyhow::Error>(raw)
         }
         .await;
 
@@ -5751,6 +5755,10 @@ mod tests {
             let content = backend.load_message(id).expect("the message to open");
             assert_eq!(content.parts[0].content, b"Body 5");
         }
+        assert_eq!(
+            backend.load_raw_message(id).expect("the source"),
+            b"Content-Type: text/plain\r\n\r\nBody 5"
+        );
     }
 
     /// New mail keeps coming in after an attempt to open a message has failed,

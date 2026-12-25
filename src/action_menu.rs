@@ -2,28 +2,60 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-/// Something to do, and the key that does it from outside the menu as well.
+/// What is too rare to have a key, and only to be found in the menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MenuCommand {
+    SaveMessage,
+}
+
+/// How an item is done.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Trigger {
+    /// Like this key, which does it from outside the menu as well.
+    Key(KeyEvent),
+    Command(MenuCommand),
+}
+
+/// Something to do.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ActionItem {
     pub(crate) label: &'static str,
-    key: KeyCode,
+    trigger: Trigger,
 }
 
 impl ActionItem {
     pub(crate) fn new(key: KeyCode, label: &'static str) -> Self {
-        Self { label, key }
-    }
-
-    pub(crate) fn key(&self) -> KeyEvent {
-        let modifiers = match self.key {
+        let modifiers = match key {
             KeyCode::Char(ch) if ch.is_uppercase() => KeyModifiers::SHIFT,
             _ => KeyModifiers::NONE,
         };
-        KeyEvent::new(self.key, modifiers)
+        Self {
+            label,
+            trigger: Trigger::Key(KeyEvent::new(key, modifiers)),
+        }
     }
 
+    pub(crate) fn without_key(command: MenuCommand, label: &'static str) -> Self {
+        Self {
+            label,
+            trigger: Trigger::Command(command),
+        }
+    }
+
+    pub(crate) fn trigger(&self) -> Trigger {
+        self.trigger
+    }
+
+    fn key(&self) -> Option<KeyCode> {
+        match self.trigger {
+            Trigger::Key(key) => Some(key.code),
+            Trigger::Command(_) => None,
+        }
+    }
+
+    /// Empty if there is no key.
     pub(crate) fn key_name(&self) -> String {
-        self.key.to_string()
+        self.key().map(|key| key.to_string()).unwrap_or_default()
     }
 }
 
@@ -66,7 +98,7 @@ impl ActionMenu {
         if key == KeyCode::Enter {
             return self.items.get(self.selected);
         }
-        self.items.iter().find(|item| item.key == key)
+        self.items.iter().find(|item| item.key() == Some(key))
     }
 }
 

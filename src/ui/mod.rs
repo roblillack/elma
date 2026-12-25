@@ -148,6 +148,19 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App, theme: Theme) {
         }
     }
 
+    if let Some(prompt) = app.message_prompt() {
+        let prompt = TextPrompt {
+            title: prompt.title(),
+            label: prompt.label(),
+            hints: prompt.hints(),
+            input: prompt.input(),
+        };
+        let area = frame.area();
+        if let Some(cursor) = render_text_prompt(frame, area, &prompt, theme.focused(), &clicks) {
+            frame.set_cursor_position(cursor);
+        }
+    }
+
     render_help(frame, app, theme.focused());
     render_passphrase_prompt(frame, app, theme);
 }
@@ -1097,7 +1110,32 @@ fn render_attachment_prompt(
     surface: Surface,
     clicks: &Clicks,
 ) -> Option<(u16, u16)> {
-    const HINTS: [(&str, &str); 2] = [("Enter", "Attach"), ("Esc", "Cancel")];
+    let prompt = TextPrompt {
+        title: "Attach file",
+        label: "Path: ",
+        hints: &[("Enter", "Attach"), ("Esc", "Cancel")],
+        input: (value, *cursor),
+    };
+    render_text_prompt(frame, modal_area, &prompt, surface, clicks)
+}
+
+/// A popup with a single field.
+struct TextPrompt<'a> {
+    title: &'a str,
+    label: &'a str,
+    hints: &'a [(&'a str, &'a str)],
+    /// The text, and where in it the cursor is.
+    input: (&'a str, usize),
+}
+
+/// Ask for a line of text in the middle of `modal_area`.
+fn render_text_prompt(
+    frame: &mut Frame<'_>,
+    modal_area: Rect,
+    prompt: &TextPrompt<'_>,
+    surface: Surface,
+    clicks: &Clicks,
+) -> Option<(u16, u16)> {
     let min_width: u16 = 50;
     let width = modal_area
         .width
@@ -1121,11 +1159,11 @@ fn render_attachment_prompt(
         .style(surface.style())
         .border_style(surface.border_style())
         .border_type(surface.border_type())
-        .title_top(surface.title("Attach file"))
-        .title_bottom(surface.key_hints(&HINTS));
+        .title_top(surface.title(prompt.title))
+        .title_bottom(surface.key_hints(prompt.hints));
     let inner = block.inner(area);
     clicks.add(modal_area, Click::Nothing);
-    clicks.add_hints(area, &HINTS);
+    clicks.add_hints(area, prompt.hints);
 
     frame.render_widget(Clear, area);
     frame.render_widget(block, area);
@@ -1134,10 +1172,11 @@ fn render_attachment_prompt(
         return None;
     }
 
-    let label = "Path: ";
+    let label = prompt.label;
     let label_width = label.width() as u16;
+    let (value, cursor) = prompt.input;
     let (visible, cursor_col) =
-        text_field_view(value, *cursor, inner.width.saturating_sub(label_width));
+        text_field_view(value, cursor, inner.width.saturating_sub(label_width));
 
     let line = Line::from(vec![
         Span::styled(label, surface.label_style()),
