@@ -430,10 +430,10 @@ forward such a message, but to star, move or delete it, go to its folder. See
 [Which backend to use](#which-backend-to-use) for why `imap` accounts do not have
 this.
 
-`t` switches between threads and messages in the order they arrived. `v` folds
-the selected thread into its first message, or unfolds it, and `V` does so with
-all threads. `[+4]` says that four more messages are folded into the row.
-Opening a folded thread unfolds it.
+`t` switches between threads and messages in the order they arrived. `:` folds
+the selected thread into its first message, and `;` unfolds it. `[+4]` says
+that four more messages are folded into the row. Opening a folded thread unfolds
+it and shows its first unread message or, if all are read, the latest one.
 
 `Ctrl+Y` archives and `Ctrl+D` deletes the whole thread, once you commit with
 `$`. `Ctrl+U` takes that back or, if nothing is scheduled, marks the thread as
@@ -545,11 +545,11 @@ shows everything as it is.
 - Arrow keys, `j`/`k`, `PageUp`/`PageDown`, `Home`, `End` move the cursor in the inbox.
   `PageUp`/`PageDown` move by a screenful, there and in an open message.
 - While a message is open, `j` / `k` jump to the next/previous message and `u` toggles raw HTML.
+  `d`, `y`, `!`, `m` and `$` work as in the list: scheduling an action opens the next message.
 - `n` / `p` in an open message go to the next/previous message of its thread, also if the list does not show threads or, in a search, that message.
 - `Ctrl+N` / `Ctrl+P` go to the next/previous thread, in the list and in an open message.
 - `Ctrl+Y` archives the whole [thread](#threads), `Ctrl+D` deletes it, and `Ctrl+U` takes that back or marks it as read or unread.
-- `t` shows threads or messages as they arrived, `v` folds the selected [thread](#threads), and `V` all of them.
-  `d`, `y`, `!`, `m` and `$` work as in the list: scheduling an action opens the next message.
+- `t` shows threads or messages as they arrived, `:` folds the selected [thread](#threads), and `;` unfolds it.
 - `h` in an open message shows all of its headers.
 - `L` in an open message lists its links, with the full address of the selected one. `Enter` opens it in the browser or, if it is an email address, starts a message to it.
 - `U` in an open message unsubscribes from the mailing list it came over, if its `List-Unsubscribe` header says how: with a single request (RFC 8058), by mail, or on a page in the browser. Elma asks first, naming where the request goes.

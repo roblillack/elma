@@ -1049,16 +1049,21 @@ fn threaded_inbox() -> TestApp {
 
 #[test]
 fn threads_in_the_message_list() {
+    use crate::threads::ThreadSettings;
+
     let mut app = threaded_inbox();
     assert_svg("threads", &mut app);
     assert_mono_svg("mono_threads", &mut app);
 
-    app.char('V');
+    app.app.set_threads(ThreadSettings {
+        folded: true,
+        ..ThreadSettings::default()
+    });
     assert_svg("threads_folded", &mut app);
     assert_on_screen(&app, "[+4] Release plan");
 
     // A click finds the message in the row, whatever its place in the mailbox.
-    app.char('V');
+    app.app.set_threads(ThreadSettings::default());
     app.click("Lunch on Thursday?");
     app.click("Lunch on Thursday?");
     assert_on_screen(&app, "Subject: Lunch on Thursday?");

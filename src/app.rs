@@ -3894,12 +3894,11 @@ impl App {
             && self.thread_of(index).len() > 1
         {
             let folded = self.is_thread_folded(index);
-            let label = if folded {
-                "Unfold the thread"
+            if folded {
+                add(KeyCode::Char(';'), "Unfold the thread");
             } else {
-                "Fold the thread"
-            };
-            add(KeyCode::Char('v'), label);
+                add(KeyCode::Char(':'), "Fold the thread");
+            }
         }
         if view.is_none() {
             let label = match status {
@@ -5204,8 +5203,8 @@ impl App {
             .is_some_and(|row| !row.folded.is_empty())
     }
 
-    /// Fold the selected thread, or unfold it.
-    fn toggle_fold(&mut self) {
+    /// Fold the selected thread or, if not `folded`, unfold it.
+    fn fold_selected_thread(&mut self, folded: bool) {
         if !self.can_fold() {
             return;
         }
@@ -5216,22 +5215,7 @@ impl App {
             self.mailbox.status_line = Some("There is nothing to fold.".to_string());
             return;
         }
-        self.set_thread_folded(index, !self.is_thread_folded(index));
-    }
-
-    /// Fold all threads, or unfold them.
-    fn toggle_fold_all(&mut self) {
-        if !self.can_fold() {
-            return;
-        }
-        self.mailbox.fold_all = !self.mailbox.fold_all;
-        self.mailbox.fold_exceptions.clear();
-        self.rearrange();
-        self.mailbox.status_line = Some(if self.mailbox.fold_all {
-            "Folded all threads.".to_string()
-        } else {
-            "Unfolded all threads.".to_string()
-        });
+        self.set_thread_folded(index, folded);
     }
 
     fn selected_loaded_message(&self) -> Option<&Message> {
@@ -5798,8 +5782,8 @@ impl App {
             KeyCode::Backspace | KeyCode::Delete => self.schedule_delete(),
             KeyCode::Char('/') => self.open_search(),
             KeyCode::Char('t' | 'T') => self.toggle_threads(),
-            KeyCode::Char('v') => self.toggle_fold(),
-            KeyCode::Char('V') => self.toggle_fold_all(),
+            KeyCode::Char(';') => self.fold_selected_thread(false),
+            KeyCode::Char(':') => self.fold_selected_thread(true),
             KeyCode::Esc if self.search.is_some() => {
                 self.close_search();
             }
@@ -8272,8 +8256,29 @@ impl App {
         Ok(())
     }
 
+    /// Which message to open for the selected row.  With a thread folded into
+    /// it, that is the first unread one or, if there is none, the latest.
+    fn index_to_open(&self) -> Option<usize> {
+        let first = self.real_selected_index()?;
+        let rows = self.mailbox.rows.as_ref();
+        let folded = rows
+            .and_then(|rows| rows.get(self.mailbox.selected?))
+            .map_or(&[][..], |row| &row.folded);
+        if folded.is_empty() {
+            return Some(first);
+        }
+        let messages = &self.mailbox.messages;
+        let thread = std::iter::once(first)
+            .chain(folded.iter().copied())
+            .filter(|index| !messages[*index].is_placeholder());
+        let is_unread = |index: &usize| messages[*index].status == MessageStatus::New;
+        // They are in the mailbox in the order they arrived.
+        let latest = thread.clone().max();
+        thread.clone().find(is_unread).or(latest).or(Some(first))
+    }
+
     fn try_open_selected_draft(&mut self) -> Result<bool> {
-        let Some(idx) = self.real_selected_index() else {
+        let Some(idx) = self.index_to_open() else {
             return Ok(false);
         };
 
@@ -9064,14 +9069,15 @@ impl App {
             return Ok(());
         }
 
-        let message = match self.selected_loaded_message() {
-            Some(msg) => msg.clone(),
-            None => {
-                self.mailbox
-                    .status_line
-                    .get_or_insert_with(|| "Message is still loading.".to_string());
-                return Ok(());
-            }
+        let message = self
+            .index_to_open()
+            .and_then(|index| self.mailbox.messages.get(index))
+            .filter(|message| !message.is_placeholder());
+        let Some(message) = message.cloned() else {
+            self.mailbox
+                .status_line
+                .get_or_insert_with(|| "Message is still loading.".to_string());
+            return Ok(());
         };
 
         self.begin_message_load(message, MessageLoadPurpose::View, None);
@@ -15750,8 +15756,12 @@ mod tests {
         let mut app = threaded_app();
         app.mailbox.messages[2].status = MessageStatus::New;
         select_id(&mut app, 4);
-        press(&mut app, KeyCode::Char('v'));
+        press(&mut app, KeyCode::Char(';'));
+        assert_eq!(rows_shown(&app), [2, 5, 1, 3, 4], "not folded yet");
+        press(&mut app, KeyCode::Char(':'));
         assert_eq!(rows_shown(&app), [2, 5, 1]);
+        press(&mut app, KeyCode::Char(':'));
+        assert_eq!(rows_shown(&app), [2, 5, 1], "folded already");
         assert_eq!(app.selected_message_id(), Some(1));
         let row = app.message_row(2, OffsetDateTime::UNIX_EPOCH).unwrap();
         assert_eq!(row.folded, 2);
@@ -15765,10 +15775,10 @@ mod tests {
         assert_eq!(app.scheduled_actions.len(), 1);
         press(&mut app, KeyCode::Char('u'));
 
-        press(&mut app, KeyCode::Char('v'));
+        press(&mut app, KeyCode::Char(';'));
         assert_eq!(rows_shown(&app), [2, 5, 1, 3, 4]);
         select_id(&mut app, 2);
-        press(&mut app, KeyCode::Char('v'));
+        press(&mut app, KeyCode::Char(':'));
         assert_eq!(rows_shown(&app).len(), 5);
         assert_eq!(
             app.mailbox.status_line.as_deref(),
@@ -15777,11 +15787,74 @@ mod tests {
     }
 
     #[test]
+    fn a_folded_thread_opens_at_its_first_unread_message_or_the_latest() {
+        // What `key` opens with the thread of messages 1, 3 and 4 folded.
+        let opened = |unread: &[MessageId], key| {
+            let mut app = threaded_app();
+            for message in &mut app.mailbox.messages {
+                message.status = match unread.contains(&message.id) {
+                    true => MessageStatus::New,
+                    false => MessageStatus::Read,
+                };
+            }
+            select_id(&mut app, 1);
+            press(&mut app, KeyCode::Char(':'));
+            press(&mut app, key);
+            let id = loading_id(&app).unwrap();
+            view(&mut app, id);
+            assert_eq!(rows_shown(&app), [2, 5, 1, 3, 4], "it is unfolded");
+            assert_eq!(app.selected_message_id(), Some(id));
+            id
+        };
+        for key in [KeyCode::Enter, KeyCode::Right] {
+            assert_eq!(opened(&[3, 4], key), 3);
+            assert_eq!(opened(&[4], key), 4);
+            assert_eq!(opened(&[1, 4], key), 1);
+            // With all of them read, it is the latest.
+            assert_eq!(opened(&[], key), 4);
+            // Those of other threads do not matter.
+            assert_eq!(opened(&[2, 5], key), 4);
+        }
+
+        // The latest one is not always at the end of the thread.
+        let mut app = threaded_app();
+        app.mailbox.messages.push(answer(6, &[1]));
+        app.mailbox.messages.push(answer(7, &[1, 3]));
+        for message in &mut app.mailbox.messages {
+            message.status = MessageStatus::Read;
+        }
+        app.rearrange();
+        assert_eq!(rows_shown(&app), [2, 5, 1, 3, 4, 7, 6]);
+        select_id(&mut app, 1);
+        press(&mut app, KeyCode::Char(':'));
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(loading_id(&app), Some(7));
+
+        // Without folding, it is the selected one.
+        let mut app = threaded_app();
+        app.mailbox.messages[2].status = MessageStatus::New;
+        select_id(&mut app, 1);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(loading_id(&app), Some(1));
+
+        // The same goes for getting there from another message.
+        let mut app = threaded_app();
+        app.mailbox.messages[2].status = MessageStatus::New;
+        select_id(&mut app, 1);
+        press(&mut app, KeyCode::Char(':'));
+        view(&mut app, 5);
+        ctrl(&mut app, 'n');
+        assert_eq!(loading_id(&app), Some(3));
+    }
+
+    #[test]
     fn all_threads_are_folded_and_reading_unfolds_one() {
         let mut app = threaded_app();
         app.mailbox.messages.push(answer(6, &[2]));
-        app.rearrange();
-        press(&mut app, KeyCode::Char('V'));
+        app.set_threads(ThreadSettings {
+            folded: true,
+            ..ThreadSettings::default()
+        });
         assert_eq!(rows_shown(&app), [5, 1, 2]);
         view(&mut app, 1);
         assert_eq!(rows_shown(&app), [5, 1, 3, 4, 2]);
@@ -15796,7 +15869,8 @@ mod tests {
         assert_eq!(rows_shown(&app), [5, 2, 1, 3, 4, 7]);
 
         press(&mut app, KeyCode::Char('q'));
-        press(&mut app, KeyCode::Char('V'));
+        select_id(&mut app, 2);
+        press(&mut app, KeyCode::Char(';'));
         assert_eq!(rows_shown(&app).len(), 7);
     }
 
@@ -15845,7 +15919,7 @@ mod tests {
         assert_eq!(rows_shown(&app), [2, 1, 4]);
         let row = app.message_row(2, OffsetDateTime::UNIX_EPOCH).unwrap();
         assert_eq!(row.tree, "└─>");
-        press(&mut app, KeyCode::Char('v'));
+        press(&mut app, KeyCode::Char(':'));
         assert_eq!(rows_shown(&app).len(), 3, "there is no folding here");
 
         // The rest of the thread can be read, though it does not match, and
@@ -15881,7 +15955,7 @@ mod tests {
         ctrl(&mut app, 'd');
         assert_eq!(statuses(&app), [Deleted, Archived, Deleted, Read, Deleted]);
         assert_eq!(app.scheduled_actions.len(), 4);
-        press(&mut app, KeyCode::Char('v'));
+        press(&mut app, KeyCode::Char(':'));
         ctrl(&mut app, 'u');
         assert_eq!(statuses(&app), [Read, Archived, New, Read, Read]);
         assert_eq!(app.scheduled_actions.len(), 1);
