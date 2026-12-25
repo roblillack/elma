@@ -6,13 +6,14 @@
 
 use anyhow::{Context, Result, anyhow};
 use redb::{
-    Database, DatabaseError, ReadableDatabase, ReadableTable, StorageError, TableDefinition,
+    CompactionMode, Database, DatabaseError, ReadableDatabase, ReadableTable, StorageError,
+    TableDefinition,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
     collections::{HashMap, HashSet},
     fs, io,
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 /// The layout of the tables and of what is in them.  Has to change with either,
@@ -22,6 +23,9 @@ const FORMAT: &str = "2";
 
 /// Memory for pages.  Everything is read once and then only written to.
 const MEMORY: usize = 8 * 1024 * 1024;
+
+/// A smaller file is not worth the trouble of making it even smaller.
+const WORTH_COMPACTING: u64 = 4 * 1024 * 1024;
 
 const META: TableDefinition<&str, &str> = TableDefinition::new("meta");
 /// The folders of an IMAP account: `UIDVALIDITY`, and the mod-sequence up to
@@ -45,6 +49,7 @@ pub(crate) struct Folder<T> {
 
 pub(super) struct HeaderStore {
     database: Database,
+    path: PathBuf,
 }
 
 impl HeaderStore {
@@ -54,7 +59,7 @@ impl HeaderStore {
             crate::private_file::create_folder(folder)?;
         }
         let context = || format!("unable to open {}", path.display());
-        match Self::open_as_it_is(path) {
+        match Self::open_compact(path) {
             Ok(store) => return Ok(Some(store)),
             Err(err) if is_in_use(&err) => return Ok(None),
             Err(err) if !is_unreadable(&err) => return Err(err).with_context(context),
@@ -62,11 +67,38 @@ impl HeaderStore {
         }
         // Nothing in it that could not be loaded again.
         fs::remove_file(path).with_context(context)?;
-        match Self::open_as_it_is(path) {
+        match Self::open_compact(path) {
             Ok(store) => Ok(Some(store)),
             Err(err) if is_in_use(&err) => Ok(None),
             Err(err) => Err(err).with_context(context),
         }
+    }
+
+    fn open_compact(path: &Path) -> Result<Self> {
+        let mut store = Self::open_as_it_is(path)?;
+        if store.compact().is_err() {
+            // As when the disk is full.  The file is as good as it was, but the
+            // database does not go on after an error.
+            drop(store);
+            store = Self::open_as_it_is(path)?;
+        }
+        Ok(store)
+    }
+
+    /// Give back what is left from deleted messages, if it is most of the file.
+    /// That does not happen by itself.
+    fn compact(&mut self) -> Result<()> {
+        let size = fs::metadata(&self.path)?.len();
+        if size < WORTH_COMPACTING {
+            return Ok(());
+        }
+        let transaction = self.database.begin_write()?;
+        let stats = transaction.stats()?;
+        transaction.abort()?;
+        if stats.allocated_pages() * (stats.page_size() as u64) < size / 2 {
+            self.database.compact(CompactionMode::default())?;
+        }
+        Ok(())
     }
 
     fn open_as_it_is(path: &Path) -> Result<Self> {
@@ -74,7 +106,10 @@ impl HeaderStore {
             .set_cache_size(MEMORY)
             .set_check_integrity_on_open(true)
             .create(path)?;
-        let store = Self { database };
+        let store = Self {
+            database,
+            path: path.to_path_buf(),
+        };
         let transaction = store.database.begin_write()?;
         {
             let mut meta = transaction.open_table(META)?;
@@ -95,8 +130,20 @@ impl HeaderStore {
         Ok(store)
     }
 
+    /// Delete the file, whose path is returned.  The store is of no use after
+    /// that.
+    ///
+    /// Deleting what is in it instead would need room for a copy of what is
+    /// left, which is not there on a full disk, and would not make it smaller.
+    pub(super) fn delete(&self) -> Result<PathBuf> {
+        if fs::remove_file(&self.path).is_err() {
+            self.clear()?;
+        }
+        Ok(self.path.clone())
+    }
+
     /// Delete everything, now and not at some later point.
-    pub(super) fn clear(&self) -> Result<()> {
+    fn clear(&self) -> Result<()> {
         let transaction = self.database.begin_write()?;
         transaction.open_table(META)?.remove(STATE_KEY)?;
         transaction.open_table(FOLDERS)?.retain(|_, _| false)?;
@@ -450,6 +497,27 @@ mod tests {
         store.clear().unwrap();
         assert_eq!(store.state().unwrap(), None);
         assert_eq!(known(&store), "");
+    }
+
+    #[test]
+    fn a_file_that_is_mostly_empty_shrinks() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("cache.redb");
+        let open = || HeaderStore::open(&path).unwrap().unwrap();
+        let store = open();
+        for (name, count) in [("Large", 2000), ("Small", 10)] {
+            store.begin_folder(name, 1, None).unwrap();
+            let rows: Vec<_> = (1..=count).map(|uid| (uid, "x".repeat(10_000))).collect();
+            store.add_messages(name, 1, &rows).unwrap();
+        }
+        store
+            .retain_folders(&HashSet::from(["Small".to_string()]))
+            .unwrap();
+        drop(store);
+        let store = open();
+        assert_eq!(uids(&store, "Small", 1), Some((1..=10).collect()));
+        let size = fs::metadata(&path).unwrap().len();
+        assert!(size < 10_000_000, "{size}");
     }
 
     #[test]

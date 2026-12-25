@@ -217,7 +217,7 @@ impl AccountCache {
     /// Do not use the cache any more, as the server cannot be relied upon for
     /// `reason`.  Nothing it is responsible for is kept.
     pub(crate) fn distrust(&self, reason: &str) {
-        self.with_headers(HeaderStore::clear);
+        self.with_headers(HeaderStore::delete);
         *lock(&self.headers) = Headers::Closed;
         if let Some(content) = lock(&self.content).take() {
             // What cannot be deleted is not going to be read, either.
@@ -353,7 +353,12 @@ impl AccountCache {
 
     /// Forget everything about the account, to start over.
     pub(crate) fn clear(&self) {
-        self.with_headers(HeaderStore::clear);
+        if let Some(path) = self.with_headers(HeaderStore::delete) {
+            let mut headers = lock(&self.headers);
+            // Lets go of the old file before there is a new one.
+            *headers = Headers::Closed;
+            *headers = Headers::Unopened(path);
+        }
         self.remove_content(&[]);
     }
 
@@ -458,6 +463,30 @@ mod tests {
         assert!(again.folder::<String>("INBOX", 1).is_none());
         assert!(again.content(&["a", "1"]).is_none());
         assert_eq!(again.take_trouble(), None);
+    }
+
+    /// Emptying a database takes room, of all things, and gives none back.
+    #[test]
+    fn what_is_forgotten_takes_up_no_room() {
+        let folder = tempfile::tempdir().unwrap();
+        let account = cache(folder.path()).account("rob", &[]);
+        let path = folder
+            .path()
+            .join(format!("headers/{}.redb", account_name("rob", &[])));
+        let size = || fs::metadata(&path).map_or(0, |metadata| metadata.len());
+        let emails = [("a".to_string(), "x".repeat(20_000_000))];
+        account.add_emails(None, "s1", &emails);
+        assert!(size() > 20_000_000);
+
+        account.clear();
+        assert_eq!(account.state(), None);
+        assert!(size() < 10_000_000, "{}", size());
+        account.add_emails(None, "s2", &[("a".to_string(), "A")]);
+        assert_eq!(account.state().as_deref(), Some("s2"), "it goes on");
+        assert_eq!(account.take_trouble(), None);
+
+        account.distrust("the server lies");
+        assert!(!path.exists());
     }
 
     /// A second Elma does without, and leaves the first one's alone.
