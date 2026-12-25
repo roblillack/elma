@@ -75,6 +75,15 @@ impl ContentStore {
     }
 
     pub(super) fn put(&self, parts: &[&str], content: &[u8]) -> io::Result<()> {
+        self.put_by(parts, content, Self::write)
+    }
+
+    fn put_by(
+        &self,
+        parts: &[&str],
+        content: &[u8],
+        write: impl Fn(&Self, &Path, &[&[u8]]) -> io::Result<()>,
+    ) -> io::Result<()> {
         let size = (CHECKSUM + content.len()) as u64;
         // Everything else would have to go for it.
         if self.limit.is_some_and(|limit| size > limit) {
@@ -85,11 +94,16 @@ impl ContentStore {
         let mut used = self.lock();
         let replaced = fs::metadata(&path).map_or(0, |metadata| metadata.len());
         let mut attempts = 1;
+        let mut has_made_room = false;
         loop {
-            match self.write(&path, &[&checksum, content]) {
+            match write(self, &path, &[&checksum, content]) {
                 // Another Elma has removed the folder, as it was still empty.
                 Err(err) if err.kind() == io::ErrorKind::NotFound && attempts < MAX_ATTEMPTS => {
                     attempts += 1;
+                }
+                Err(err) if is_disk_full(&err) && !has_made_room => {
+                    *used = Some(self.free(2 * size));
+                    has_made_room = true;
                 }
                 result => break result?,
             }
@@ -145,11 +159,11 @@ impl ContentStore {
         }
     }
 
-    /// Delete what was not read for the longest time, but not the file `new` of
-    /// the given size.  Returns what is left.
+    /// Delete enough to get below `limit`, but not the file `new` of the given
+    /// size.  Returns what is left.
     fn shrink(&self, limit: u64, new: Option<(&Path, u64)>) -> u64 {
-        let mut files = files(&self.folder);
-        let mut total: u64 = files.iter().map(|file| file.size).sum();
+        let files = files(&self.folder);
+        let total: u64 = files.iter().map(|file| file.size).sum();
         if total <= limit {
             return total;
         }
@@ -159,12 +173,27 @@ impl ContentStore {
         if new.is_some_and(|(_, size)| size > target) {
             target = limit;
         }
+        self.evict(files, target, new.map(|(path, _)| path))
+    }
+
+    /// Delete at least `size` bytes, as far as there are that many.  Returns
+    /// what is left.
+    fn free(&self, size: u64) -> u64 {
+        let files = files(&self.folder);
+        let total: u64 = files.iter().map(|file| file.size).sum();
+        self.evict(files, total.saturating_sub(size.max(total / 10)), None)
+    }
+
+    /// Delete what was not read for the longest time, until no more than
+    /// `target` bytes of `files` are left, but not `new`.  Returns how many are.
+    fn evict(&self, mut files: Vec<StoredFile>, target: u64, new: Option<&Path>) -> u64 {
+        let mut total: u64 = files.iter().map(|file| file.size).sum();
         files.sort_by_key(|file| file.read);
         for file in files {
             if total <= target {
                 break;
             }
-            if new.is_some_and(|(path, _)| path == file.path) {
+            if new == Some(file.path.as_path()) {
                 continue;
             }
             if fs::remove_file(&file.path).is_ok() {
@@ -237,6 +266,13 @@ impl ContentStore {
             }
         }
     }
+}
+
+fn is_disk_full(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+    )
 }
 
 fn checksum(parts: &[&str], content: &[u8]) -> [u8; CHECKSUM] {
@@ -426,6 +462,40 @@ mod tests {
         assert!(new.exists());
         assert!(!left_behind.exists());
         assert!(store.get(&["a", "1"]).unwrap().is_some());
+    }
+
+    /// It may well be the messages that have filled it up.
+    #[test]
+    fn a_full_disk_costs_the_oldest_messages() {
+        for limit in [None, Some(1_000_000)] {
+            let (_folder, store) = store(limit);
+            for name in 1..=9 {
+                let parts = ["a", &name.to_string()];
+                store.put(&parts, &[b'x'; 100]).unwrap();
+                let path = store.path(&parts);
+                let file = fs::File::options().write(true).open(path).unwrap();
+                let written = SystemTime::now() - Duration::from_secs(1000 - name);
+                file.set_modified(written).unwrap();
+            }
+            let count = || files(&store.folder).len();
+            let write = |store: &ContentStore, path: &Path, parts: &[&[u8]]| match count() {
+                ..=7 => store.write(path, parts),
+                _ => Err(io::ErrorKind::StorageFull.into()),
+            };
+            store.put_by(&["a", "new"], &[b'x'; 100], write).unwrap();
+            assert!(store.get(&["a", "new"]).unwrap().is_some());
+            assert!(store.get(&["a", "1"]).unwrap().is_none());
+            assert!(store.get(&["a", "9"]).unwrap().is_some());
+            assert!(count() >= 5, "no more than it takes");
+
+            // There is no end to deleting if that does not help.
+            let write = |_: &ContentStore, _: &Path, _: &[&[u8]]| {
+                Err(io::Error::from(io::ErrorKind::StorageFull))
+            };
+            let result = store.put_by(&["a", "newer"], &[b'x'; 100], write);
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::StorageFull);
+            assert!(store.get(&["a", "9"]).unwrap().is_some());
+        }
     }
 
     /// Counting takes a look at every single file.
