@@ -36,7 +36,7 @@ use std::{
 };
 use tokio::runtime::{Handle, RuntimeFlavor};
 
-pub(crate) use headers::Folder;
+pub(crate) use headers::{Folder, Position};
 
 /// How much of the messages themselves to keep.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -299,21 +299,21 @@ impl AccountCache {
 
     /// Start over with the folder `name`: nothing is known of it but where it
     /// is at.
-    pub(crate) fn begin_folder(&self, name: &str, uid_validity: u32, mod_seq: Option<u64>) {
-        self.with_headers(|store| store.begin_folder(name, uid_validity, mod_seq));
+    pub(crate) fn begin_folder(&self, name: &str, uid_validity: u32, position: &Position) {
+        self.with_headers(|store| store.begin_folder(name, uid_validity, position));
     }
 
-    /// Bring the folder `name` up to `mod_seq`: without the messages `gone`,
+    /// Bring the folder `name` up to `position`: without the messages `gone`,
     /// and with those in `changed` as they are now.
     pub(crate) fn update_folder<T: Serialize>(
         &self,
         name: &str,
         uid_validity: u32,
-        mod_seq: Option<u64>,
+        position: &Position,
         gone: &[u32],
         changed: &[(u32, T)],
     ) {
-        self.with_headers(|store| store.update_folder(name, uid_validity, mod_seq, gone, changed));
+        self.with_headers(|store| store.update_folder(name, uid_validity, position, gone, changed));
     }
 
     /// Add messages to the folder `name`, if it is still the one with
@@ -475,7 +475,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let caches = cache(folder.path());
         let account = caches.account("rob", &[]);
-        account.begin_folder("INBOX", 1, Some(5));
+        account.begin_folder("INBOX", 1, &Position::default());
         account.add_messages("INBOX", 1, &[(1, "one")]);
         account.add_content(&["a", "1"], b"one");
         assert_eq!(account.content(&["a", "1"]).unwrap(), b"one");
@@ -528,7 +528,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let open = || cache(folder.path()).account("rob", &[]);
         let account = open();
-        account.begin_folder("INBOX", 1, None);
+        account.begin_folder("INBOX", 1, &Position::default());
         account.with_headers(|store| store.add_nonsense("INBOX", 5));
         assert_eq!(account.folder::<String>("INBOX", 1), None);
         assert!(account.take_trouble().is_some());
@@ -537,7 +537,7 @@ mod tests {
 
         let account = open();
         assert_eq!(account.folder::<String>("INBOX", 1), None);
-        account.begin_folder("INBOX", 1, None);
+        account.begin_folder("INBOX", 1, &Position::default());
         assert!(account.folder::<String>("INBOX", 1).is_some());
         assert_eq!(account.take_trouble(), None);
     }
@@ -548,7 +548,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let caches = cache(folder.path());
         let first = caches.account("rob", &[]);
-        first.begin_folder("INBOX", 1, None);
+        first.begin_folder("INBOX", 1, &Position::default());
         let second = caches.account("rob", &[]);
         assert!(!second.keeps_headers());
         assert_eq!(second.take_trouble(), None, "which is nothing to report");
@@ -561,7 +561,7 @@ mod tests {
     fn what_is_not_to_be_kept_any_more_is_deleted() {
         let folder = tempfile::tempdir().unwrap();
         let account = cache(folder.path()).account("rob", &[]);
-        account.begin_folder("INBOX", 1, None);
+        account.begin_folder("INBOX", 1, &Position::default());
         account.add_content(&["1"], b"one");
         drop(account);
         assert!(folder.path().join("content").exists());
@@ -632,7 +632,7 @@ mod tests {
     fn what_another_one_keeps_is_not_deleted() {
         let folder = tempfile::tempdir().unwrap();
         let first = cache(folder.path()).account("rob", &[]);
-        first.begin_folder("INBOX", 1, None);
+        first.begin_folder("INBOX", 1, &Position::default());
         first.add_content(&["1"], b"one");
         let without = || Cache::new(folder.path().to_path_buf(), false, ContentLimit::Nothing);
 

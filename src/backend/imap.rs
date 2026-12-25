@@ -15,7 +15,7 @@ use crate::{
         mime::{build_compose_message, build_message_content, message_ids},
         retry_backoff,
     },
-    cache::{AccountCache, Cache, digest},
+    cache::{AccountCache, Cache, Position, digest},
     model::{
         Action, ActionType, Folder, MailboxKind, Message, MessageContent, MessageId, MessageStatus,
         ThreadIds,
@@ -794,10 +794,8 @@ struct Features {
     /// Folders are marked with what they are for (RFC 6154).
     special_use: bool,
     /// The server can tell which flags have changed since the last time
-    /// (RFC 7162).
-    ///
-    /// Not used with Gmail: whether that goes for labels as well is nowhere to
-    /// be found.
+    /// (RFC 7162).  Gmail does so for labels as well, but does not say that it
+    /// does.  See [`ImapInner::catch_up`].
     mod_seq: bool,
 }
 
@@ -808,7 +806,7 @@ impl Features {
         idle: true,
         uid_expunge: true,
         special_use: true,
-        mod_seq: false,
+        mod_seq: true,
     };
 }
 
@@ -895,6 +893,9 @@ struct ImapInner {
     lookup: AsyncMutex<Option<LookupSession>>,
     state: AsyncMutex<SharedState>,
     labels: AsyncMutex<SpecialMailboxes>,
+    /// Stands for the names of all of Gmail's labels.  Renaming one changes what
+    /// is known of every message that has it.
+    label_names: Mutex<String>,
     /// Every folder the account offers, from the same `LIST` that finds the
     /// special ones.  See [`MailBackend::list_folders`].
     folders: AsyncMutex<Vec<MailboxKind>>,
@@ -955,13 +956,17 @@ struct SharedState {
     /// The flags of the messages below this sequence number may have changed
     /// while there was no connection.
     refresh_below: Option<u32>,
-    /// The mod-sequence that all flags in here are at least as new as.
-    mod_seq: Option<u64>,
+    /// Where the list is at once those have been refreshed.
+    refreshed_to: Option<Position>,
+    /// What all flags and labels in here are at least as new as.
+    position: Position,
     /// The name of the mailbox, if it may be cached.
     cached_as: Option<String>,
     /// Messages from the cache by UID, which the server has not confirmed yet.
     /// They are not shown before it has.
     unconfirmed: HashMap<u32, CachedMessage>,
+    /// Where the cache is at once the server has confirmed all of them.
+    confirmed_to: Option<Position>,
     /// Every UID in the mailbox by sequence number, for as long as there is
     /// anything unconfirmed.
     uids: Vec<u32>,
@@ -1061,7 +1066,7 @@ impl Flags {
 
 /// A message as it is kept in the cache.
 ///
-/// Everything but the flags is what RFC 3501 says never changes for a UID.
+/// Everything but the flags and labels is what RFC 3501 says never changes for a UID.
 /// `size` and `arrived` are there to notice if it does.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct CachedMessage {
@@ -1074,6 +1079,9 @@ struct CachedMessage {
     thread: ThreadIds,
     arrived: Option<i64>,
     flags: Flags,
+    /// Only Gmail has any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    labels: Vec<String>,
 }
 
 impl CachedMessage {
@@ -1096,7 +1104,28 @@ impl CachedMessage {
                 important: message.important,
                 draft: message.draft,
             },
+            labels: message.labels.clone(),
         }
+    }
+
+    /// Take over the flags and labels in `summary`.  Returns whether that makes
+    /// any difference.
+    fn update(&mut self, summary: &Summary, gmail: bool) -> bool {
+        let mut is_changed = false;
+        if let Some(labels) = &summary.labels
+            && !is_same_set(&self.labels, labels)
+        {
+            self.labels.clone_from(labels);
+            is_changed = true;
+        }
+        let mut flags = summary.flags.unwrap_or(self.flags);
+        if gmail {
+            // It is a label there, and never a flag.
+            flags.important = has_important_label(&self.labels);
+        }
+        is_changed |= self.flags != flags;
+        self.flags = flags;
+        is_changed
     }
 
     fn into_stored(self, mailbox: MailboxKind, uid: u32, seq: u32) -> StoredMessage {
@@ -1119,7 +1148,7 @@ impl CachedMessage {
                 } else {
                     MessageStatus::New
                 },
-                labels: Vec::new(),
+                labels: self.labels,
                 uid,
                 seq,
                 has_attachments: self.has_attachments,
@@ -1362,6 +1391,7 @@ impl ImapBackend {
                 lookup: AsyncMutex::new(None),
                 state: AsyncMutex::new(SharedState::default()),
                 labels: AsyncMutex::new(labels),
+                label_names: Mutex::new(String::new()),
                 folders: AsyncMutex::new(Vec::new()),
                 current_mailbox: AsyncMutex::new(MailboxKind::Inbox),
                 events: Mutex::new(None),
@@ -1662,7 +1692,7 @@ impl ImapInner {
         let loaded = async {
             let raw = fetch_source(session, uid, size).await?;
 
-            let label_exists = self
+            let (label_exists, _) = self
                 .fetch_labels(session, &format!("UID FETCH {uid}"))
                 .await?;
             self.drain_exists(session, label_exists).await?;
@@ -1889,7 +1919,7 @@ impl ImapInner {
                     state.insert_ahead(stored);
                 }
             }
-            let label_exists = self.fetch_labels(session, &command).await?;
+            let (label_exists, _) = self.fetch_labels(session, &command).await?;
             self.drain_exists(session, max_exists(exists, label_exists))
                 .await?;
             Ok(ids)
@@ -2015,22 +2045,30 @@ impl ImapInner {
             return Err(anyhow!("the server lists no messages in {open}"));
         }
 
+        let now = self.position_of(selected);
         let (reconciled, recent, since) = {
             let mut state = self.state.lock().await;
             let reconciled = state.reconcile(&uids, selected);
+            if reconciled.starts_over {
+                state.position = now.clone();
+            }
             if reconciled.starts_over
                 && let Some(cache) = &self.cache
                 && let (Some(name), Some(uid_validity)) = (&state.cached_as, state.uid_validity)
             {
                 cache.remove_content(&[&digest(name)]);
-                cache.begin_folder(name, uid_validity, selected.highest_mod_seq);
+                cache.begin_folder(name, uid_validity, &now);
             }
             let end = state.expected_exists();
             let known = state.messages.len() as u32;
             let start = end + 1 - known.min(INITIAL_FETCH_LIMIT).min(end);
             let oldest = state.loaded(..).next();
             let recent = oldest.map(|oldest| (oldest, start, end));
-            (reconciled, recent, state.mod_seq)
+            let position = &state.position;
+            let since = position
+                .mod_seq
+                .filter(|_| position.label_names == now.label_names);
+            (reconciled, recent, since)
         };
         log_backend_event(
             "BACKEND",
@@ -2052,7 +2090,8 @@ impl ImapInner {
             if let Some(since) = since
                 && !is_complete
             {
-                let command = format!("FETCH 1:{end} (UID FLAGS) (CHANGEDSINCE {since})");
+                let labels = self.labels_item();
+                let command = format!("FETCH 1:{end} (UID FLAGS{labels}) (CHANGEDSINCE {since})");
                 let refreshed = self.run_for_outcome(session, &command).await;
                 let refreshed = refreshed.and_then(|(_, outcome)| outcome);
                 is_complete = refreshed.is_ok();
@@ -2065,14 +2104,35 @@ impl ImapInner {
             }
             let refreshed = self.refresh_flags(session, start, end).await;
             let refreshed = refreshed.and_then(|(_, outcome)| outcome);
-            is_complete &= refreshed.is_ok();
-            tolerate("refreshing flags", refreshed)?;
-            if is_complete {
-                self.state.lock().await.mod_seq = selected.highest_mod_seq;
+            if refreshed.is_ok() {
+                let mut state = self.state.lock().await;
+                if is_complete {
+                    state.position = now;
+                } else {
+                    state.refreshed_to = Some(now);
+                }
             }
+            tolerate("refreshing flags", refreshed)?;
         }
 
         Ok(Some((uids, reconciled)))
+    }
+
+    /// Where the mailbox `selected` is at.
+    fn position_of(&self, selected: &SelectedMailbox) -> Position {
+        Position {
+            mod_seq: selected.highest_mod_seq,
+            label_names: self.label_names.lock().unwrap().clone(),
+        }
+    }
+
+    /// What to add to a `FETCH` for flags to get the labels as well.
+    fn labels_item(&self) -> &'static str {
+        if self.features().gmail {
+            " X-GM-LABELS"
+        } else {
+            ""
+        }
     }
 
     /// What the server can do, as far as it has said so.
@@ -2387,6 +2447,16 @@ impl ImapInner {
         self.state.lock().await.refresh_below = Some(start);
         let refreshed = async {
             let (exists, outcome) = self.refresh_flags(session, start, end).await?;
+            {
+                let mut state = self.state.lock().await;
+                if outcome.is_err() {
+                    state.refreshed_to = None;
+                } else if state.next_refresh_range().is_none()
+                    && let Some(position) = state.refreshed_to.take()
+                {
+                    state.position = position;
+                }
+            }
             tolerate("refreshing flags", outcome)?;
             self.drain_exists(session, exists).await
         }
@@ -2401,11 +2471,7 @@ impl ImapInner {
         start: u32,
         end: u32,
     ) -> Result<(Option<u32>, Result<()>)> {
-        let labels = if self.features().gmail {
-            " X-GM-LABELS"
-        } else {
-            ""
-        };
+        let labels = self.labels_item();
         let range = sequence_range(start, end);
         let command = format!("FETCH {range} (UID FLAGS{labels})");
         self.run_for_outcome(session, &command).await
@@ -2523,16 +2589,44 @@ impl ImapInner {
             }
             // Labels are optional; a dead connection is not.
             let command = format!("FETCH {}", sequence_range(start, end));
-            match self.fetch_labels(session, &command).await {
-                Ok(exists) => highest_exists = max_exists(highest_exists, exists),
-                Err(err) => tolerate("fetching labels", Err(err))?,
+            let labelled = self.fetch_labels(session, &command).await;
+            let labelled = labelled.and_then(|(exists, outcome)| {
+                highest_exists = max_exists(highest_exists, exists);
+                outcome
+            });
+            if labelled.is_ok() {
+                self.remember(&fetched).await;
+            } else {
+                // Nobody would ask for the labels again.  What there is in the
+                // cache instead may be another message.
+                self.state.lock().await.confirmed_to = None;
             }
-            self.remember(&fetched).await;
+            tolerate("fetching labels", labelled)?;
             loaded.extend(fetched);
         }
         // Asked for once.  What did not come now would not the next time.
         self.state.lock().await.backfill_below = Some(start);
+        self.finish_confirming().await;
         Ok((loaded, highest_exists))
+    }
+
+    /// If the server has confirmed everything there is in the cache, only what
+    /// changes from then on is of interest the next time.
+    async fn finish_confirming(&self) {
+        let mut state = self.state.lock().await;
+        let mut uids = state.uids.iter();
+        if uids.any(|uid| state.unconfirmed.contains_key(uid)) {
+            return;
+        }
+        let Some(position) = state.confirmed_to.take() else {
+            return;
+        };
+        state.position = position.clone();
+        if let Some(cache) = &self.cache
+            && let (Some(name), Some(uid_validity)) = (&state.cached_as, state.uid_validity)
+        {
+            cache.update_folder::<CachedMessage>(name, uid_validity, &position, &[], &[]);
+        }
     }
 
     /// Ask the server for everything that may have changed about the messages
@@ -2543,41 +2637,44 @@ impl ImapInner {
         start: u32,
         end: u32,
     ) -> Result<(Vec<MessageId>, Option<u32>)> {
-        let labels = if self.features().gmail {
-            " X-GM-LABELS"
-        } else {
-            ""
-        };
+        let labels = self.labels_item();
         let range = sequence_range(start, end);
         let command = format!("FETCH {range} (UID FLAGS INTERNALDATE RFC822.SIZE{labels})");
         let (summaries, exists) = self.fetch_summaries(session, &command, None).await?;
 
+        let gmail = self.features().gmail;
         let mailbox = *self.current_mailbox.lock().await;
         let mut state = self.state.lock().await;
         // All of them before any is put on the list: one that is not what it
         // was speaks against the others as well.
         let mut same = Vec::with_capacity(summaries.len());
+        let mut changed = Vec::new();
         for summary in summaries {
-            let (Some(uid), Some(flags)) = (summary.uid, summary.flags) else {
+            let (Some(uid), Some(_)) = (summary.uid, summary.flags) else {
                 continue;
             };
             let Some(mut message) = state.unconfirmed.remove(&uid) else {
                 continue;
             };
             if message.is_same(&summary)? {
-                message.flags = flags;
+                let is_changed = message.update(&summary, gmail);
                 let stored = message.into_stored(mailbox, uid, summary.seq);
-                same.push((stored, summary.labels));
+                if is_changed {
+                    changed.push(stored.message.id);
+                }
+                same.push(stored);
             }
         }
         let mut confirmed = Vec::with_capacity(same.len());
-        for (stored, labels) in same {
-            let uid = stored.uid;
+        for stored in same {
             confirmed.push(stored.message.id);
             state.insert(stored);
-            if let Some(labels) = labels {
-                state.update_labels(uid, labels);
-            }
+        }
+        // Otherwise, all of this is asked for again the next time anyway.
+        let is_worth_it = state.confirmed_to.is_some() && !changed.is_empty();
+        drop(state);
+        if is_worth_it {
+            self.remember(&changed).await;
         }
         Ok((confirmed, exists))
     }
@@ -2730,7 +2827,8 @@ impl ImapInner {
     ///
     /// * Which messages there are, the server is asked every time.
     /// * Their flags are asked for as well: all of them, or if the server keeps
-    ///   track of when they change, those that are newer than the cache.
+    ///   track of when they change, those that are newer than the cache.  The
+    ///   same goes for Gmail's labels.
     /// * Nothing is shown before its flags are known.
     ///
     /// And because servers have bugs, and are restored from backups, the
@@ -2746,7 +2844,7 @@ impl ImapInner {
     ) -> Result<(SharedState, Option<u32>)> {
         let mut state = SharedState {
             uid_validity: selected.uid_validity,
-            mod_seq: selected.highest_mod_seq,
+            position: self.position_of(selected),
             ..SharedState::default()
         };
         state.start_at(selected.exists);
@@ -2807,22 +2905,22 @@ impl ImapInner {
         let version = uid_validity.to_string();
         cache.retain_content(&[&folder], |other| other == version && selected.exists > 0);
 
-        let now = selected.highest_mod_seq;
+        let now = self.position_of(selected);
         let known = cache.folder::<CachedMessage>(name, uid_validity);
         let Some(mut known) = known.filter(|known| !known.messages.is_empty()) else {
-            cache.begin_folder(name, uid_validity, now);
+            cache.begin_folder(name, uid_validity, &now);
             return Ok(None);
         };
 
         let newest = known.messages.keys().max().copied().unwrap_or(0);
-        let is_restored = selected.is_restored(newest, known.mod_seq);
+        let is_restored = selected.is_restored(newest, known.position.mod_seq);
         // The flags are of no particular time if there was no telling it.
-        let is_undated = known.mod_seq.is_none() && now.is_some();
+        let is_undated = known.position.mod_seq.is_none() && now.mod_seq.is_some();
         if is_restored || is_undated {
             if is_restored {
                 cache.remove_content(&[&folder]);
             }
-            cache.begin_folder(name, uid_validity, now);
+            cache.begin_folder(name, uid_validity, &now);
             return Ok(None);
         }
 
@@ -2853,35 +2951,45 @@ impl ImapInner {
             ..SharedState::default()
         };
 
-        if let (Some(then), Some(now)) = (known.mod_seq, now)
-            && let Some(changed) = self
-                .catch_up(session, &mut known.messages, listing, then, now)
-                .await?
-        {
-            cache.update_folder(name, uid_validity, Some(now), &gone, &changed);
-            state.start_at(listing.uids.len() as u32);
-            for (seq, uid) in (1..).zip(&listing.uids) {
-                if let Some(message) = known.messages.remove(uid) {
-                    state.insert(message.into_stored(mailbox, *uid, seq));
-                }
+        let mut changed = Vec::new();
+        if let (Some(then), Some(until)) = (known.position.mod_seq, now.mod_seq) {
+            let mut is_complete = false;
+            // Whether a message has changed if one of its labels is renamed,
+            // Gmail does not say.
+            if known.position.label_names == now.label_names {
+                (changed, is_complete) = self
+                    .catch_up(session, &mut known.messages, listing, then, until)
+                    .await?;
             }
-            state.mod_seq = Some(now);
-            return Ok(Some(state));
+            if is_complete {
+                cache.update_folder(name, uid_validity, &now, &gone, &changed);
+                state.start_at(listing.uids.len() as u32);
+                for (seq, uid) in (1..).zip(&listing.uids) {
+                    if let Some(message) = known.messages.remove(uid) {
+                        state.insert(message.into_stored(mailbox, *uid, seq));
+                    }
+                }
+                state.position = now;
+                return Ok(Some(state));
+            }
+            state.confirmed_to = Some(now);
         }
 
-        cache.update_folder::<CachedMessage>(name, uid_validity, known.mod_seq, &gone, &[]);
+        cache.update_folder(name, uid_validity, &known.position, &gone, &changed);
         state.start_at(listing.uids.len() as u32);
         state.unconfirmed = known.messages;
         state.uids = listing.uids.clone();
         Ok(Some(state))
     }
 
-    /// Bring the flags of `messages` from the mod-sequence `then` to `now`,
-    /// where the mailbox was when it was opened.  Returns the messages that have
-    /// changed, or `None` if the server cannot do that after all.
+    /// Bring the flags and labels of `messages` from the mod-sequence `then` to
+    /// `now`, where the mailbox was when it was opened.  Returns the messages
+    /// that have changed, and whether those are all.
     ///
-    /// The newest of them are asked for in any case.  If one has changed without the server having said so, there is no relying on it for
-    /// the others.
+    /// The newest of them are asked for in any case.  If one has changed without
+    /// the server having said so, there is no relying on it for the others.
+    /// Gmail gets away with that, as it has not promised anything about labels:
+    /// it is asked for everything then.
     async fn catch_up(
         &self,
         session: &mut AsyncSession,
@@ -2889,18 +2997,20 @@ impl ImapInner {
         listing: &mut Listing,
         then: u64,
         now: u64,
-    ) -> Result<Option<Vec<(u32, CachedMessage)>>> {
+    ) -> Result<(Vec<(u32, CachedMessage)>, bool)> {
+        let gmail = self.features().gmail;
+        let labels = self.labels_item();
         let mut changed = HashSet::new();
+        let mut is_complete = true;
         let end = listing.uids.len();
         if now > then && end > 0 {
-            let command = format!("FETCH 1:{end} (UID FLAGS) (CHANGEDSINCE {then})");
+            let command = format!("FETCH 1:{end} (UID FLAGS{labels}) (CHANGEDSINCE {then})");
             let fetched = self.fetch_summaries(session, &command, Some(&mut *listing));
             for summary in fetched.await?.0 {
-                if let (Some(uid), Some(flags)) = (summary.uid, summary.flags)
+                if let Some(uid) = summary.uid
                     && let Some(message) = messages.get_mut(&uid)
-                    && message.flags != flags
+                    && message.update(&summary, gmail)
                 {
-                    message.flags = flags;
                     changed.insert(uid);
                 }
             }
@@ -2913,10 +3023,10 @@ impl ImapInner {
             .collect();
         let newest = known.len().saturating_sub(INITIAL_FETCH_LIMIT as usize);
         if known.is_empty() {
-            return Ok(Some(Vec::new()));
+            return Ok((Vec::new(), true));
         }
         let ranges = sequence_ranges(&known[newest..]);
-        let command = format!("FETCH {ranges} (UID FLAGS INTERNALDATE RFC822.SIZE MODSEQ)");
+        let command = format!("FETCH {ranges} (UID FLAGS{labels} INTERNALDATE RFC822.SIZE MODSEQ)");
         let fetched = self.fetch_summaries(session, &command, Some(listing));
         for summary in fetched.await?.0 {
             let Some(uid) = summary.uid else {
@@ -2926,34 +3036,36 @@ impl ImapInner {
                 continue;
             };
             // News of a message that was not asked about.
-            if summary.size.is_none()
-                && let Some(flags) = summary.flags
-            {
-                message.flags = flags;
+            if summary.size.is_none() && summary.flags.is_some() {
+                message.update(&summary, gmail);
                 changed.insert(uid);
                 continue;
             }
-            let (Some(flags), Some(mod_seq)) = (summary.flags, summary.mod_seq) else {
-                return Ok(None);
+            let (Some(_), Some(mod_seq)) = (summary.flags, summary.mod_seq) else {
+                is_complete = false;
+                continue;
             };
             if !message.is_same(&summary)? {
                 messages.remove(&uid);
                 continue;
             }
-            if message.flags != flags {
-                if mod_seq <= now {
+            if message.update(&summary, gmail) {
+                changed.insert(uid);
+                if mod_seq > now {
+                    continue;
+                }
+                if !gmail {
                     return Err(Unreliable("does not report all changes of flags").into());
                 }
-                message.flags = flags;
-                changed.insert(uid);
+                log_backend_event("BACKEND", &format!("no word of a change to UID {uid}"));
+                is_complete = false;
             }
         }
-        Ok(Some(
-            changed
-                .into_iter()
-                .filter_map(|uid| Some((uid, messages.get(&uid)?.clone())))
-                .collect(),
-        ))
+        let changed = changed
+            .into_iter()
+            .filter_map(|uid| Some((uid, messages.get(&uid)?.clone())))
+            .collect();
+        Ok((changed, is_complete))
     }
 
     /// Go on without the cache because of `err`, unless that is about the
@@ -2974,6 +3086,7 @@ impl ImapInner {
         let mut state = self.state.lock().await;
         state.cached_as = None;
         state.unconfirmed.clear();
+        state.confirmed_to = None;
         state.uids.clear();
         Ok(())
     }
@@ -3422,6 +3535,11 @@ impl ImapInner {
             .filter_map(|entry| folder_for_listing(&entry.name, &entry.attributes, &labels))
             .collect();
         *self.labels.lock().await = labels;
+        if features.gmail {
+            let mut names: Vec<&str> = listed.iter().map(|entry| entry.name.as_str()).collect();
+            names.sort_unstable();
+            *self.label_names.lock().unwrap() = digest(&names.join("\n"));
+        }
 
         if let Some(cache) = &self.cache {
             let mut names: HashSet<String> = listed.into_iter().map(|entry| entry.name).collect();
@@ -3434,11 +3552,17 @@ impl ImapInner {
 
     /// Fetch the labels of the messages that `command`, a `FETCH` without its
     /// query, is about.  Without Gmail there are none.
-    async fn fetch_labels(&self, session: &mut AsyncSession, command: &str) -> Result<Option<u32>> {
+    ///
+    /// Returns what [`Self::run_for_outcome`] does.
+    async fn fetch_labels(
+        &self,
+        session: &mut AsyncSession,
+        command: &str,
+    ) -> Result<(Option<u32>, Result<()>)> {
         if !self.features().gmail {
-            return Ok(None);
+            return Ok((None, Ok(())));
         }
-        self.run_reading_updates(session, &format!("{command} (UID X-GM-LABELS)"))
+        self.run_for_outcome(session, &format!("{command} (UID X-GM-LABELS)"))
             .await
     }
 
@@ -4022,7 +4146,7 @@ impl ImapInner {
             .join(",");
         let command = format!("UID FETCH {uid_set}");
         let refreshed = async {
-            let label_exists = self.fetch_labels(session, &command).await?;
+            let (label_exists, _) = self.fetch_labels(session, &command).await?;
             self.drain_exists(session, label_exists).await
         }
         .await;
@@ -4096,7 +4220,7 @@ impl ImapInner {
             return Ok(fetch_exists);
         };
 
-        let label_exists = self
+        let (label_exists, _) = self
             .fetch_labels(session, &format!("FETCH {range}"))
             .await?;
         Ok(max_exists(fetch_exists, label_exists))
@@ -4152,6 +4276,8 @@ impl ImapInner {
         }
 
         let ids: Vec<MessageId> = to_emit.iter().map(|message| message.id).collect();
+        // Without their labels so far.  They are newer than all the cache is
+        // known to be up to date with, so those are asked for the next time.
         self.remember(&ids).await;
         for message in to_emit {
             self.emit_event(BackendEvent::NewMessage(message));
@@ -4663,13 +4789,14 @@ impl SharedState {
         let uid_validity = selected.uid_validity;
         let newest = self.uid_to_id.keys().chain(self.unconfirmed.keys()).max();
         let reset = matches!((self.uid_validity, uid_validity), (Some(old), Some(new)) if old != new)
-            || selected.is_restored(newest.copied().unwrap_or(0), self.mod_seq);
+            || selected.is_restored(newest.copied().unwrap_or(0), self.position.mod_seq);
         self.uid_validity = uid_validity.or(self.uid_validity);
         self.backfill_below = None;
         self.refresh_below = None;
+        self.refreshed_to = None;
         if reset {
-            self.mod_seq = selected.highest_mod_seq;
             self.unconfirmed.clear();
+            self.confirmed_to = None;
         }
         self.uids = if self.unconfirmed.is_empty() {
             Vec::new()
@@ -4849,6 +4976,13 @@ fn gmail_labels(attrs: &[AttributeValue<'_>]) -> Option<Vec<String>> {
         }
         _ => None,
     })
+}
+
+/// Whether both are the same labels, in whatever order.
+fn is_same_set(some: &[String], others: &[String]) -> bool {
+    some == others
+        || some.len() == others.len()
+            && some.iter().collect::<HashSet<_>>() == others.iter().collect::<HashSet<_>>()
 }
 
 fn has_important_label(labels: &[String]) -> bool {
@@ -5912,6 +6046,8 @@ mod fake_server {
         /// of the last change to each message.
         pub(super) highest_mod_seq: Option<u64>,
         pub(super) mod_seqs: HashMap<u32, u64>,
+        /// The labels of the messages that have any, the way Gmail puts them.
+        pub(super) labels: HashMap<u32, &'static str>,
         /// Commands that begin like this are refused.
         pub(super) refuse: Option<&'static str>,
         /// Messages to remove while their UIDs are being listed.
@@ -5952,6 +6088,13 @@ mod fake_server {
                 *highest += 1;
                 self.mod_seqs.insert(uid, *highest);
             }
+        }
+
+        /// Give `uid` other labels, and take note of that.
+        pub(super) fn label(&mut self, uid: u32, labels: &'static str) {
+            self.labels.insert(uid, labels);
+            let is_read = self.seen.contains(&uid);
+            self.mark(uid, is_read);
         }
 
         /// What was fetched since the last time this was asked: the UIDs that
@@ -6341,7 +6484,8 @@ mod fake_server {
                         items.push_str(if seen { " FLAGS (\\Seen)" } else { " FLAGS ()" });
                     }
                     if query.contains("X-GM-LABELS") {
-                        items.push_str(" X-GM-LABELS ()");
+                        let labels = account.labels.get(&uid).unwrap_or(&"");
+                        items.push_str(&format!(" X-GM-LABELS ({labels})"));
                     }
                     if query.contains("ENVELOPE") {
                         items.push_str(&format!(
@@ -6375,7 +6519,10 @@ mod fake_server {
 
 #[cfg(test)]
 mod tests {
-    use super::{fake_server::FakeServer, *};
+    use super::{
+        fake_server::{Account, FakeServer},
+        *,
+    };
     use crate::cache::ContentLimit;
     use imap_proto::{ContentDisposition, ContentEncoding, ContentType};
     use mailparse::MailHeaderMap;
@@ -8086,7 +8233,11 @@ mod tests {
     ) {
         let cache = Cache::new(folder.to_path_buf(), true, ContentLimit::Nothing);
         let account = cache.account("rob", &["imap", "127.0.0.1", &server.port.to_string()]);
-        account.begin_folder("INBOX", 1, server.account().highest_mod_seq);
+        let position = Position {
+            mod_seq: server.account().highest_mod_seq,
+            ..Position::default()
+        };
+        account.begin_folder("INBOX", 1, &position);
         let messages = uids.into_iter().map(|uid| {
             let message = CachedMessage {
                 sent: 1_767_261_600,
@@ -8098,6 +8249,7 @@ mod tests {
                 thread: thread_of(uid),
                 arrived: Some(1_767_261_600),
                 flags: Flags::default(),
+                labels: Vec::new(),
             };
             (uid, message)
         });
@@ -8710,27 +8862,238 @@ mod tests {
         }
     }
 
+    const FAMILY_LABEL: &str = "* LIST () \"/\" \"Family\"\r\n";
+    const RENAMED_LABEL: &str = "* LIST () \"/\" \"Relatives\"\r\n";
+
+    /// Gmail with `uids`, one old and one new message of which have a label, and
+    /// another one of each is important.
+    fn labelled_account(uids: impl IntoIterator<Item = u32>) -> FakeServer {
+        let server = cached_account(uids, Some(10));
+        {
+            let mut account = server.account();
+            account.capabilities = "IDLE CONDSTORE X-GM-EXT-1";
+            account.folders = FAMILY_LABEL;
+            account.label(3, "Family");
+            account.label(4, r#""\\Important""#);
+            account.label(240, "Family Work");
+            account.label(241, r#""\\Important" "\\Starred""#);
+        }
+        server
+    }
+
+    /// What `backend` shows has to be what `server` has, labels included.
+    fn assert_labels(server: &FakeServer, backend: &ImapBackend) {
+        let state = backend.inner.runtime.block_on(backend.inner.state.lock());
+        let account = server.account();
+        assert_eq!(state.messages.len(), account.uids.len());
+        for stored in state.messages.values() {
+            let uid = stored.uid;
+            let labels = account.labels.get(&uid).copied().unwrap_or_default();
+            let mut labels: Vec<_> = labels.split_whitespace().collect();
+            labels.sort_unstable();
+            let mut shown: Vec<_> = stored.message.labels.iter().collect();
+            shown.sort_unstable();
+            let shown: Vec<_> = shown.iter().map(|it| it.replace('"', "")).collect();
+            let labels: Vec<_> = labels.iter().map(|it| it.replace('"', "")).collect();
+            assert_eq!(shown, labels, "{uid}");
+            let is_important = labels.iter().any(|it| it.ends_with("Important"));
+            assert_eq!(stored.message.important, is_important, "{uid}");
+            let is_read = stored.message.status == MessageStatus::Read;
+            assert_eq!(is_read, account.seen.contains(&uid), "{uid}");
+        }
+    }
+
+    /// Whether the server has been asked about every message again.
+    fn has_confirmed_all(server: &FakeServer) -> bool {
+        let account = server.account();
+        let mut commands = account.commands.iter();
+        commands.any(|it| it.contains("RFC822.SIZE X-GM-LABELS)"))
+    }
+
     /// Labels are part of what may have changed.
     #[test]
-    fn gmail_is_asked_for_labels_and_flags_every_time() {
+    fn gmail_only_says_which_flags_and_labels_have_changed() {
         let folder = tempfile::tempdir().unwrap();
-        let server = FakeServer::start(1..=150);
-        server.account().capabilities = "IDLE CONDSTORE X-GM-EXT-1";
-        server.account().highest_mod_seq = Some(10);
-        let (backend, _snapshot, _events) =
-            open_with_cache(&server, folder.path(), ContentLimit::Nothing);
+        let server = labelled_account(1..=250);
+        let open = || open_with_cache(&server, folder.path(), ContentLimit::Nothing);
+        let (backend, _snapshot, events) = open();
+        wait_for_backfill(&server, &backend);
+        assert_labels(&server, &backend);
+        // New mail comes with labels as well.
+        server.wait_for_idle();
+        while events.try_recv().is_ok() {}
+        server.account().label(251, "Work");
+        server.account().uids.push(251);
+        wait_for(&events, |event| match event {
+            BackendEvent::MessageFlagsChanged(message) => (message.uid == 251).then_some(()),
+            _ => None,
+        });
+        quit(backend);
+
+        let changes: [fn(&mut Account); 3] = [
+            |_| {},
+            |account| {
+                account.label(3, "");
+                account.label(4, "Work");
+                account.label(5, r#""\\Important""#);
+                account.label(240, "Work");
+                account.mark(6, true);
+                account.mark(241, true);
+            },
+            // The same ones.
+            |account| {
+                account.labels.insert(241, r#""\\Starred" "\\Important""#);
+            },
+        ];
+        for change in changes {
+            change(&mut server.account());
+            let (backend, snapshot, events) = open();
+            assert_eq!(snapshot.messages.len(), 251, "all at once");
+            assert_labels(&server, &backend);
+            assert_eq!(cache_trouble(&events), None);
+            assert!(!has_confirmed_all(&server));
+            assert_eq!(server.account().take_fetched().0, Vec::<String>::new());
+            quit(backend);
+        }
+    }
+
+    /// Nobody knows whether Gmail takes that for a change of the messages.
+    #[test]
+    fn a_label_that_is_renamed_is_so_for_all_messages() {
+        let folder = tempfile::tempdir().unwrap();
+        let server = labelled_account(1..=250);
+        let open = || open_with_cache(&server, folder.path(), ContentLimit::Nothing);
+        let (backend, _snapshot, _events) = open();
         wait_for_backfill(&server, &backend);
         quit(backend);
-        server.account().seen.push(5);
-        let (_backend, snapshot, events) =
-            open_with_cache(&server, folder.path(), ContentLimit::Nothing);
-        assert_eq!(listed(&server, &snapshot), ((1..=150).collect(), vec![5]));
+        {
+            let mut account = server.account();
+            account.folders = RENAMED_LABEL;
+            account.labels.insert(3, "Relatives");
+            // Elma ends before it gets to all of them.
+            account.refuse = Some("FETCH 1:250 (UID FLAGS INTERNALDATE");
+        }
+        let (backend, _snapshot, _events) = open();
+        wait_for_backfill(&server, &backend);
+        quit(backend);
+        server.account().refuse = None;
+
+        for is_known in [false, true] {
+            let (backend, _snapshot, events) = open();
+            wait_for_backfill(&server, &backend);
+            assert_labels(&server, &backend);
+            assert_eq!(cache_trouble(&events), None);
+            assert_eq!(has_confirmed_all(&server), !is_known);
+            assert_eq!(server.account().take_fetched().0, Vec::<String>::new());
+            quit(backend);
+        }
+    }
+
+    /// A search lists messages without everything there is to know about them.
+    #[test]
+    fn what_a_search_was_ahead_with_ends_up_in_the_cache_as_well() {
+        let folder = tempfile::tempdir().unwrap();
+        let server = labelled_account(1..=250);
+        server.account().refuse_backfill = true;
+        server.account().matches = vec![3, 40];
+        let open = || open_with_cache(&server, folder.path(), ContentLimit::Nothing);
+        let (backend, _snapshot, _events) = open();
+        let found = backend.search(MailboxKind::Inbox, "plan").expect("matches");
+        assert_eq!(found.len(), 2);
+        let state = || backend.inner.runtime.block_on(backend.inner.state.lock());
+        assert_eq!(state().messages.len(), 102);
+        assert_eq!(state().ahead.len(), 2);
+
+        server.account().refuse_backfill = false;
+        backend.load_message(found[0]).expect("a message");
+        wait_for_backfill(&server, &backend);
+        assert!(state().ahead.is_empty());
+        assert_labels(&server, &backend);
+        quit(backend);
+
+        let (backend, snapshot, events) = open();
+        assert_eq!(snapshot.messages.len(), 250);
+        assert_labels(&server, &backend);
         assert_eq!(cache_trouble(&events), None);
-        let account = server.account();
-        assert!(account.commands.iter().any(|command| {
-            command == "FETCH 1:150 (UID FLAGS INTERNALDATE RFC822.SIZE X-GM-LABELS)"
-        }));
-        assert!(!account.commands.iter().any(|it| it.contains("CONDSTORE")));
+        assert_eq!(server.account().take_fetched().0, Vec::<String>::new());
+        quit(backend);
+    }
+
+    /// If Gmail does not say so about one message, others may have changed, too.
+    #[test]
+    fn labels_that_change_in_silence_are_noticed() {
+        let folder = tempfile::tempdir().unwrap();
+        let server = labelled_account(1..=250);
+        let open = || open_with_cache(&server, folder.path(), ContentLimit::Nothing);
+        let (backend, _snapshot, _events) = open();
+        wait_for_backfill(&server, &backend);
+        quit(backend);
+        server.account().labels.insert(3, "Work");
+        server.account().labels.insert(240, "Work");
+        server.account().mark(7, true);
+        for is_known in [false, true] {
+            let (backend, _snapshot, events) = open();
+            wait_for_backfill(&server, &backend);
+            assert_labels(&server, &backend);
+            assert_eq!(cache_trouble(&events), None);
+            assert_eq!(has_confirmed_all(&server), !is_known);
+            quit(backend);
+        }
+    }
+
+    /// Without its labels, a message is not what it is on the server.
+    #[test]
+    fn messages_are_not_kept_without_their_labels() {
+        let folder = tempfile::tempdir().unwrap();
+        let server = labelled_account(1..=250);
+        let open = || open_with_cache(&server, folder.path(), ContentLimit::Nothing);
+        server.account().refuse = Some("FETCH 1:50 (UID X-GM-LABELS)");
+        let (backend, _snapshot, _events) = open();
+        wait_for_backfill(&server, &backend);
+        quit(backend);
+        server.account().refuse = None;
+        let (backend, _snapshot, _events) = open();
+        wait_for_backfill(&server, &backend);
+        assert_labels(&server, &backend);
+        assert_eq!(server.account().take_fetched().0, ["1:50"]);
+    }
+
+    #[test]
+    fn a_reconnect_catches_up_with_labels() {
+        for is_renamed in [false, true] {
+            let folder = tempfile::tempdir().unwrap();
+            let server = labelled_account(1..=250);
+            let (backend, _snapshot, events) =
+                open_with_cache(&server, folder.path(), ContentLimit::Nothing);
+            wait_for_backfill(&server, &backend);
+            // The second time, there is nothing left of the first.
+            for round in 0..2 {
+                server.wait_for_idle();
+                while events.try_recv().is_ok() {}
+                let is_renamed = is_renamed && round == 0;
+                let uid = 3 + round;
+                server.disconnect(|account| {
+                    account.commands.clear();
+                    if is_renamed {
+                        account.folders = RENAMED_LABEL;
+                        account.labels.insert(uid, "Relatives");
+                    } else {
+                        account.label(uid, "Work");
+                    }
+                });
+                wait_for(&events, |event| match event {
+                    BackendEvent::MessageFlagsChanged(message) => {
+                        (message.uid == uid).then_some(())
+                    }
+                    _ => None,
+                });
+                server.wait_for_idle();
+                assert_labels(&server, &backend);
+                let account = server.account();
+                let mut asked = account.commands.iter();
+                assert_eq!(asked.any(|it| it.contains("CHANGEDSINCE")), !is_renamed);
+            }
+        }
     }
 
     #[test]

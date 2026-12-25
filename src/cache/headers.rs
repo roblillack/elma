@@ -20,7 +20,7 @@ use std::{
 /// The layout of the tables and of what is in them.  Has to change with either,
 /// and whenever headers are read differently.  A cache with another one is
 /// thrown away, so there is nothing to migrate.
-const FORMAT: &str = "2";
+const FORMAT: &str = "3";
 
 /// Memory for pages.  Everything is read once and then only written to.
 const MEMORY: usize = 8 * 1024 * 1024;
@@ -29,9 +29,9 @@ const MEMORY: usize = 8 * 1024 * 1024;
 const WORTH_COMPACTING: u64 = 4 * 1024 * 1024;
 
 const META: TableDefinition<&str, &str> = TableDefinition::new("meta");
-/// The folders of an IMAP account: `UIDVALIDITY`, and the mod-sequence up to
-/// which the flags of all its messages are known.
-const FOLDERS: TableDefinition<&str, (u32, Option<u64>)> = TableDefinition::new("folders");
+/// The folders of an IMAP account: `UIDVALIDITY`, and the two parts of a
+/// [`Position`].
+const FOLDERS: TableDefinition<&str, (u32, Option<u64>, &str)> = TableDefinition::new("folders");
 /// The messages in them, by the name of the folder and the UID.
 const MESSAGES: TableDefinition<(&str, u32), &[u8]> = TableDefinition::new("messages");
 /// The messages of a JMAP account, all of which are in the state in [`META`].
@@ -40,10 +40,27 @@ const EMAILS: TableDefinition<&str, &[u8]> = TableDefinition::new("emails");
 const FORMAT_KEY: &str = "format";
 const STATE_KEY: &str = "state";
 
+/// Up to where everything that may change about the messages of an IMAP folder is
+/// known.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Position {
+    /// If the server has any such thing.
+    pub(crate) mod_seq: Option<u64>,
+    /// Which labels there were, in whatever form.
+    pub(crate) label_names: String,
+}
+
+impl Position {
+    /// The entry in [`FOLDERS`].
+    fn of(&self, uid_validity: u32) -> (u32, Option<u64>, &str) {
+        (uid_validity, self.mod_seq, &self.label_names)
+    }
+}
+
 /// What is known of an IMAP folder.
 #[derive(Debug, PartialEq)]
 pub(crate) struct Folder<T> {
-    pub(crate) mod_seq: Option<u64>,
+    pub(crate) position: Position,
     /// By UID.
     pub(crate) messages: HashMap<u32, T>,
 }
@@ -168,16 +185,18 @@ impl HeaderStore {
         uid_validity: u32,
     ) -> Result<Option<Folder<T>>> {
         let transaction = self.database.begin_read()?;
-        let known = transaction
-            .open_table(FOLDERS)?
-            .get(name)?
-            .map(|it| it.value());
-        let Some((known_validity, mod_seq)) = known else {
+        let folders = transaction.open_table(FOLDERS)?;
+        let Some(known) = folders.get(name)? else {
             return Ok(None);
         };
+        let (known_validity, mod_seq, label_names) = known.value();
         if known_validity != uid_validity {
             return Ok(None);
         }
+        let position = Position {
+            mod_seq,
+            label_names: label_names.to_string(),
+        };
         let mut messages = HashMap::new();
         for entry in transaction
             .open_table(MESSAGES)?
@@ -186,14 +205,14 @@ impl HeaderStore {
             let (key, value) = entry?;
             messages.insert(key.value().1, decode(value.value())?);
         }
-        Ok(Some(Folder { mod_seq, messages }))
+        Ok(Some(Folder { position, messages }))
     }
 
     pub(super) fn begin_folder(
         &self,
         name: &str,
         uid_validity: u32,
-        mod_seq: Option<u64>,
+        position: &Position,
     ) -> Result<()> {
         let transaction = self.database.begin_write()?;
         transaction
@@ -201,7 +220,7 @@ impl HeaderStore {
             .retain_in((name, 0)..=(name, u32::MAX), |_, _| false)?;
         transaction
             .open_table(FOLDERS)?
-            .insert(name, (uid_validity, mod_seq))?;
+            .insert(name, position.of(uid_validity))?;
         Ok(transaction.commit()?)
     }
 
@@ -209,24 +228,23 @@ impl HeaderStore {
         &self,
         name: &str,
         uid_validity: u32,
-        mod_seq: Option<u64>,
+        position: &Position,
         gone: &[u32],
         changed: &[(u32, T)],
     ) -> Result<()> {
         let transaction = self.database.begin_write()?;
         {
             let mut folders = transaction.open_table(FOLDERS)?;
-            let known = folders.get(name)?.map(|it| it.value());
-            let Some((known_validity, known_mod_seq)) = known else {
-                return Ok(());
+            let is_there = match folders.get(name)? {
+                Some(known) if known.value().0 == uid_validity => {
+                    known.value() == position.of(uid_validity)
+                }
+                _ => return Ok(()),
             };
-            if known_validity != uid_validity {
+            if is_there && gone.is_empty() && changed.is_empty() {
                 return Ok(());
             }
-            if known_mod_seq == mod_seq && gone.is_empty() && changed.is_empty() {
-                return Ok(());
-            }
-            folders.insert(name, (uid_validity, mod_seq))?;
+            folders.insert(name, position.of(uid_validity))?;
             let mut messages = transaction.open_table(MESSAGES)?;
             for uid in gone {
                 messages.remove((name, *uid))?;
@@ -473,25 +491,36 @@ mod tests {
         Some(uids)
     }
 
+    fn at(mod_seq: u64) -> Position {
+        Position {
+            mod_seq: Some(mod_seq),
+            label_names: "all of them".to_string(),
+        }
+    }
+
     #[test]
     fn a_folder_is_only_good_under_its_uidvalidity() {
         let (_folder, store) = store();
-        store.begin_folder("INBOX", 7, Some(40)).unwrap();
+        store.begin_folder("INBOX", 7, &at(40)).unwrap();
         store
             .add_messages("INBOX", 7, &[(1, "one"), (u32::MAX, "last")])
             .unwrap();
         // Of a neighbour, and read before the folder was replaced.
-        store.begin_folder("INBOX2", 7, None).unwrap();
+        store
+            .begin_folder("INBOX2", 7, &Position::default())
+            .unwrap();
         store.add_messages("INBOX2", 7, &[(3, "three")]).unwrap();
         store.add_messages("INBOX", 6, &[(2, "two")]).unwrap();
 
         let inbox = store.folder::<String>("INBOX", 7).unwrap().unwrap();
-        assert_eq!(inbox.mod_seq, Some(40));
+        assert_eq!(inbox.position, at(40));
         assert_eq!(inbox.messages[&1], "one");
         assert_eq!(uids(&store, "INBOX", 7), Some(vec![1, u32::MAX]));
         assert_eq!(uids(&store, "INBOX", 8), None);
 
-        store.begin_folder("INBOX", 8, None).unwrap();
+        store
+            .begin_folder("INBOX", 8, &Position::default())
+            .unwrap();
         assert_eq!(uids(&store, "INBOX", 8), Some(vec![]));
         assert_eq!(uids(&store, "INBOX2", 7), Some(vec![3]));
     }
@@ -499,19 +528,19 @@ mod tests {
     #[test]
     fn a_folder_moves_on_as_a_whole() {
         let (_folder, store) = store();
-        store.begin_folder("INBOX", 1, Some(10)).unwrap();
+        store.begin_folder("INBOX", 1, &at(10)).unwrap();
         store
             .add_messages("INBOX", 1, &[(1, "a"), (2, "b"), (3, "c")])
             .unwrap();
         store
-            .update_folder("INBOX", 1, Some(20), &[1], &[(3, "changed")])
+            .update_folder("INBOX", 1, &at(20), &[1], &[(3, "changed")])
             .unwrap();
         // About a folder that is not there any more.
         store
-            .update_folder("INBOX", 2, Some(30), &[2], &[(3, "no")])
+            .update_folder("INBOX", 2, &at(30), &[2], &[(3, "no")])
             .unwrap();
         let inbox = store.folder::<String>("INBOX", 1).unwrap().unwrap();
-        assert_eq!(inbox.mod_seq, Some(20));
+        assert_eq!(inbox.position, at(20));
         assert_eq!(
             inbox.messages,
             HashMap::from([(2, "b".to_string()), (3, "changed".to_string())])
@@ -574,7 +603,9 @@ mod tests {
         let path = folder.path().join("cache.redb");
         let content = || fs::read(&path).unwrap().split_off(4096);
         let store = HeaderStore::open(&path).unwrap().unwrap();
-        store.begin_folder("INBOX", 1, None).unwrap();
+        store
+            .begin_folder("INBOX", 1, &Position::default())
+            .unwrap();
         drop(store);
         let before = content();
         let store = HeaderStore::open(&path).unwrap().unwrap();
@@ -605,7 +636,9 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("cache.redb");
         let store = HeaderStore::open(&path).unwrap().unwrap();
-        store.begin_folder("INBOX", 1, None).unwrap();
+        store
+            .begin_folder("INBOX", 1, &Position::default())
+            .unwrap();
         store.add_messages("INBOX", 1, &[(1, "one")]).unwrap();
         drop(store);
         let whole = fs::read(&path).unwrap();
@@ -636,7 +669,7 @@ mod tests {
         let open = || HeaderStore::open(&path).unwrap().unwrap();
         let store = open();
         for (name, count) in [("Large", 2000), ("Small", 10)] {
-            store.begin_folder(name, 1, None).unwrap();
+            store.begin_folder(name, 1, &Position::default()).unwrap();
             let rows: Vec<_> = (1..=count).map(|uid| (uid, "x".repeat(10_000))).collect();
             store.add_messages(name, 1, &rows).unwrap();
         }
@@ -657,7 +690,9 @@ mod tests {
         let fill = || {
             let store = HeaderStore::open(&path).unwrap().unwrap();
             assert_eq!(uids(&store, "INBOX", 1), None, "it starts out empty");
-            store.begin_folder("INBOX", 1, None).unwrap();
+            store
+                .begin_folder("INBOX", 1, &Position::default())
+                .unwrap();
             let rows: Vec<_> = (1..500).map(|uid| (uid, "x".repeat(100))).collect();
             store.add_messages("INBOX", 1, &rows).unwrap();
         };

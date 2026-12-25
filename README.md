@@ -357,8 +357,9 @@ which messages are in it and what has changed since the last time. For that,
 Elma relies on:
 
 - **IMAP**: `UIDVALIDITY` and persistent UIDs. With `CONDSTORE`, only the flags
-  that have changed are loaded, and otherwise all of them, as well as the labels
-  on Gmail.
+  that have changed are loaded, and otherwise all of them. The same goes for the
+  labels on Gmail, where all are loaded again whenever a label was added, renamed
+  or removed.
 - **JMAP**: `Email/changes`.
 
 What the server says is checked against what it has said before. If something is
