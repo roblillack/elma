@@ -8,18 +8,25 @@ use std::{
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
-    sync::Mutex,
-    time::SystemTime,
+    sync::{Mutex, MutexGuard},
+    time::{Duration, SystemTime},
 };
 
 /// The length of a checksum.
 const CHECKSUM: usize = 32;
 
+/// How often to try to write a file whose folder another Elma keeps deleting.
+const MAX_ATTEMPTS: usize = 10;
+
+/// A file that is still incomplete after this long never will be complete.
+const ABANDONED_AFTER: Duration = Duration::from_secs(60 * 60);
+
 pub(super) struct ContentStore {
     folder: PathBuf,
     /// How many bytes the files may take up, if there is a limit.
     limit: Option<u64>,
-    /// How many they do take up, once they have been counted.
+    /// How many they do take up, once they have been counted.  Held by whoever
+    /// adds or deletes files.
     used: Mutex<Option<u64>>,
 }
 
@@ -71,18 +78,22 @@ impl ContentStore {
             return Ok(());
         }
         let path = self.path(parts);
-        let folder = path.parent().unwrap_or(&self.folder);
-        crate::private_file::create_folder(folder).map_err(io::Error::other)?;
-        // Private from the start: that is how tempfile creates one.
-        let mut file = tempfile::Builder::new().prefix(".").tempfile_in(folder)?;
-        file.write_all(&checksum(parts, content))?;
-        file.write_all(content)?;
-        file.persist(&path).map_err(|err| err.error)?;
+        let checksum = checksum(parts, content);
+        let mut used = self.lock();
+        let mut attempts = 1;
+        loop {
+            match self.write(&path, &[&checksum, content]) {
+                // Another Elma has removed the folder, as it was still empty.
+                Err(err) if err.kind() == io::ErrorKind::NotFound && attempts < MAX_ATTEMPTS => {
+                    attempts += 1;
+                }
+                result => break result?,
+            }
+        }
 
         let Some(limit) = self.limit else {
             return Ok(());
         };
-        let mut used = self.used.lock().unwrap_or_else(|err| err.into_inner());
         let total = match *used {
             Some(used) => used + size,
             None => files(&self.folder).iter().map(|file| file.size).sum(),
@@ -94,10 +105,30 @@ impl ContentStore {
         Ok(())
     }
 
+    fn lock(&self) -> MutexGuard<'_, Option<u64>> {
+        self.used.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    fn write(&self, path: &Path, parts: &[&[u8]]) -> io::Result<()> {
+        let folder = path.parent().unwrap_or(&self.folder);
+        crate::private_file::create_folder(folder).map_err(|err| {
+            let cause = err.downcast_ref::<io::Error>();
+            let kind = cause.map_or(io::ErrorKind::Other, io::Error::kind);
+            io::Error::new(kind, format!("{err:#}"))
+        })?;
+        // Private from the start: that is how tempfile creates one.
+        let mut file = tempfile::Builder::new().prefix(".").tempfile_in(folder)?;
+        for part in parts {
+            file.write_all(part)?;
+        }
+        file.persist(path).map_err(|err| err.error)?;
+        Ok(())
+    }
+
     /// Delete as much as is over the limit.
     pub(super) fn enforce_limit(&self) {
         if let Some(limit) = self.limit {
-            let mut used = self.used.lock().unwrap_or_else(|err| err.into_inner());
+            let mut used = self.lock();
             *used = Some(self.shrink(limit, None));
         }
     }
@@ -165,7 +196,8 @@ impl ContentStore {
 
     fn delete(&self, path: &Path) -> io::Result<()> {
         // Counted again when the next message comes in.
-        *self.used.lock().unwrap_or_else(|err| err.into_inner()) = None;
+        let mut used = self.lock();
+        *used = None;
         let deleted = if path.is_dir() {
             fs::remove_dir_all(path)
         } else {
@@ -194,8 +226,16 @@ struct StoredFile {
     read: SystemTime,
 }
 
+impl StoredFile {
+    /// Whether nobody can be writing it any more.
+    fn is_abandoned(&self) -> bool {
+        let age = SystemTime::now().duration_since(self.read);
+        age.is_ok_and(|age| age > ABANDONED_AFTER)
+    }
+}
+
 /// Every file in `folder`, those that are left from an Elma that was killed
-/// included.
+/// included, but not those that are being written.
 fn files(folder: &Path) -> Vec<StoredFile> {
     let mut found = Vec::new();
     let mut folders = vec![folder.to_path_buf()];
@@ -206,12 +246,16 @@ fn files(folder: &Path) -> Vec<StoredFile> {
             };
             if metadata.is_dir() {
                 folders.push(entry.path());
-            } else {
-                found.push(StoredFile {
-                    path: entry.path(),
-                    size: metadata.len(),
-                    read: metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH),
-                });
+                continue;
+            }
+            let file = StoredFile {
+                path: entry.path(),
+                size: metadata.len(),
+                read: metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+            };
+            let is_incomplete = entry.file_name().as_encoded_bytes().starts_with(b".");
+            if !is_incomplete || file.is_abandoned() {
+                found.push(file);
             }
         }
     }
@@ -319,6 +363,40 @@ mod tests {
         assert!(store.get(&["a", "1"]).unwrap().is_none());
         assert!(store.get(&["a", "2"]).unwrap().is_some());
         assert!(store.get(&["a", "3"]).unwrap().is_some());
+    }
+
+    /// Two Elmas, each with several accounts, that all have to make room.
+    #[test]
+    fn a_cleanup_does_not_get_in_the_way_of_new_files() {
+        let (_folder, store) = store(Some(400));
+        let other = ContentStore::new(store.folder.clone(), store.limit);
+        std::thread::scope(|scope| {
+            for (thread, store) in [&store, &store, &other, &other].into_iter().enumerate() {
+                scope.spawn(move || {
+                    for n in 0..500 {
+                        let (folder, name) = ((n % 3).to_string(), format!("{thread}-{n}"));
+                        let parts = ["account", folder.as_str(), name.as_str()];
+                        store.put(&parts, &[b'x'; 100]).expect("a new file");
+                    }
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn a_file_that_is_being_written_is_left_alone() {
+        let (_folder, store) = store(Some(100));
+        store.put(&["a", "1"], b"x").unwrap();
+        let [new, left_behind] = [".new", ".old"].map(|name| store.folder.join("a").join(name));
+        fs::write(&new, [b'x'; 200]).unwrap();
+        fs::write(&left_behind, [b'x'; 200]).unwrap();
+        let yesterday = SystemTime::now() - Duration::from_secs(24 * 60 * 60);
+        let file = fs::File::options().write(true).open(&left_behind).unwrap();
+        file.set_modified(yesterday).unwrap();
+        store.enforce_limit();
+        assert!(new.exists());
+        assert!(!left_behind.exists());
+        assert!(store.get(&["a", "1"]).unwrap().is_some());
     }
 
     #[test]
