@@ -89,7 +89,7 @@ impl ContentStore {
         };
         *used = Some(total);
         if total > limit {
-            *used = Some(self.shrink(limit));
+            *used = Some(self.shrink(limit, Some((&path, size))));
         }
         Ok(())
     }
@@ -98,23 +98,31 @@ impl ContentStore {
     pub(super) fn enforce_limit(&self) {
         if let Some(limit) = self.limit {
             let mut used = self.used.lock().unwrap_or_else(|err| err.into_inner());
-            *used = Some(self.shrink(limit));
+            *used = Some(self.shrink(limit, None));
         }
     }
 
-    /// Delete what was not read for the longest time.  Returns what is left.
-    fn shrink(&self, limit: u64) -> u64 {
+    /// Delete what was not read for the longest time, but not the file `new` of
+    /// the given size.  Returns what is left.
+    fn shrink(&self, limit: u64, new: Option<(&Path, u64)>) -> u64 {
         let mut files = files(&self.folder);
         let mut total: u64 = files.iter().map(|file| file.size).sum();
         if total <= limit {
             return total;
         }
         // Some more than needed, so that not every message has to do this.
-        let target = limit - limit / 10;
+        // Unless that takes everything but the new file.
+        let mut target = limit - limit / 10;
+        if new.is_some_and(|(_, size)| size > target) {
+            target = limit;
+        }
         files.sort_by_key(|file| file.read);
         for file in files {
             if total <= target {
                 break;
+            }
+            if new.is_some_and(|(path, _)| path == file.path) {
+                continue;
             }
             if fs::remove_file(&file.path).is_ok() {
                 total -= file.size;
@@ -289,6 +297,28 @@ mod tests {
         let lower = ContentStore::new(store.folder.clone(), Some(size));
         lower.enforce_limit();
         assert!(files(&store.folder).len() <= 1);
+    }
+
+    /// A file between what is left after a cleanup and the limit.
+    #[test]
+    fn a_new_file_only_takes_the_room_it_needs() {
+        let (_folder, store) = store(Some(1000));
+        for name in ["1", "2", "3"] {
+            store.put(&["a", name], &[b'x'; 8]).unwrap();
+            let file = fs::File::options()
+                .write(true)
+                .open(store.path(&["a", name]))
+                .unwrap();
+            let age = 10 - name.parse::<u64>().unwrap();
+            let written = SystemTime::now() - Duration::from_secs(age);
+            file.set_modified(written).unwrap();
+        }
+        let large = vec![b'x'; 920 - CHECKSUM];
+        store.put(&["b", "large"], &large).unwrap();
+        assert!(store.get(&["b", "large"]).unwrap().is_some());
+        assert!(store.get(&["a", "1"]).unwrap().is_none());
+        assert!(store.get(&["a", "2"]).unwrap().is_some());
+        assert!(store.get(&["a", "3"]).unwrap().is_some());
     }
 
     #[test]
