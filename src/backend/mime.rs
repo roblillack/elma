@@ -688,7 +688,11 @@ fn message_id_header(ids: &[String]) -> Option<String> {
 
 /// The message IDs in a header of the message, without angle brackets.
 fn header_message_ids(mail: &ParsedMail<'_>, field: &str) -> Vec<String> {
-    let value = mail.headers.get_first_value(field).unwrap_or_default();
+    message_ids(&mail.headers.get_first_value(field).unwrap_or_default())
+}
+
+/// The message IDs in the text of a header, without angle brackets.
+pub(crate) fn message_ids(value: &str) -> Vec<String> {
     value
         .split('<')
         .skip(1)

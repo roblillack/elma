@@ -14,7 +14,7 @@ use time::{OffsetDateTime, macros::datetime};
 use crate::backend::{ActionStatus, BackendEvent, MailBackend, MailboxSnapshot, OutgoingMessage};
 use crate::model::{
     Action, MailboxKind, Message, MessageAttachment, MessageContent, MessageContentPart, MessageId,
-    MessageStatus,
+    MessageStatus, ThreadIds,
 };
 
 /// The message the demo opens and saves the attachment of.
@@ -147,6 +147,7 @@ impl Entry {
             uid: 4000 + self.id as u32,
             seq,
             has_attachments: self.has_attachments,
+            thread: ThreadIds::default(),
         }
     }
 }

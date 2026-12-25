@@ -12,11 +12,12 @@ use crate::{
     backend::{
         ActionStatus, BackendEvent, FAILURES_BEFORE_REPORT, LeafPart, MailBackend, MailboxSnapshot,
         NotStored, OutgoingMessage,
-        mime::{build_compose_message, build_message_content},
+        mime::{build_compose_message, build_message_content, message_ids},
         retry_backoff,
     },
     model::{
         Action, ActionType, Folder, MailboxKind, Message, MessageContent, MessageId, MessageStatus,
+        ThreadIds,
     },
 };
 use anyhow::{Context, Result, anyhow};
@@ -651,9 +652,11 @@ const DEFAULT_DRAFTS_LABEL: &str = "[Gmail]/Drafts";
 const DEFAULT_TRASH_LABEL: &str = "[Gmail]/Trash";
 const INITIAL_FETCH_LIMIT: u32 = 100;
 const BACKFILL_BATCH_SIZE: u32 = 100;
-const FETCH_MESSAGE_QUERY: &str = "(FLAGS INTERNALDATE RFC822.SIZE ENVELOPE UID BODYSTRUCTURE)";
+const FETCH_MESSAGE_QUERY: &str = "(FLAGS INTERNALDATE RFC822.SIZE ENVELOPE UID BODYSTRUCTURE \
+     BODY.PEEK[HEADER.FIELDS (REFERENCES)])";
 /// [`FETCH_MESSAGE_QUERY`] for a message whose BODYSTRUCTURE the parser
-/// cannot read.  The message is listed without an attachment marker.
+/// cannot read.  The message is listed without an attachment marker, and its
+/// place in a thread comes from the ENVELOPE alone.
 const FETCH_MESSAGE_QUERY_WITHOUT_STRUCTURE: &str = "(FLAGS INTERNALDATE RFC822.SIZE ENVELOPE UID)";
 /// Format of the IMAP `INTERNALDATE` attribute (RFC 3501 section 2.3.3).
 const INTERNAL_DATE_FORMAT: &str = "%d-%b-%Y %H:%M:%S %z";
@@ -923,8 +926,6 @@ struct StoredMessage {
     message: Message,
     seq: u32,
     uid: u32,
-    /// The `Message-ID` header, without the angle brackets.
-    header_id: Option<String>,
 }
 
 /// A line of `LIST` output.
@@ -1185,7 +1186,7 @@ impl MailBackend for ImapBackend {
         };
         let header_id = self.inner.runtime.block_on(async {
             let state = self.inner.state.lock().await;
-            state.messages.get(&message)?.header_id.clone()
+            state.messages.get(&message)?.message.thread.id.clone()
         });
         Ok(header_id.map(|id| {
             // A search leaves out Spam and Trash, unless told otherwise.
@@ -3755,6 +3756,7 @@ fn build_message_from_attrs(
     let mut internal_date_str: Option<&str> = None;
     let mut size = 0u32;
     let mut body_structure: Option<&BodyStructure<'_>> = None;
+    let mut references: Option<&[u8]> = None;
 
     for attr in attrs {
         match attr {
@@ -3764,6 +3766,8 @@ fn build_message_from_attrs(
             AttributeValue::InternalDate(d) => internal_date_str = Some(d.as_ref()),
             AttributeValue::Rfc822Size(s) => size = *s,
             AttributeValue::BodyStructure(bs) => body_structure = Some(bs),
+            // The one header that is asked for.
+            AttributeValue::BodySection { data, .. } => references = data.as_deref(),
             _ => {}
         }
     }
@@ -3793,6 +3797,20 @@ fn build_message_from_attrs(
         .map(body_contains_attachment)
         .unwrap_or(false);
 
+    let header_id = envelope
+        .message_id
+        .as_ref()
+        .map(|id| String::from_utf8_lossy(id))
+        .map(|id| id.trim().trim_matches(['<', '>']).to_string())
+        .filter(|id| !id.is_empty());
+    let ids_in =
+        |header: Option<&[u8]>| message_ids(&String::from_utf8_lossy(header.unwrap_or_default()));
+    let thread = ThreadIds::new(
+        header_id,
+        ids_in(references),
+        ids_in(envelope.in_reply_to.as_deref()),
+    );
+
     let message = Message {
         id: message_id(mailbox, uid),
         sent,
@@ -3810,21 +3828,10 @@ fn build_message_from_attrs(
         uid,
         seq,
         has_attachments,
+        thread,
     };
 
-    let header_id = envelope
-        .message_id
-        .as_ref()
-        .map(|id| String::from_utf8_lossy(id))
-        .map(|id| id.trim().trim_matches(['<', '>']).to_string())
-        .filter(|id| !id.is_empty());
-
-    Ok(Some(StoredMessage {
-        message,
-        seq,
-        uid,
-        header_id,
-    }))
+    Ok(Some(StoredMessage { message, seq, uid }))
 }
 
 /// Whether the message described by this BODYSTRUCTURE carries an attachment.
@@ -4575,13 +4582,13 @@ mod tests {
             uid: id as u32,
             seq,
             has_attachments: false,
+            thread: ThreadIds::default(),
         };
 
         StoredMessage {
             message,
             seq,
             uid: id as u32,
-            header_id: None,
         }
     }
 
@@ -4603,14 +4610,10 @@ mod tests {
             uid,
             seq,
             has_attachments: false,
+            thread: ThreadIds::default(),
         };
 
-        StoredMessage {
-            message,
-            seq,
-            uid,
-            header_id: None,
-        }
+        StoredMessage { message, seq, uid }
     }
 
     // ---------------------------------------------------------------
@@ -6565,6 +6568,39 @@ mod tests {
         );
         assert_eq!(parse_internal_date("Wed, 25 Feb 2026 06:52:06 +0100"), None);
         assert_eq!(parse_internal_date("nonsense"), None);
+    }
+
+    #[test]
+    fn a_fetch_response_says_what_the_message_answers() {
+        // Servers write the name of the section with and without quotes.
+        for section in [
+            "HEADER.FIELDS (REFERENCES)",
+            "HEADER.FIELDS (\"REFERENCES\")",
+        ] {
+            let header = "References: <root@example.com>\r\n <a@example.com>\r\n\r\n";
+            let line = format!(
+                "* 3 FETCH (UID 9 ENVELOPE (NIL \"Re: Hi\" NIL NIL NIL NIL NIL NIL \
+                 \"<a@example.com>\" \"<b@example.com>\") BODY[{section}] {{{}}}\r\n{header})\r\n",
+                header.len()
+            );
+            let (seq, attrs) = fetch_line(line.as_bytes());
+            let stored = build_message_from_attrs(MailboxKind::Inbox, seq, &attrs)
+                .expect("building the message")
+                .expect("a FETCH with UID and ENVELOPE is a message");
+            assert_eq!(stored.message.thread.id.as_deref(), Some("b@example.com"));
+            assert_eq!(
+                stored.message.thread.ancestors,
+                ["root@example.com", "a@example.com"]
+            );
+        }
+
+        // Without the header, In-Reply-To has to do.
+        let line = b"* 3 FETCH (UID 9 ENVELOPE (NIL \"Re: Hi\" NIL NIL NIL NIL NIL NIL \"<a@example.com>\" \"<b@example.com>\") BODY[HEADER.FIELDS (REFERENCES)] {2}\r\n\r\n)\r\n";
+        let (seq, attrs) = fetch_line(line);
+        let stored = build_message_from_attrs(MailboxKind::Inbox, seq, &attrs)
+            .expect("building the message")
+            .expect("a FETCH with UID and ENVELOPE is a message");
+        assert_eq!(stored.message.thread.ancestors, ["a@example.com"]);
     }
 
     #[test]

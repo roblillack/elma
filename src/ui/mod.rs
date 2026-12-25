@@ -1711,8 +1711,7 @@ fn render_message(frame: &mut Frame<'_>, app: &mut App, theme: Theme) {
 
 /// Build the inbox table, handling scrolling and selection.
 fn render_message_table(frame: &mut Frame<'_>, app: &mut App, area: Rect, theme: Theme) {
-    let messages: Vec<_> = app.visible_messages().into_iter().cloned().collect();
-    let total = messages.len();
+    let total = app.visible_message_count();
     let height = area.height as usize;
 
     let mut top = app.inbox_scroll_top();
@@ -1755,16 +1754,11 @@ fn render_message_table(frame: &mut Frame<'_>, app: &mut App, area: Rect, theme:
         .saturating_sub(4 + 14 + 21 + 5 + column_spacing * (widths.len() as u16 - 1));
 
     let selected_index = app.inbox_selected();
-    let visible_rows = messages
-        .iter()
-        .enumerate()
-        .skip(top)
-        .take(if height == 0 { total } else { height })
-        .map(|(absolute_idx, message)| {
-            (
-                app.formatted_message_row(message, now),
-                matches!(selected_index, Some(sel) if sel == absolute_idx),
-            )
+    let visible_rows = (top..total)
+        .take(height)
+        .filter_map(|index| {
+            let row = app.message_row(index, now)?;
+            Some((row, selected_index == Some(index)))
         })
         .map(|(row, highlighted)| {
             let style = theme.row_style(row.status, row.starred);
@@ -1838,16 +1832,28 @@ fn build_subject_cell(
         return Cell::from("");
     }
 
-    let total_width = subject_width as usize;
-    let base_subject = if row.subject.trim().is_empty() {
+    let mut remaining = subject_width as usize;
+    let base_subject = if row.same_subject {
+        String::new()
+    } else if row.subject.trim().is_empty() {
         String::from("(no subject)")
     } else {
         row.subject.clone()
     };
+    let base_subject = match row.folded {
+        0 => base_subject,
+        folded => format!("[+{folded}] {base_subject}"),
+    };
 
-    let label_render = format_labels(&row.labels, total_width, highlighted, theme);
     let mut spans = Vec::new();
-    let mut remaining = total_width;
+    if !row.tree.is_empty() {
+        let tree = fit_tree(&row.tree, remaining / 2);
+        remaining -= text_width(&tree);
+        // Striking out the message is not to strike out the tree.
+        let style = Style::new().remove_modifier(Modifier::CROSSED_OUT);
+        spans.push(Span::styled(tree, style));
+    }
+    let label_render = format_labels(&row.labels, remaining, highlighted, theme);
 
     if label_render.width > 0 {
         remaining = remaining.saturating_sub(label_render.width);
@@ -2024,6 +2030,20 @@ fn fit_text_with_padding(text: &str, target_width: usize, pad: bool) -> String {
     }
 
     result
+}
+
+/// The end of the branch that leads to a message, which is what says where it
+/// belongs, if all of it is too wide.
+fn fit_tree(tree: &str, width: usize) -> String {
+    let excess = text_width(tree).saturating_sub(width);
+    if excess == 0 {
+        return tree.to_string();
+    }
+    if width == 0 {
+        return String::new();
+    }
+    let end: String = tree.chars().skip(excess + 1).collect();
+    format!("…{end}")
 }
 
 fn text_width(value: &str) -> usize {

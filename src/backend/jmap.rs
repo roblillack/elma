@@ -20,7 +20,7 @@ use crate::{
     compose_body::Signature,
     model::{
         Action, ActionType, Folder, MailboxKind, Message, MessageAttachment, MessageContent,
-        MessageContentPart, MessageId, MessageStatus,
+        MessageContentPart, MessageId, MessageStatus, ThreadIds,
     },
 };
 use anyhow::{Context, Result, anyhow};
@@ -2221,6 +2221,9 @@ impl JmapInner {
             EmailProperty::MailboxIds,
             EmailProperty::Keywords,
             EmailProperty::HasAttachment,
+            EmailProperty::MessageId,
+            EmailProperty::InReplyTo,
+            EmailProperty::References,
         ]);
         let trace = debug_logging::request(
             "Email/get",
@@ -2759,6 +2762,7 @@ struct FetchedEmail {
     mailbox_ids: Vec<String>,
     keywords: Vec<String>,
     has_attachments: bool,
+    thread: ThreadIds,
 }
 
 impl FetchedEmail {
@@ -2801,6 +2805,11 @@ impl FetchedEmail {
             .map(|k| k.to_string())
             .collect();
         let has_attachments = email.has_attachment();
+        let thread = ThreadIds::new(
+            email.message_id().and_then(|ids| ids.first()).cloned(),
+            email.references().unwrap_or_default().to_vec(),
+            email.in_reply_to().unwrap_or_default().to_vec(),
+        );
         Some(Self {
             jmap_id,
             from,
@@ -2812,6 +2821,7 @@ impl FetchedEmail {
             mailbox_ids,
             keywords,
             has_attachments,
+            thread,
         })
     }
 }
@@ -2907,6 +2917,7 @@ fn build_message(
         uid,
         seq,
         has_attachments: data.has_attachments,
+        thread: data.thread.clone(),
     })
 }
 
@@ -4559,6 +4570,7 @@ mod tests {
             mailbox_ids: mailbox_ids.iter().map(|id| (*id).to_string()).collect(),
             keywords: keywords.iter().map(|kw| (*kw).to_string()).collect(),
             has_attachments: false,
+            thread: ThreadIds::default(),
         }
     }
 
@@ -4634,6 +4646,21 @@ mod tests {
         .expect("parsing the canned email");
 
         FetchedEmail::from_email(email).expect("an email with an id builds")
+    }
+
+    #[test]
+    fn a_listed_message_says_what_it_answers() {
+        let email: JmapEmail = serde_json::from_value(serde_json::json!({
+            "id": "M1",
+            "messageId": ["b@example.com"],
+            "inReplyTo": ["a@example.com"],
+            "references": ["root@example.com", "a@example.com"],
+        }))
+        .expect("parsing the canned email");
+        let data = FetchedEmail::from_email(email).expect("an email with an id builds");
+        let thread = stored(1, data).message.thread;
+        assert_eq!(thread.id.as_deref(), Some("b@example.com"));
+        assert_eq!(thread.ancestors, ["root@example.com", "a@example.com"]);
     }
 
     /// `jmap-client` holds `mailboxIds` in an `AHashMap` and hands them over in

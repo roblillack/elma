@@ -1042,6 +1042,36 @@ fn messages_are_selected_and_opened_with_the_mouse() {
     assert_on_screen(&app, "Re: Invoice 2026-0342");
 }
 
+fn threaded_inbox() -> TestApp {
+    let accounts = vec![account("Personal", FixtureBackend::threaded())];
+    TestApp::new(WIDTH, HEIGHT, accounts)
+}
+
+#[test]
+fn threads_in_the_message_list() {
+    let mut app = threaded_inbox();
+    assert_svg("threads", &mut app);
+    assert_mono_svg("mono_threads", &mut app);
+
+    app.char('V');
+    assert_svg("threads_folded", &mut app);
+    assert_on_screen(&app, "[+4] Release plan");
+
+    // A click finds the message in the row, whatever its place in the mailbox.
+    app.char('V');
+    app.click("Lunch on Thursday?");
+    app.click("Lunch on Thursday?");
+    assert_on_screen(&app, "Subject: Lunch on Thursday?");
+}
+
+#[test]
+fn a_deep_thread_leaves_room_for_the_subject() {
+    let mut app = threaded_inbox();
+    app.resize(56, 12);
+    assert_on_screen(&app, "…");
+    assert_on_screen(&app, "Release");
+}
+
 #[test]
 fn a_click_beside_a_menu_closes_it() {
     let mut app = inbox();

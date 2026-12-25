@@ -12,6 +12,7 @@ Features include:
 
 - Crisp HTML email rendering,
 - Server-side search, spam handling, and draft management,
+- Threads, drawn the way Mutt does it,
 - Support for special-use mailboxes and labels, like starring and marking as important,
 - Multiple account support,
 - Attachments: an at-a-glance indicator in the message list, saving to disk, opening with the system's application, and attaching files when composing,
@@ -360,6 +361,39 @@ efficiency. The main screen displays a list of emails in the selected mailbox, a
 information such as sender, subject, and date. Users can navigate through emails, open them for
 reading, and perform various actions like archiving, deleting, or starring messages.
 
+### Threads
+
+The message list puts answers below the message they answer:
+
+```
+  Lunch on Thursday?
+  Release plan
+  ├─>
+  │ ├─>
+  │ └─>Changelog (was: Release plan)
+  └─>Re: Release plan
+```
+
+The subject is left out where it is the same as in the row above. If the message
+that started a thread is not in the mailbox, the answers to it are still kept
+together, starting with `┌─>`. What answers what is taken from the `References`
+and `In-Reply-To` headers, never guessed from the subject.
+
+`t` switches between threads and messages in the order they arrived. `v` folds
+the selected thread into its first message, or unfolds it, and `V` does so with
+all threads. `[+4]` says that four more messages are folded into the row.
+Whatever you do with a folded thread applies to its first message only. Opening
+it unfolds it.
+
+These are the defaults in `~/.config/elma/config.toml`:
+
+```toml
+threads = true             # false: messages in the order they arrived
+thread_order = "latest"    # an answer moves its thread to the end of the list;
+                           # "first" leaves it where it started
+fold_threads = false       # true: threads start out folded
+```
+
 ### Acting on messages
 
 Elma differentiates between two different types of actions on messages:
@@ -387,6 +421,7 @@ Message status is indicated by a four symbol character prefix in the message lis
 1. Read/unread/scheduled action status:
    - ` `: This is a read message
    - `N`: New/unread message
+   - `n`: There are unread messages in the thread that is folded into this one
    - `D`: Scheduled for deletion
    - `A`: Scheduled for archival
    - `!`: Scheduled to move to spam
@@ -451,6 +486,9 @@ shows everything as it is.
 - Arrow keys, `j`/`k`, `PageUp`/`PageDown`, `Home`, `End` move the cursor in the inbox.
   `PageUp`/`PageDown` move by a screenful, there and in an open message.
 - While a message is open, `j` / `k` jump to the next/previous message and `u` toggles raw HTML.
+- `n` / `p` in an open message go to the next/previous message of its thread, also if the list does not show threads or, in a search, that message.
+- `Ctrl+N` / `Ctrl+P` go to the next/previous thread, in the list and in an open message.
+- `t` shows threads or messages as they arrived, `v` folds the selected [thread](#threads), and `V` all of them.
   `d`, `y`, `!`, `m` and `$` work as in the list: scheduling an action opens the next message.
 - `h` in an open message shows all of its headers.
 - `L` in an open message lists its links, with the full address of the selected one. `Enter` opens it in the browser or, if it is an email address, starts a message to it.

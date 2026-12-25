@@ -12,7 +12,7 @@ use crate::{
     },
     model::{
         Action, ActionType, Folder, MailboxKind, Message, MessageAttachment, MessageContent,
-        MessageContentPart, MessageId, MessageStatus,
+        MessageContentPart, MessageId, MessageStatus, ThreadIds,
     },
 };
 use anyhow::{Result, anyhow};
@@ -171,14 +171,17 @@ impl MockBackend {
         let mut mailboxes = self.mailboxes.lock().expect("mailboxes mutex poisoned");
         let mut contents = self.contents.lock().expect("contents mutex poisoned");
 
-        for _ in 0..inbox_count {
+        let mut times: Vec<OffsetDateTime> = (0..inbox_count)
+            .map(|_| old_random_time(&mut rng))
+            .collect();
+        times.sort();
+        let inbox = mailboxes.entry(MailboxKind::Inbox).or_default();
+        for sent in times {
             let id = self.next_id();
-            let (message, content) = old_random_message(id, &mut rng);
+            let answered = pick_answered(inbox, &mut rng);
+            let (message, content) = old_random_message(id, sent, answered, &mut rng);
             contents.insert(id, content);
-            mailboxes
-                .entry(MailboxKind::Inbox)
-                .or_default()
-                .push(MockMessage { message });
+            inbox.push(MockMessage { message });
         }
 
         let templates = [
@@ -200,7 +203,7 @@ impl MockBackend {
                 let sent = OffsetDateTime::now_utc()
                     - TimeDuration::hours(rng.gen_range_usize(0..720) as i64)
                     - TimeDuration::minutes(rng.gen_range_usize(0..60) as i64);
-                let (mut message, mut content) = new_random_message(id, sent, &mut rng);
+                let (mut message, mut content) = new_random_message(id, sent, None, &mut rng);
                 message.status = status;
                 match kind {
                     MailboxKind::Starred => {
@@ -280,20 +283,19 @@ impl MockBackend {
 
                 let id = id_counter.fetch_add(1, Ordering::SeqCst) + 1;
                 let sent = OffsetDateTime::now_utc();
-                let (message, content) = new_random_message(id, sent, &mut rng);
-
-                {
+                let message = {
                     let mut message_lock = mailboxes.lock().expect("mailboxes mutex poisoned");
                     let mut content_lock = contents.lock().expect("contents mutex poisoned");
 
+                    let inbox = message_lock.entry(MailboxKind::Inbox).or_default();
+                    let answered = pick_answered(inbox, &mut rng);
+                    let (message, content) = new_random_message(id, sent, answered, &mut rng);
                     content_lock.insert(id, content);
-                    message_lock
-                        .entry(MailboxKind::Inbox)
-                        .or_default()
-                        .push(MockMessage {
-                            message: message.clone(),
-                        });
-                }
+                    inbox.push(MockMessage {
+                        message: message.clone(),
+                    });
+                    message
+                };
 
                 let sender = {
                     let guard = event_sender.lock().expect("event sender mutex poisoned");
@@ -561,6 +563,12 @@ impl MockBackend {
             + attachments_total;
         let has_attachments = !attachments.is_empty();
 
+        let message_id = mock_message_id(id);
+        let thread = ThreadIds::new(
+            Some(message_id.clone()),
+            references.clone(),
+            in_reply_to.clone(),
+        );
         let mut message = Message {
             id,
             sent,
@@ -578,6 +586,7 @@ impl MockBackend {
             uid: id as u32,
             seq: 0,
             has_attachments,
+            thread,
         };
 
         if !label.is_empty() {
@@ -589,7 +598,7 @@ impl MockBackend {
             to,
             cc,
             bcc,
-            message_id: Some(format!("{id}@example.com")),
+            message_id: Some(message_id),
             in_reply_to,
             references,
             ..Default::default()
@@ -894,12 +903,37 @@ fn mock_attachment_payload(filename: &str, mime_type: &str, size: usize) -> Vec<
     data
 }
 
+fn mock_message_id(id: MessageId) -> String {
+    format!("{id}@example.com")
+}
+
+/// One of the latest messages for the next one to answer, or none.
+fn pick_answered<'a>(inbox: &'a [MockMessage], rng: &mut SimpleRng) -> Option<&'a Message> {
+    let recent = inbox.len().min(12);
+    if recent == 0 || !rng.one_in(3) {
+        return None;
+    }
+    let back = rng.gen_range_usize_inclusive(1, recent);
+    Some(&inbox[inbox.len() - back].message)
+}
+
 fn new_random_message(
     id: MessageId,
     sent: OffsetDateTime,
+    answered: Option<&Message>,
     rng: &mut SimpleRng,
 ) -> (Message, MessageContent) {
-    let subject = generate_subject(rng);
+    let subject = match answered {
+        Some(answered) if answered.subject.starts_with("Re: ") => answered.subject.clone(),
+        Some(answered) => format!("Re: {}", answered.subject),
+        None => generate_subject(rng),
+    };
+    let in_reply_to: Vec<String> = answered
+        .and_then(|answered| answered.thread.id.clone())
+        .into_iter()
+        .collect();
+    let references = answered.map_or_else(Vec::new, |answered| answered.thread.ancestors.clone());
+    let thread = ThreadIds::new(Some(mock_message_id(id)), references, in_reply_to.clone());
     let sender = generate_sender(rng);
     let recipients = generate_recipients(rng);
     let body = random_body(&sender, &subject, rng);
@@ -911,6 +945,9 @@ fn new_random_message(
             .iter()
             .map(|name| compose_address(Some(name), &mock_address(name)))
             .collect(),
+        message_id: thread.id.clone(),
+        in_reply_to,
+        references: thread.ancestors.clone(),
         ..Default::default()
     };
     content.parts.push(MessageContentPart {
@@ -956,6 +993,7 @@ fn new_random_message(
         uid: id as u32,
         seq: 0,
         has_attachments,
+        thread,
     };
 
     update_mailer(&mut content, message.status);
@@ -970,12 +1008,19 @@ fn new_random_message(
     (message, content)
 }
 
-fn old_random_message(id: MessageId, rng: &mut SimpleRng) -> (Message, MessageContent) {
-    let sent = OffsetDateTime::now_utc()
+fn old_random_time(rng: &mut SimpleRng) -> OffsetDateTime {
+    OffsetDateTime::now_utc()
         - TimeDuration::hours(rng.gen_range_usize(0..1000) as i64)
-        - TimeDuration::minutes(rng.gen_range_usize(0..60) as i64);
+        - TimeDuration::minutes(rng.gen_range_usize(0..60) as i64)
+}
 
-    let (mut message, mut content) = new_random_message(id, sent, rng);
+fn old_random_message(
+    id: MessageId,
+    sent: OffsetDateTime,
+    answered: Option<&Message>,
+    rng: &mut SimpleRng,
+) -> (Message, MessageContent) {
+    let (mut message, mut content) = new_random_message(id, sent, answered, rng);
     message.starred = rng.one_in(10);
     message.answered = rng.one_in(7);
     message.forwarded = rng.one_in(25);
@@ -1266,6 +1311,7 @@ mod tests {
             uid: id as u32,
             seq: 0,
             has_attachments: false,
+            thread: ThreadIds::default(),
         }
     }
 
