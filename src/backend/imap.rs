@@ -968,6 +968,8 @@ struct Reconciled {
     removed: Vec<MessageId>,
     /// Whether any message left has a different sequence number now.
     renumbered: bool,
+    /// Whether none of the messages is the one it was, whatever its UID.
+    starts_over: bool,
 }
 
 /// A session with the current mailbox open, and how that mailbox compares to
@@ -1003,6 +1005,18 @@ struct SelectedMailbox {
     highest_mod_seq: Option<u64>,
     /// Whether the UIDs are only good until the mailbox is closed.
     has_temporary_uids: bool,
+}
+
+impl SelectedMailbox {
+    /// Whether the server was restored from a backup since it had a message
+    /// with the UID `newest` and was at `mod_seq`.
+    ///
+    /// Numbers only ever go up, unless that happens.  Then they are given out a
+    /// second time.
+    fn is_restored(&self, newest: u32, mod_seq: Option<u64>) -> bool {
+        self.uid_next.is_some_and(|next| next <= newest)
+            || matches!((mod_seq, self.highest_mod_seq), (Some(then), Some(now)) if now < then)
+    }
 }
 
 /// The messages in a mailbox.
@@ -1980,7 +1994,14 @@ impl ImapInner {
 
         let (reconciled, recent, since) = {
             let mut state = self.state.lock().await;
-            let reconciled = state.reconcile(&uids, selected.uid_validity);
+            let reconciled = state.reconcile(&uids, selected);
+            if reconciled.starts_over
+                && let Some(cache) = &self.cache
+                && let (Some(name), Some(uid_validity)) = (&state.cached_as, state.uid_validity)
+            {
+                cache.remove_content(&[&digest(name)]);
+                cache.begin_folder(name, uid_validity, selected.highest_mod_seq);
+            }
             let end = state.expected_exists();
             let known = state.messages.len() as u32;
             let start = end + 1 - known.min(INITIAL_FETCH_LIMIT).min(end);
@@ -2002,12 +2023,15 @@ impl ImapInner {
         // Flags and labels as well: for the messages most likely to be looked
         // at, and for all others if the server knows which have changed.
         if let Some((start, end)) = recent {
+            let mut is_complete = start == 1;
             if let Some(since) = since
-                && start > 1
+                && !is_complete
             {
                 let command = format!("FETCH 1:{end} (UID FLAGS) (CHANGEDSINCE {since})");
-                let refreshed = self.run_reading_updates(session, &command).await;
-                tolerate("refreshing changed flags", refreshed.map(|_| ()))?;
+                let refreshed = self.run_for_outcome(session, &command).await;
+                let refreshed = refreshed.and_then(|(_, outcome)| outcome);
+                is_complete = refreshed.is_ok();
+                tolerate("refreshing changed flags", refreshed)?;
             }
             let labels = if self.features().gmail {
                 " X-GM-LABELS"
@@ -2015,8 +2039,13 @@ impl ImapInner {
                 ""
             };
             let command = format!("FETCH {start}:{end} (UID FLAGS{labels})");
-            let refreshed = self.run_reading_updates(session, &command).await;
-            tolerate("refreshing flags", refreshed.map(|_| ()))?;
+            let refreshed = self.run_for_outcome(session, &command).await;
+            let refreshed = refreshed.and_then(|(_, outcome)| outcome);
+            is_complete &= refreshed.is_ok();
+            tolerate("refreshing flags", refreshed)?;
+            if is_complete {
+                self.state.lock().await.mod_seq = selected.highest_mod_seq;
+            }
         }
 
         Ok(Some((uids, reconciled)))
@@ -2716,11 +2745,8 @@ impl ImapInner {
             return Ok(None);
         };
 
-        // Numbers only ever go up, unless the server was restored from a backup.
-        // Then they are given out a second time.
         let newest = known.messages.keys().max().copied().unwrap_or(0);
-        let is_restored = selected.uid_next.is_some_and(|next| next <= newest)
-            || matches!((known.mod_seq, now), (Some(then), Some(now)) if now < then);
+        let is_restored = selected.is_restored(newest, known.mod_seq);
         // The flags are of no particular time if there was no telling it.
         let is_undated = known.mod_seq.is_none() && now.is_some();
         if is_restored || is_undated {
@@ -4552,15 +4578,17 @@ impl SharedState {
     ///
     /// Afterwards `expected_exists` counts the messages up to where unknown new
     /// ones begin, so that going on from there fetches exactly those.
-    fn reconcile(&mut self, uids: &[u32], uid_validity: Option<u32>) -> Reconciled {
+    fn reconcile(&mut self, uids: &[u32], selected: &SelectedMailbox) -> Reconciled {
         // Under a new UIDVALIDITY the old UIDs say nothing: one that is in use
         // again belongs to some other message.
-        let reset =
-            matches!((self.uid_validity, uid_validity), (Some(old), Some(new)) if old != new);
+        let uid_validity = selected.uid_validity;
+        let newest = self.uid_to_id.keys().chain(self.unconfirmed.keys()).max();
+        let reset = matches!((self.uid_validity, uid_validity), (Some(old), Some(new)) if old != new)
+            || selected.is_restored(newest.copied().unwrap_or(0), self.mod_seq);
         self.uid_validity = uid_validity.or(self.uid_validity);
         self.backfill_below = None;
         if reset {
-            self.mod_seq = None;
+            self.mod_seq = selected.highest_mod_seq;
             self.unconfirmed.clear();
         }
         self.uids = if self.unconfirmed.is_empty() {
@@ -4575,7 +4603,10 @@ impl SharedState {
             self.uid_to_id.keys().max().copied().unwrap_or(0)
         };
         let known = std::mem::take(&mut self.seq_to_id);
-        let mut result = Reconciled::default();
+        let mut result = Reconciled {
+            starts_over: reset,
+            ..Reconciled::default()
+        };
         for (old_seq, id) in known {
             let Some(stored) = self.messages.get_mut(&id) else {
                 continue;
@@ -8343,12 +8374,66 @@ mod tests {
             account.mark(2, true);
             account.mark(240, true);
         });
-        for uid in [2, 240] {
+        let expect_read = |uid| {
             let changed = wait_for(&events, |event| match event {
                 BackendEvent::MessageFlagsChanged(message) => Some(message),
                 _ => None,
             });
             assert_eq!((changed.uid, changed.status), (uid, MessageStatus::Read));
+        };
+        expect_read(2);
+        expect_read(240);
+
+        // The next time, only what has changed since is of interest.
+        server.wait_for_idle();
+        server.disconnect(|account| account.mark(3, true));
+        expect_read(3);
+        let account = server.account();
+        let asked = account.commands.iter();
+        let asked: Vec<_> = asked
+            .filter_map(|command| command.split_once("CHANGEDSINCE "))
+            .map(|(_, since)| since)
+            .collect();
+        assert_eq!(asked, ["10)", "12)"]);
+    }
+
+    /// The mailbox may also start over while it is open.
+    #[test]
+    fn a_mailbox_that_starts_over_during_a_reconnect_is_loaded_again() {
+        for mod_seq in WITH_AND_WITHOUT_MOD_SEQ {
+            for is_restored in [false, true] {
+                let folder = tempfile::tempdir().unwrap();
+                let server = cached_account(1..=20, mod_seq);
+                let open = || open_with_cache(&server, folder.path(), ContentLimit::Everything);
+                let (backend, snapshot, events) = open();
+                backend
+                    .load_message(snapshot.messages[4].id)
+                    .expect("a message");
+                let stored = || walk(&folder.path().join("content"));
+                assert_eq!(stored(), 1);
+                server.wait_for_idle();
+                server.disconnect(|account| {
+                    account.uids.truncate(10);
+                    account.mark(5, true);
+                    if is_restored {
+                        account.on_select = "* OK [UIDNEXT 11] next\r\n".to_string();
+                    } else {
+                        account.uid_validity = 2;
+                    }
+                });
+                let seen = events_until(&events, 10);
+                let gone = seen.iter().filter(|event| event.starts_with("gone"));
+                assert_eq!(gone.count(), 20, "{seen:?}");
+                server.wait_for_idle();
+                assert_eq!(stored(), 0, "it was another message");
+                quit(backend);
+
+                // What was loaded after that is in the cache.
+                let (_backend, snapshot, events) = open();
+                assert_eq!(cache_trouble(&events), None);
+                assert_eq!(listed(&server, &snapshot), ((1..=10).collect(), vec![5]));
+                assert_eq!(server.account().take_fetched().0, Vec::<String>::new());
+            }
         }
     }
 
@@ -8480,12 +8565,16 @@ mod tests {
         }
         state.set_expected_exists(5);
         let uids: Vec<u32> = (1..=5).collect();
-        assert_eq!(state.reconcile(&uids, Some(1)), Reconciled::default());
+        let selected = SelectedMailbox {
+            uid_validity: Some(1),
+            ..SelectedMailbox::default()
+        };
+        assert_eq!(state.reconcile(&uids, &selected), Reconciled::default());
         assert_eq!(state.expected_exists(), 5);
         assert_eq!(state.next_backfill_range(100), Some((1, 2)));
 
         // One of the two that were never loaded is gone.
-        let changes = state.reconcile(&uids[1..], Some(1));
+        let changes = state.reconcile(&uids[1..], &selected);
         assert!(changes.removed.is_empty());
         assert!(changes.renumbered);
         assert_eq!(state.expected_exists(), 4);
