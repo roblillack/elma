@@ -3823,12 +3823,19 @@ fn unlabelled_membership(
 /// Whether there is no talking to the server, rather than that it cannot do
 /// what it was asked for.
 fn is_out_of_reach(err: &JmapError) -> bool {
-    matches!(
-        &err.0,
+    match &err.0 {
         jmap_client::Error::Transport(_)
-            | jmap_client::Error::Problem(_)
-            | jmap_client::Error::Server(_)
-    )
+        | jmap_client::Error::Problem(_)
+        | jmap_client::Error::Server(_) => true,
+        // Not even JSON: the login page of a public network, for example.  An
+        // answer that is, but not the one that was asked for, is the server's.
+        jmap_client::Error::Parse(err) => !err.is_data(),
+        jmap_client::Error::Method(method) => matches!(
+            method.error(),
+            MethodErrorType::ServerUnavailable | MethodErrorType::ServerPartialFail
+        ),
+        _ => false,
+    }
 }
 
 /// Whether the server has forgotten about the state it was asked for the
@@ -4726,6 +4733,8 @@ mod tests {
         changes_error: Option<&'static str>,
         /// Report that there are changes, but not which.
         is_stuck: bool,
+        /// Somebody else answers instead of the server when asked for changes.
+        is_captive: bool,
         /// Every method that was called, with the number of ids it was given.
         calls: Vec<(String, usize)>,
     }
@@ -4875,6 +4884,9 @@ mod tests {
             }
             if line.starts_with("GET /events") {
                 return Some(String::new());
+            }
+            if self.is_captive && body.contains("Email/changes") {
+                return Some("<html><body>Welcome to our hotel!</body></html>".to_string());
             }
             let request: serde_json::Value = serde_json::from_str(body).ok()?;
             let calls = request["methodCalls"].as_array()?;
@@ -5126,6 +5138,41 @@ mod tests {
                 &["jmap", &format!("http://127.0.0.1:{port}"), "u1"],
             );
             assert_eq!(account.state().is_none(), is_emptied, "{reason}");
+        }
+    }
+
+    /// That says nothing about the cache.
+    #[test]
+    fn a_server_that_cannot_be_reached_for_a_while_stays_cached() {
+        type Change = fn(&mut FakeMail);
+        let cases: [Change; 3] = [
+            |mail| mail.is_captive = true,
+            |mail| mail.changes_error = Some("serverUnavailable"),
+            |mail| mail.changes_error = Some("serverPartialFail"),
+        ];
+        for change in cases {
+            let folder = tempfile::tempdir().unwrap();
+            let mail = FakeMail::with(1..=5);
+            let port = serve(&mail);
+            let (backend, _, events) =
+                open_with_cache(port, folder.path(), ContentLimit::Everything);
+            let inner = backend.inner().expect("a connection");
+            let refresh = || inner.runtime.block_on(inner.refresh_current_mailbox());
+            change(&mut mail.lock().unwrap());
+            refresh().expect_err("no answer");
+            {
+                let mut mail = mail.lock().unwrap();
+                mail.is_captive = false;
+                mail.changes_error = None;
+                mail.set(2, Some("$seen"), "inbox");
+            }
+            refresh().expect("an answer");
+            assert_eq!(cache_trouble(&events), None);
+            let cache = inner.header_cache().expect("a cache");
+            assert_eq!(cache.state().as_deref(), Some("1"));
+            assert!(cache.keeps_content());
+            drop(inner);
+            quit(backend);
         }
     }
 
