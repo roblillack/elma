@@ -765,6 +765,17 @@ impl MailBackend for JmapBackend {
         inner.noting_refusal(inner.runtime.block_on(inner.load_message(message_id)))
     }
 
+    fn load_raw_message(&self, message_id: MessageId) -> Result<Vec<u8>> {
+        let inner = self.inner()?;
+        inner.noting_refusal(inner.runtime.block_on(async {
+            let email = inner.ids_of(message_id).await?;
+            let blob_id = email
+                .blob_id()
+                .ok_or_else(|| anyhow!("the server does not offer the source of the message"))?;
+            inner.download(blob_id).await
+        }))
+    }
+
     fn apply_actions(&self, actions: Vec<Action>) -> Result<mpsc::Receiver<ActionStatus>> {
         let (tx, rx) = mpsc::channel();
         let inner = self.inner()?;
@@ -858,16 +869,7 @@ impl MailBackend for JmapBackend {
 
     fn fetch_attachment_blob(&self, blob_id: &str) -> Result<Vec<u8>> {
         let inner = self.inner()?;
-        let client = inner.client();
-        let result = inner.runtime.block_on(async {
-            let trace = debug_logging::request("Blob/download", format_args!("blobId={blob_id}"));
-            trace
-                .response(client.download(blob_id).await, |blob| {
-                    format!("bytes={}", blob.len())
-                })
-                .with_context(|| format!("downloading JMAP blob {blob_id}"))
-        });
-        inner.noting_refusal(result)
+        inner.noting_refusal(inner.runtime.block_on(inner.download(blob_id)))
     }
 }
 
@@ -1161,12 +1163,7 @@ impl JmapInner {
         if (is_protected(&email) || is_cut_off(&email))
             && let Some(blob_id) = email.blob_id()
         {
-            let trace = debug_logging::request("Blob/download", format_args!("blobId={blob_id}"));
-            let raw = trace
-                .response(self.client().download(blob_id).await, |blob| {
-                    format!("bytes={}", blob.len())
-                })
-                .with_context(|| format!("downloading the raw message {blob_id}"))?;
+            let raw = self.download(blob_id).await?;
             let parsed = mailparse::parse_mail(&raw).context("parsing the raw message")?;
             return build_raw_message_content(&parsed);
         }
@@ -1179,6 +1176,15 @@ impl JmapInner {
         }
         content.headers = headers.iter().filter_map(RawHeader::decode).collect();
         Ok(content)
+    }
+
+    async fn download(&self, blob_id: &str) -> Result<Vec<u8>> {
+        let trace = debug_logging::request("Blob/download", format_args!("blobId={blob_id}"));
+        trace
+            .response(self.client().download(blob_id).await, |blob| {
+                format!("bytes={}", blob.len())
+            })
+            .with_context(|| format!("downloading JMAP blob {blob_id}"))
     }
 
     /// Everything [`build_message_content`] needs: with `limit`, up to that
@@ -1857,10 +1863,11 @@ impl JmapInner {
         };
         let trace = debug_logging::request(
             "Email/get",
-            format_args!("id={jmap_id} properties=id,threadId,messageId"),
+            format_args!("id={jmap_id} properties=id,blobId,threadId,messageId"),
         );
         let properties = [
             EmailProperty::Id,
+            EmailProperty::BlobId,
             EmailProperty::ThreadId,
             EmailProperty::MessageId,
         ];
@@ -3986,6 +3993,36 @@ mod tests {
                 "the raw message is only the last resort"
             );
         }
+    }
+
+    #[test]
+    fn the_source_of_a_message_is_downloaded_as_it_is() {
+        const SOURCE: &str =
+            "Subject: =?utf-8?q?Gr=C3=BC=C3=9Fe?=\r\nX-Odd:  two  blanks \r\n\r\nHi\r\n";
+        let (port, server) = fake_jmap_server_with(5, 0, |line, body| {
+            if line.contains("/download/") {
+                assert!(line.contains("/B1/"), "{line}");
+                return Some(SOURCE.to_string());
+            }
+            body.contains("\"Email/get\"").then(|| {
+                method_responses(&[(
+                    "Email/get",
+                    serde_json::json!({
+                        "accountId": "u1", "state": "1", "notFound": [],
+                        "list": [{"id": "M1", "blobId": "B1"}]
+                    }),
+                )])
+            })
+        });
+        let backend = backend_at(port);
+        let inner = backend.inner().expect("a session");
+        inner.runtime.block_on(async {
+            let mut state = inner.state.lock().await;
+            state.messages.insert(1, stored(1, fetched(1)));
+        });
+        let raw = backend.load_raw_message(1).expect("the source");
+        assert_eq!(raw, SOURCE.as_bytes());
+        server.join().expect("the server thread to finish");
     }
 
     #[test]

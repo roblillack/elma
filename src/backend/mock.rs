@@ -6,7 +6,9 @@
 
 use crate::{
     backend::{
-        ActionStatus, BackendEvent, MailBackend, MailboxSnapshot, OutgoingMessage, compose_address,
+        ActionStatus, BackendEvent, MailBackend, MailboxSnapshot, OutgoingAttachment,
+        OutgoingMessage, compose_address,
+        mime::{Protection, build_compose_body},
     },
     model::{
         Action, ActionType, Folder, MailboxKind, Message, MessageAttachment, MessageContent,
@@ -14,6 +16,7 @@ use crate::{
     },
 };
 use anyhow::{Result, anyhow};
+use lettre::message::Mailbox;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     ops::Range,
@@ -709,6 +712,21 @@ impl MailBackend for MockBackend {
             .ok_or_else(|| anyhow!("message {message_id} not found"))
     }
 
+    /// The mock's messages have no source, so this puts one together.
+    fn load_raw_message(&self, message_id: MessageId) -> Result<Vec<u8>> {
+        let content = self.load_message(message_id)?;
+        let message = {
+            let mailboxes = self.mailboxes.lock().expect("mailboxes mutex poisoned");
+            mailboxes
+                .values()
+                .flatten()
+                .find(|mock| mock.message.id == message_id)
+                .map(|mock| mock.message.clone())
+                .ok_or_else(|| anyhow!("message {message_id} not found"))?
+        };
+        source_of(message, content)
+    }
+
     /// Queue actions for the persistent worker thread.
     ///
     /// Actions are appended to the back of the work queue so any previously
@@ -753,6 +771,52 @@ impl MailBackend for MockBackend {
     fn save_draft(&self, message: OutgoingMessage) -> Result<()> {
         self.store_composed_message(message, MailboxKind::Drafts, MessageStatus::New, "Draft")
     }
+}
+
+fn source_of(message: Message, content: MessageContent) -> Result<Vec<u8>> {
+    let text = |content_type: &str| {
+        let part = content
+            .parts
+            .iter()
+            .find(|part| part.content_type.starts_with(content_type))?;
+        Some(String::from_utf8_lossy(&part.content).into_owned())
+    };
+    let (plain, html) = (text("text/plain"), text("text/html"));
+    let attachments = content
+        .attachments
+        .into_iter()
+        .map(|attachment| OutgoingAttachment {
+            filename: attachment.filename.unwrap_or_default(),
+            mime_type: attachment.mime_type,
+            data: attachment.data.unwrap_or_default(),
+        })
+        .collect();
+
+    let nobody: Mailbox = DEFAULT_SENDER.parse()?;
+    let mut builder = lettre::Message::builder()
+        .message_id(Some(format!("<{}@mock.example>", message.id)))
+        .date(message.sent.into())
+        .from(message.sender.parse().unwrap_or_else(|_| nobody.clone()))
+        .subject(message.subject);
+    // One is needed for the message to be built at all.
+    let recipients: Vec<_> = message
+        .recipients
+        .iter()
+        .filter_map(|recipient| recipient.parse().ok())
+        .collect();
+    for recipient in match recipients.is_empty() {
+        true => vec![nobody],
+        false => recipients,
+    } {
+        builder = builder.to(recipient);
+    }
+    let body = build_compose_body(
+        plain.unwrap_or_default(),
+        html,
+        attachments,
+        &Protection::default(),
+    )?;
+    Ok(body.finish(builder)?.formatted())
 }
 
 /// A folder of the demo account's own, named as it would be on a server.
@@ -1129,6 +1193,7 @@ mod html2text {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mailparse::MailHeaderMap;
 
     #[test]
     fn mock_attachments_advertise_the_bytes_they_carry() {
@@ -1332,6 +1397,17 @@ mod tests {
         let inbox = backend.messages_in(MailboxKind::Inbox);
         assert_eq!(inbox.len(), 1);
         assert_eq!(inbox[0].status, MessageStatus::Read);
+    }
+
+    #[test]
+    fn every_demo_message_has_a_source() {
+        let backend = MockBackend::demo();
+        for message in backend.messages_in(MailboxKind::Inbox) {
+            let raw = backend.load_raw_message(message.id).expect("the source");
+            let parsed = mailparse::parse_mail(&raw).expect("parsing the source");
+            let subject = parsed.headers.get_first_value("Subject");
+            assert_eq!(subject.as_deref(), Some(message.subject.as_str()));
+        }
     }
 
     /// Unlike [`ActionType::MoveToInboxUnread`], which brings the message back

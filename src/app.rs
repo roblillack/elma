@@ -6,7 +6,7 @@
 //! manages asynchronous commit results via channels so the UI thread never blocks.
 
 use crate::action_bar::Flash;
-use crate::action_menu::{ActionItem, ActionMenu};
+use crate::action_menu::{ActionItem, ActionMenu, MenuCommand, Trigger};
 use crate::backend::{
     ActionStatus, BackendEvent, MailBackend, NotStored, OutgoingAttachment, OutgoingMessage,
 };
@@ -625,6 +625,9 @@ pub struct App {
     action_menu: Option<ActionMenu>,
     help: Option<HelpScreen>,
     save_attachment: Option<SaveAttachmentDialog>,
+    message_prompt: Option<MessagePrompt>,
+    /// The file a message is being saved to, once it is there.
+    saving_message: Option<Receiver<Result<PathBuf, String>>>,
     /// Send or draft-save running on a worker thread.
     outgoing: Option<OutgoingOperation>,
     unsubscribing: Option<UnsubscribeOperation>,
@@ -739,11 +742,8 @@ struct SaveAttachmentOperation {
 
 impl SaveAttachmentDialog {
     fn new(folder: String) -> Self {
-        let mut field = TextFieldState::default();
-        field.value = folder;
-        field.cursor = text_len(&field.value);
         Self {
-            folder: field,
+            folder: TextFieldState::with_value(folder),
             selected: 0,
             focus: SaveAttachmentFocus::List,
             status: None,
@@ -803,6 +803,45 @@ impl SaveAttachmentDialog {
         if let Some(op) = self.operation.as_ref() {
             op.cancel.store(true, Ordering::Relaxed);
         }
+    }
+}
+
+/// A line of text asked for before something is done with a message.
+pub(crate) struct MessagePrompt {
+    purpose: PromptPurpose,
+    message_id: MessageId,
+    input: TextFieldState,
+}
+
+/// What the text of a [`MessagePrompt`] is for.
+enum PromptPurpose {
+    /// The file to save the message to, called `file_name` if the text is just
+    /// a folder.
+    Save { file_name: String },
+}
+
+impl MessagePrompt {
+    pub(crate) fn title(&self) -> &'static str {
+        match self.purpose {
+            PromptPurpose::Save { .. } => "Save message",
+        }
+    }
+
+    pub(crate) fn label(&self) -> &'static str {
+        match self.purpose {
+            PromptPurpose::Save { .. } => "File: ",
+        }
+    }
+
+    pub(crate) fn hints(&self) -> &'static [(&'static str, &'static str)] {
+        match self.purpose {
+            PromptPurpose::Save { .. } => &[("Enter", "Save"), ("Esc", "Cancel")],
+        }
+    }
+
+    /// The text and the position of the cursor in it.
+    pub(crate) fn input(&self) -> (&str, usize) {
+        (&self.input.value, self.input.cursor)
     }
 }
 
@@ -1929,6 +1968,41 @@ impl ComposeState {
 }
 
 impl TextFieldState {
+    /// `value` with the cursor behind it.
+    fn with_value(value: String) -> Self {
+        let cursor = text_len(&value);
+        Self { value, cursor }
+    }
+
+    /// Do what `key` does in any field.  Whether it was one for a field.
+    fn handle_key(&mut self, key: &KeyEvent) -> bool {
+        match key.code {
+            KeyCode::Left => {
+                self.move_left();
+            }
+            KeyCode::Right => {
+                self.move_right();
+            }
+            KeyCode::Home => {
+                self.move_home();
+            }
+            KeyCode::End => {
+                self.move_end();
+            }
+            KeyCode::Backspace => {
+                self.backspace();
+            }
+            KeyCode::Delete => {
+                self.delete();
+            }
+            KeyCode::Char(ch) if !is_modified_char(key) => {
+                self.insert(ch);
+            }
+            _ => return false,
+        }
+        true
+    }
+
     /// Put the cursor in front of the character shown `column` columns into
     /// the field, when `first` is the first character shown.
     fn move_to_column(&mut self, first: usize, column: u16) {
@@ -2956,6 +3030,8 @@ impl App {
             clicks: Clicks::default(),
             flash: None,
             save_attachment: None,
+            message_prompt: None,
+            saving_message: None,
             outgoing: None,
             unsubscribing: None,
             web_lookup: None,
@@ -3126,6 +3202,11 @@ impl App {
 
         if self.save_attachment.is_some() {
             return self.handle_save_attachment_key(key);
+        }
+
+        if self.message_prompt.is_some() {
+            self.handle_message_prompt_key(key);
+            return Ok(());
         }
 
         let active_view = self.active_view();
@@ -3339,7 +3420,10 @@ impl App {
             menu.select(next);
         } else if let Some(picker) = self.folder_picker.as_mut() {
             picker.move_selection(rows.signum());
-        } else if self.save_attachment.is_some() || self.pending_shortcut.is_some() {
+        } else if self.save_attachment.is_some()
+            || self.message_prompt.is_some()
+            || self.pending_shortcut.is_some()
+        {
             // Short enough to be there as a whole.
         } else if let Some(compose) = self.compose.as_mut() {
             compose.scroll_body_lines(rows);
@@ -3685,6 +3769,12 @@ impl App {
             }
             add(KeyCode::Char('q'), "Close");
         }
+
+        // Without a key, these are quickest to get to at the end, by going up.
+        items.push(ActionItem::without_key(
+            MenuCommand::SaveMessage,
+            "Save as an .eml file...",
+        ));
         items
     }
 
@@ -3702,9 +3792,13 @@ impl App {
         }
         // A key does what it says in the menu before it does anything else.
         if let Some(item) = menu.chosen(key.code) {
-            let key = item.key();
+            let trigger = item.trigger();
             self.action_menu = None;
-            return self.handle_key(key);
+            match trigger {
+                Trigger::Key(key) => return self.handle_key(key),
+                Trigger::Command(MenuCommand::SaveMessage) => self.ask_where_to_save_message(),
+            }
+            return Ok(());
         }
         match key.code {
             KeyCode::Up => menu.move_by(-1),
@@ -4155,6 +4249,7 @@ impl App {
         self.poll_outgoing_operation();
         self.poll_unsubscribe_operation();
         self.poll_web_lookup();
+        self.poll_saved_message();
 
         // Every account, not just the visible one -- for the same reason
         // `poll_mailbox_loader` does it: a background account has to stay
@@ -6702,6 +6797,11 @@ impl App {
             return Ok(());
         }
 
+        if let Some(prompt) = self.message_prompt.as_mut() {
+            prompt.input.insert_str(text);
+            return Ok(());
+        }
+
         if let Some(dialog) = self.save_attachment.as_mut() {
             if !dialog.is_busy()
                 && matches!(dialog.focus, SaveAttachmentFocus::Folder)
@@ -7121,6 +7221,99 @@ impl App {
             },
             Ok(None) => "This has no address in the web interface".to_string(),
             Err(err) => format!("Cannot open the web interface: {err}"),
+        });
+    }
+
+    pub(crate) fn message_prompt(&self) -> Option<&MessagePrompt> {
+        self.message_prompt.as_ref()
+    }
+
+    /// The open or selected message, or `None` after saying that there is none.
+    fn message_at_hand(&mut self) -> Option<Message> {
+        let message = self.target_message().cloned();
+        if message.is_none() {
+            let is_there = self.message_view.is_some() || self.mailbox.selected.is_some();
+            self.report(match is_there {
+                true => "Message is still loading.".to_string(),
+                false => "No message selected.".to_string(),
+            });
+        }
+        message
+    }
+
+    fn ask_where_to_save_message(&mut self) {
+        if self.saving_message.is_some() {
+            self.report("Still saving a message...".to_string());
+            return;
+        }
+        let Some(message) = self.message_at_hand() else {
+            return;
+        };
+        let file_name = eml_file_name(&message.subject);
+        let path = default_download_dir().join(&file_name);
+        self.message_prompt = Some(MessagePrompt {
+            purpose: PromptPurpose::Save { file_name },
+            message_id: message.id,
+            input: TextFieldState::with_value(path.to_string_lossy().into_owned()),
+        });
+    }
+
+    fn handle_message_prompt_key(&mut self, key: KeyEvent) {
+        let Some(prompt) = self.message_prompt.as_mut() else {
+            return;
+        };
+        match key.code {
+            KeyCode::Esc => self.message_prompt = None,
+            KeyCode::Enter if prompt.input.value.trim().is_empty() => {}
+            KeyCode::Enter => {
+                if let Some(MessagePrompt {
+                    purpose,
+                    message_id,
+                    input,
+                }) = self.message_prompt.take()
+                {
+                    match purpose {
+                        PromptPurpose::Save { file_name } => {
+                            self.save_message(message_id, input.value, file_name);
+                        }
+                    }
+                }
+            }
+            _ => {
+                prompt.input.handle_key(&key);
+            }
+        }
+    }
+
+    /// Save the source of a message in the file or folder at `path`.
+    fn save_message(&mut self, message_id: MessageId, path: String, file_name: String) {
+        let backend = Arc::clone(&self.backend);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let result = backend
+                .load_raw_message(message_id)
+                .and_then(|raw| write_message(&path, &file_name, &raw));
+            let _ = sender.send(result.map_err(|err| format!("{err:#}")));
+        });
+        self.saving_message = Some(receiver);
+        self.report("Saving the message...".to_string());
+    }
+
+    fn poll_saved_message(&mut self) {
+        let Some(receiver) = self.saving_message.as_ref() else {
+            return;
+        };
+        let result = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => {
+                Err("the worker thread exited unexpectedly".to_string())
+            }
+        };
+        self.saving_message = None;
+        self.report(match result {
+            Ok(path) => format!("Saved to {}", path.display()),
+            Err(err) => format!("Cannot save the message: {err}"),
         });
     }
 
@@ -8277,6 +8470,55 @@ fn sanitize_filename(name: &str) -> String {
     }
 }
 
+/// What to call the file a message with this subject is saved to.
+fn eml_file_name(subject: &str) -> String {
+    const MAX_CHARS: usize = 80;
+    // More than Unix has a problem with: the file may end up elsewhere.
+    let name: String = subject
+        .chars()
+        .map(|ch| match ch {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            _ if ch.is_control() => ' ',
+            _ => ch,
+        })
+        .collect();
+    let words = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    let name: String = words
+        .trim_start_matches(['.', ' '])
+        .chars()
+        .take(MAX_CHARS)
+        .collect();
+    match name.trim_end_matches(['.', ' ']) {
+        "" => "message.eml".to_string(),
+        name => format!("{name}.eml"),
+    }
+}
+
+/// Write `raw` to the file the user asked for or, if that is a folder, to
+/// `file_name` in there.  A file that exists already is left alone, and the
+/// new one gets a number.
+fn write_message(typed: &str, file_name: &str, raw: &[u8]) -> Result<PathBuf> {
+    let path = expand_user_path(typed);
+    let is_folder = typed.trim_end().ends_with(std::path::is_separator) || path.is_dir();
+    let (folder, name) = if is_folder {
+        (path.as_path(), file_name.to_string())
+    } else {
+        let name = path.file_name().context("that is not a file name")?;
+        let folder = path.parent().unwrap_or(std::path::Path::new(""));
+        (folder, name.to_string_lossy().into_owned())
+    };
+    fs::create_dir_all(folder)
+        .with_context(|| format!("cannot create folder '{}'", folder.display()))?;
+    let target = unique_path_in(folder, &name);
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&target)
+        .and_then(|mut file| file.write_all(raw))
+        .with_context(|| format!("cannot write '{}'", target.display()))?;
+    Ok(target)
+}
+
 /// Rebuild compose attachments from a stored message's MIME parts.
 ///
 /// Returns the attachments plus the number that could not be recovered.
@@ -8800,6 +9042,7 @@ impl App {
         }) || self.outgoing.is_some()
             || self.unsubscribing.is_some()
             || self.web_lookup.is_some()
+            || self.saving_message.is_some()
             || self
                 .folder_picker
                 .as_ref()
@@ -9067,6 +9310,8 @@ mod tests {
             clicks: Clicks::default(),
             flash: None,
             save_attachment: None,
+            message_prompt: None,
+            saving_message: None,
             outgoing: None,
             unsubscribing: None,
             web_lookup: None,
@@ -11280,6 +11525,9 @@ mod tests {
     /// interface.
     struct BlobBackend;
 
+    /// With all that would not survive being read as text.
+    const RAW_MESSAGE: &[u8] = b"Subject: x\r\nX-Odd:  \xff \r\n\r\nline\nline\r\n\r\n";
+
     impl MailBackend for BlobBackend {
         fn has_web_interface(&self) -> bool {
             true
@@ -11313,6 +11561,13 @@ mod tests {
 
         fn load_message(&self, _message_id: MessageId) -> anyhow::Result<MessageContent> {
             Ok(MessageContent::default())
+        }
+
+        fn load_raw_message(&self, message_id: MessageId) -> anyhow::Result<Vec<u8>> {
+            if message_id == 404 {
+                anyhow::bail!("it is gone");
+            }
+            Ok(RAW_MESSAGE.to_vec())
         }
 
         fn apply_actions(
@@ -11479,6 +11734,87 @@ mod tests {
             "an embedded image is still a file the reader can keep"
         );
         assert_eq!(app.save_attachment_attachments().len(), 1);
+    }
+
+    /// Pick the item with this label from the menu.
+    fn choose(app: &mut App, label: &str) {
+        press(app, KeyCode::Char('.'));
+        let menu = app.action_menu.as_mut().expect("the menu");
+        let index = menu.items().iter().position(|item| item.label == label);
+        menu.select(index.expect("an item with this label"));
+        press(app, KeyCode::Enter);
+    }
+
+    /// Have the message that is at hand in `app` saved at `path`, and return what
+    /// is said about it.
+    fn save_message_at(app: &mut App, path: &std::path::Path) -> String {
+        choose(app, "Save as an .eml file...");
+        app.message_prompt.as_mut().expect("the prompt").input = TextFieldState::default();
+        app.handle_paste_text(&path.to_string_lossy()).unwrap();
+        press(app, KeyCode::Enter);
+        assert!(app.message_prompt.is_none());
+        pump_until(app, "the message to be saved", |app| {
+            app.saving_message.is_none()
+        });
+        match app.message_view.as_ref() {
+            Some(view) => view.info_line.clone(),
+            None => app.mailbox.status_line.clone(),
+        }
+        .expect("a status")
+    }
+
+    #[test]
+    fn a_message_is_saved_byte_for_byte() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut message = make_message(1, MessageStatus::Read);
+        message.subject = "[PATCH 1/2] fix: it".to_string();
+        let mut app = test_app_with_backend(vec![message], Arc::new(BlobBackend));
+
+        // To a file from the list, in a folder that is yet to be created.
+        let file = folder.path().join("new").join("a.eml");
+        let status = save_message_at(&mut app, &file);
+        assert_eq!(status, format!("Saved to {}", file.display()));
+        assert_eq!(fs::read(&file).unwrap(), RAW_MESSAGE);
+
+        // To a folder from the viewer, twice.
+        app.show_loaded_message(1, MessageContent::default());
+        for name in ["[PATCH 1_2] fix_ it.eml", "[PATCH 1_2] fix_ it (1).eml"] {
+            let status = save_message_at(&mut app, folder.path());
+            let file = folder.path().join(name);
+            assert_eq!(status, format!("Saved to {}", file.display()));
+            assert_eq!(fs::read(&file).unwrap(), RAW_MESSAGE);
+        }
+    }
+
+    #[test]
+    fn a_message_that_cannot_be_saved_is_reported() {
+        let folder = tempfile::tempdir().unwrap();
+        let message = make_message(404, MessageStatus::Read);
+        let mut app = test_app_with_backend(vec![message], Arc::new(BlobBackend));
+        let status = save_message_at(&mut app, &folder.path().join("a.eml"));
+        assert_eq!(status, "Cannot save the message: it is gone");
+        assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 0);
+
+        let mut app = test_app(Vec::new());
+        app.ask_where_to_save_message();
+        assert!(app.message_prompt.is_none());
+        assert_eq!(
+            app.mailbox.status_line.as_deref(),
+            Some("No message selected.")
+        );
+    }
+
+    #[test]
+    fn a_saved_message_is_named_after_its_subject() {
+        for (subject, name) in [
+            ("Lunch?", "Lunch_.eml"),
+            ("../../etc/passwd", "_.._etc_passwd.eml"),
+            (" .\r\n ", "message.eml"),
+            ("Grüße  aus\tKöln.", "Grüße aus Köln.eml"),
+        ] {
+            assert_eq!(eml_file_name(subject), name);
+        }
+        assert_eq!(eml_file_name(&"ü".repeat(300)).chars().count(), 84);
     }
 
     /// An app with the attachments dialog open, and what it has been opening.

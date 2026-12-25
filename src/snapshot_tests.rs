@@ -487,6 +487,19 @@ fn save_attachment_dialog() {
     assert_svg("save_attachment_dialog", &mut app);
 }
 
+/// The menu asks for the file to save the message to.
+#[test]
+fn save_message_prompt() {
+    let mut app = message_view();
+    app.char('.');
+    app.click("Save as an .eml file...");
+    app.clear_field();
+    app.type_text("/home/rob/Downloads/Invoice.eml");
+    assert_svg("save_message_prompt", &mut app);
+    app.key(KeyCode::Esc);
+    assert_on_screen(&app, "q:Close");
+}
+
 /// An invitation comes before the text of the message, with its time on the
 /// clock of the user.
 #[test]

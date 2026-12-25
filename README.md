@@ -403,7 +403,7 @@ shows everything as it is.
 ### Key bindings
 
 - `?` or `F1` lists the keys of the current view. While composing, `?` is text in a field, and `F1` works everywhere.
-- `.` opens a menu of everything that can be done with the selected or open message, each with its key. Pick with `Up`/`Down` and `Enter`, or press the key.
+- `.` opens a menu of everything that can be done with the selected or open message, each with its key. Pick with `Up`/`Down` and `Enter`, or press the key. What is rarely needed has no key and is at the end: the menu also [saves the message as an `.eml` file](#saving-a-message).
 - `Ctrl+Q` quits to the shell.
 - `Enter`/`Right` opens the selected message; `Esc`/`Left` closes the viewer.
 - `d`, `Delete`, or `Backspace` schedule the message for deletion.
@@ -543,6 +543,14 @@ silently dropped. Replying does not — a reply carries the quoted text, not the
 files that came with it. Inline images stay behind on a forward as well: the
 quoted body no longer references them, so carrying them over would attach a
 signature logo to every forwarded newsletter.
+
+### Saving a message
+
+*Save as an .eml file* in the menu (`.`) saves the original message with all of its
+headers and attachments. The file has exactly the bytes the server has, so signatures stay valid and `git am` can
+apply a patch. It is named after the subject and goes to the download folder
+unless you type another path. If you enter a folder, the file is created in there,
+and an existing file is never overwritten.
 
 ### OpenPGP
 

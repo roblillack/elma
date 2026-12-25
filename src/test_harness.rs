@@ -750,6 +750,10 @@ impl MailBackend for FixtureBackend {
             .ok_or_else(|| anyhow!("no such message: {message_id}"))
     }
 
+    fn load_raw_message(&self, message_id: MessageId) -> Result<Vec<u8>> {
+        Ok(format!("Message-ID: <{message_id}@example.com>\r\n\r\nHello\r\n").into_bytes())
+    }
+
     fn apply_actions(&self, actions: Vec<Action>) -> Result<Receiver<ActionStatus>> {
         let (sender, receiver) = mpsc::channel();
         for action in actions {
