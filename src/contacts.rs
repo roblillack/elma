@@ -1,7 +1,7 @@
 //! The people to suggest as recipients: those the user has written to, which
 //! are remembered in a file, and those in the messages that are loaded.
 
-use crate::backend::compose_address;
+use crate::{backend::compose_address, paths};
 use anyhow::{Context, Result};
 use lettre::Address;
 use serde::{Deserialize, Serialize};
@@ -112,11 +112,9 @@ impl AddressBook {
         }
     }
 
-    /// `~/.elma/recipients.toml`, or nowhere without a home directory.
+    /// `recipients.toml` among the state, or nowhere without a home directory.
     pub(crate) fn at_default_path() -> Self {
-        std::env::home_dir().map_or_else(Self::default, |home| {
-            Self::new(home.join(".elma").join("recipients.toml"))
-        })
+        paths::state_file("recipients.toml").map_or_else(Self::default, Self::new)
     }
 
     /// Remember a message to `recipients`.

@@ -31,9 +31,9 @@ setting up an email account:
 cargo run -- --demo
 ```
 
-Without that flag the application loads accounts from `~/.elmarc` -- on
-Windows, `%USERPROFILE%\.elmarc`. Multiple accounts are supported via the
-`[[accounts]]` table:
+Without that flag the application loads accounts from
+`~/.config/elma/config.toml` -- on Windows, `%APPDATA%\elma\config.toml`; see
+[Files](#files). Multiple accounts are supported via the `[[accounts]]` table:
 
 ```toml
 [[accounts]]
@@ -59,8 +59,7 @@ Supported backends are:
 An account that is not configured properly is listed all the same. Opening it
 shows what is wrong; the other accounts are not affected.
 
-`--config <path>` reads another file instead of `~/.elmarc`, also together with
-`--login`.
+`--config <path>` reads another file instead, also together with `--login`.
 
 To start with a new message, say what is known about it already:
 
@@ -92,7 +91,7 @@ add one and offers the demo mailbox. That one needs no network access, and new
 mock messages arrive every few seconds to keep the inbox active.
 
 A file with a password or token in it should be yours alone to read
-(`chmod 600 ~/.elmarc`). On Unix, Elma warns at startup if the group or others
+(`chmod 600 ~/.config/elma/config.toml`). On Unix, Elma warns at startup if the group or others
 have access to it.
 
 `name` is what the account is called within Elma. For mail to go out under your
@@ -169,7 +168,7 @@ name = "Fastmail"
 backend = "jmap"
 username = "user@fastmail.com"
 # No credential here: Elma signs in through the browser the first time it
-# starts, and keeps the token in ~/.elma/oauth.toml.
+# starts, and keeps the token in a file of its own.
 
 [[accounts]]
 name = "Work"
@@ -238,9 +237,9 @@ the middle, and the token never passes through one:
 - The authorization code comes back to a listener on `127.0.0.1` and is
   redeemed with PKCE ([RFC 7636][rfc7636]), which is what makes a code
   intercepted on the way back useless to anyone else.
-- The tokens land in `~/.elma/oauth.toml` (mode `0600`), not in `~/.elmarc`. A
-  refresh token, where the server issues one, means this is a one-off: access
-  tokens are renewed as they expire.
+- The tokens land in `~/.local/state/elma/oauth.toml` (mode `0600`), not in the
+  configuration. A refresh token, where the server issues one, means this is a
+  one-off: access tokens are renewed as they expire.
 
 None of this is Fastmail-specific — any JMAP server publishing the same metadata
 works the same way, and `scopes = ["..."]` names the scope to ask for if Elma
@@ -266,6 +265,33 @@ they accept. So a Fastmail account over JMAP either signs in through the browser
 letting the login fail later. An app-specific password is still the credential to
 use for Fastmail over IMAP, with an `imap` account.
 
+### Files
+
+Elma follows the [XDG Base Directory Specification][xdg], on macOS as well:
+
+| What | Where | On Windows |
+| --- | --- | --- |
+| Configuration | `$XDG_CONFIG_HOME/elma/config.toml` | `%APPDATA%\elma` |
+| People you have written to | `$XDG_STATE_HOME/elma/recipients.toml` | `%LOCALAPPDATA%\elma` |
+| Tokens of JMAP accounts | `$XDG_STATE_HOME/elma/oauth.toml` | `%LOCALAPPDATA%\elma` |
+
+Without these variables, that is `~/.config` and `~/.local/state`.
+
+Up to version 0.4, the configuration was `~/.elmarc`, and the other files were in
+`~/.elma`. They are still used as long as the new ones do not exist. To move them,
+quit Elma and run:
+
+```bash
+mkdir -p ~/.config/elma ~/.local/state/elma
+mv ~/.elmarc ~/.config/elma/config.toml
+mv ~/.elma/recipients.toml ~/.elma/oauth.toml ~/.local/state/elma/
+```
+
+If you keep signatures in `~/.elma`, they stay where the configuration says they
+are.
+
+[xdg]: https://specifications.freedesktop.org/basedir-spec/latest/
+
 ### Server certificates
 
 Every backend accepts what your operating system trusts. A CA that you or your
@@ -288,7 +314,7 @@ keystrokes is the one that stands out.
 Which of the two the terminal is showing is worked out at startup, by asking the
 terminal for its background colour (the `OSC 11` query). Terminals that do not
 answer fall back to the `COLORFGBG` environment variable, and then to assuming a
-dark background. Say so in `~/.elmarc` to skip the question:
+dark background. Say so in the configuration to skip the question:
 
 ```toml
 # "dark", "light", "mono", or "auto" to ask the terminal. Default: auto.
@@ -319,7 +345,7 @@ the menu of what can be done with a message.
 
 A terminal that reports the mouse does not select text with it. Most still do
 while `Shift` is held. To leave the mouse to the terminal altogether, put this
-in `~/.elmarc`:
+in the configuration:
 
 ```toml
 # Default: true.
@@ -448,8 +474,8 @@ When viewing a special mailbox (Archive, Spam, Trash), the primary action key fo
 
 While you type in _To_, _Cc_ or _Bcc_, Elma suggests people you have written to
 and people in the loaded messages: `Down` selects one, and `Enter` or `Tab`
-takes it. Whom you write to is remembered in `~/.elma/recipients.toml`, a file
-only you can read; delete it to start over.
+takes it. Whom you write to is remembered in `~/.local/state/elma/recipients.toml`,
+a file only you can read; delete it to start over.
 
 `Enter` on the body of a message in the compose view opens it in your editor:
 the one `editor` names in the configuration, or else `$VISUAL`, or else
@@ -464,8 +490,8 @@ description.
 **Signature.** An account can have a signature in HTML, in plain text, or both:
 
 ```toml
-signature = "~/.elma/signature.html"
-signature_text = "~/.elma/signature.txt"
+signature = "~/.config/elma/signature.html"
+signature_text = "~/.config/elma/signature.txt"
 ```
 
 In plain text, Elma puts the usual separator, a line with `-- `, above the
@@ -628,7 +654,7 @@ your formatting comes to without HTML. It is wrapped at 72 columns, as mailing
 lists ask, rather than the 80 of the text that accompanies HTML.
 
 Mailing lists that turn HTML away, or that you would rather not send it to, can
-be made plain text by default in `~/.elmarc`:
+be made plain text by default in the configuration:
 
 ```toml
 # An address is matched as a whole, "@domain" matches every address there.

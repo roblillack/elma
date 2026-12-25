@@ -25,6 +25,7 @@
 //! open mail clients, draft-ietf-mailmaint-oauth-public, which is what FastMail
 //! implements.
 
+use crate::paths;
 use anyhow::{Context, Result, anyhow, bail};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::Utc;
@@ -169,13 +170,13 @@ impl TokenStore {
         Self { path: path.into() }
     }
 
-    /// `~/.elma/oauth.toml`, kept out of `~/.elmarc` so the configuration file
-    /// stays something one can paste into a bug report.
+    /// `oauth.toml`, kept out of the configuration file so that one stays
+    /// something one can paste into a bug report.
     pub fn at_default_path() -> Result<Self> {
-        let home = std::env::home_dir().ok_or_else(|| {
+        let path = paths::state_file("oauth.toml").ok_or_else(|| {
             anyhow!("there is no home directory, so there is nowhere to keep the sign-in")
         })?;
-        Ok(Self::new(home.join(".elma").join("oauth.toml")))
+        Ok(Self::new(path))
     }
 
     pub fn path(&self) -> &Path {

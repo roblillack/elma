@@ -50,6 +50,8 @@ mod model;
 mod mouse;
 #[path = "../../src/openpgp/mod.rs"]
 mod openpgp;
+#[path = "../../src/paths.rs"]
+mod paths;
 #[path = "../../src/signatures.rs"]
 mod signatures;
 #[path = "../../src/test_harness.rs"]

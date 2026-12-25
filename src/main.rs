@@ -12,6 +12,7 @@ mod mailto;
 mod model;
 mod mouse;
 mod openpgp;
+mod paths;
 mod signatures;
 mod terminal;
 #[cfg(test)]
@@ -227,7 +228,7 @@ struct Options {
     no_colour: bool,
     /// Sign in instead of starting, to the account named, if one is.
     login: Option<Option<String>>,
-    /// The configuration file to read instead of `~/.elmarc`.
+    /// The configuration file to read instead of the usual one.
     config: Option<PathBuf>,
     /// The message to start with.
     compose: Option<NewMessage>,
@@ -386,7 +387,8 @@ OPTIONS:
                            (also honours the NO_COLOR environment variable)
     -L, --login [ACCOUNT]  Sign in to a JMAP account in the browser and
                            store the token, then exit
-        --config <PATH>    Read this configuration file instead of ~/.elmarc
+        --config <PATH>    Read this configuration file instead of
+                           ~/.config/elma/config.toml
         --to <ADDRESS>     Start with a new message to this address
         --cc <ADDRESS>     ... with a copy to this one
         --bcc <ADDRESS>    ... with a blind copy to this one
@@ -423,8 +425,8 @@ impl Accounts {
     }
 }
 
-/// The configuration file of this run: `~/.elmarc`, or the one `--config`
-/// names.
+/// The configuration file of this run: the one `--config` names, or else the
+/// one in the [usual place](paths::config_file).
 struct ConfigFile {
     /// `None` if there is no home directory to look in.
     path: Option<PathBuf>,
@@ -437,7 +439,7 @@ impl ConfigFile {
     fn new(named: Option<PathBuf>) -> Self {
         Self {
             named: named.is_some(),
-            path: named.or_else(default_config_path),
+            path: named.or_else(paths::config_file),
         }
     }
 
@@ -511,7 +513,7 @@ impl std::fmt::Display for ConfigFile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.path {
             Some(path) => path.display().fmt(f),
-            None => f.write_str(".elmarc"),
+            None => f.write_str(paths::CONFIG_FILE),
         }
     }
 }
@@ -1222,12 +1224,6 @@ fn account_label(entry: &AccountConfig, index: usize) -> String {
         .unwrap_or_else(|| format!("accounts[{index}]"))
 }
 
-/// `.elmarc` in the home directory: `$HOME` on Unix, the user profile
-/// (`%USERPROFILE%`) on Windows, where `HOME` is usually not set at all.
-fn default_config_path() -> Option<PathBuf> {
-    std::env::home_dir().map(|home| home.join(".elmarc"))
-}
-
 /// The `[pgp]` table.  Every field is optional: with none of them, GnuPG's
 /// keyring and agent are used if GnuPG's home directory exists.
 #[derive(Debug, Default, Deserialize)]
@@ -1871,7 +1867,7 @@ mod tests {
         assert_eq!(config.theme.as_deref(), Some("mono"));
     }
 
-    /// Unlike `~/.elmarc`, whose absence starts the demo mailbox.
+    /// Unlike the usual one, whose absence starts the demo mailbox.
     #[test]
     fn a_configuration_file_named_on_the_command_line_has_to_exist() {
         let directory = tempfile::tempdir().expect("a temporary directory");

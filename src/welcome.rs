@@ -94,8 +94,11 @@ mod tests {
 
     #[test]
     fn the_shell_gets_the_same_instructions() {
-        let text = plain_text("/home/ada/.elmarc");
-        assert!(text.contains("\n\n    /home/ada/.elmarc\n\n"), "{text}");
+        let text = plain_text("/home/ada/.config/elma/config.toml");
+        assert!(
+            text.contains("\n\n    /home/ada/.config/elma/config.toml\n\n"),
+            "{text}"
+        );
         assert!(text.contains("\n    backend = \"gmail\"\n"), "{text}");
     }
 }

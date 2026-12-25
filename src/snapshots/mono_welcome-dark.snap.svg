@@ -6,8 +6,8 @@
 <text x="0" y="175" fill="#d3d7cf" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">               ┃ No account is configured yet. To read your mail, add one to       ┃                </text>
 <text x="0" y="195" fill="#d3d7cf" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">               ┃                                                                   ┃                </text>
 <text x="0" y="215" fill="#d3d7cf" textLength="170" lengthAdjust="spacingAndGlyphs" xml:space="preserve">               ┃ </text>
-<text x="170" y="215" fill="#d3d7cf" textLength="190" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">  /home/ada/.elmarc</text>
-<text x="360" y="215" fill="#d3d7cf" textLength="640" lengthAdjust="spacingAndGlyphs" xml:space="preserve">                                               ┃                </text>
+<text x="170" y="215" fill="#d3d7cf" textLength="360" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">  /home/ada/.config/elma/config.toml</text>
+<text x="530" y="215" fill="#d3d7cf" textLength="470" lengthAdjust="spacingAndGlyphs" xml:space="preserve">                              ┃                </text>
 <text x="0" y="235" fill="#d3d7cf" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">               ┃                                                                   ┃                </text>
 <text x="0" y="255" fill="#d3d7cf" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">               ┃ For example:                                                      ┃                </text>
 <text x="0" y="275" fill="#d3d7cf" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">               ┃                                                                   ┃                </text>
