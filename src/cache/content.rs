@@ -83,6 +83,7 @@ impl ContentStore {
         let path = self.path(parts);
         let checksum = checksum(parts, content);
         let mut used = self.lock();
+        let replaced = fs::metadata(&path).map_or(0, |metadata| metadata.len());
         let mut attempts = 1;
         loop {
             match self.write(&path, &[&checksum, content]) {
@@ -97,14 +98,11 @@ impl ContentStore {
         let Some(limit) = self.limit else {
             return Ok(());
         };
-        let total = match *used {
-            Some(used) => used + size,
-            None => files(&self.folder).iter().map(|file| file.size).sum(),
+        let total = used.map(|used| used.saturating_sub(replaced) + size);
+        *used = match total {
+            Some(total) if total <= limit => Some(total),
+            _ => Some(self.shrink(limit, Some((&path, size)))),
         };
-        *used = Some(total);
-        if total > limit {
-            *used = Some(self.shrink(limit, Some((&path, size))));
-        }
         Ok(())
     }
 
@@ -209,17 +207,34 @@ impl ContentStore {
     }
 
     fn delete(&self, path: &Path) -> io::Result<()> {
-        // Counted again when the next message comes in.
         let mut used = self.lock();
-        *used = None;
-        let deleted = if path.is_dir() {
+        let metadata = match fs::metadata(path) {
+            Ok(metadata) => metadata,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(err),
+        };
+        let size = match *used {
+            Some(_) if metadata.is_dir() => files(path).iter().map(|file| file.size).sum(),
+            _ => metadata.len(),
+        };
+        let deleted = if metadata.is_dir() {
             fs::remove_dir_all(path)
         } else {
             fs::remove_file(path)
         };
         match deleted {
-            Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err),
-            _ => Ok(()),
+            Ok(()) => {
+                *used = used.map(|used| used.saturating_sub(size));
+                Ok(())
+            }
+            Err(err) => {
+                // Counted again when the next message comes in.
+                *used = None;
+                match err.kind() {
+                    io::ErrorKind::NotFound => Ok(()),
+                    _ => Err(err),
+                }
+            }
         }
     }
 }
@@ -411,6 +426,27 @@ mod tests {
         assert!(new.exists());
         assert!(!left_behind.exists());
         assert!(store.get(&["a", "1"]).unwrap().is_some());
+    }
+
+    /// Counting takes a look at every single file.
+    #[test]
+    fn deleting_messages_does_not_make_it_count_again() {
+        let size = (CHECKSUM + 1) as u64;
+        let (_folder, store) = store(Some(100 * size));
+        for path in [["a", "1"], ["a", "2"], ["b", "1"], ["b", "2"], ["c", "1"]] {
+            store.put(&path, b"x").unwrap();
+        }
+        let used = || *store.used.lock().unwrap();
+        assert_eq!(used(), Some(5 * size));
+        store.remove(&["never", "there"]).unwrap();
+        assert_eq!(used(), Some(5 * size));
+        store.remove(&["a"]).unwrap();
+        assert_eq!(used(), Some(3 * size));
+        store.retain(&["b"], |name| name == "2").unwrap();
+        assert_eq!(used(), Some(2 * size));
+        // Nor does loading one again.
+        store.put(&["b", "2"], b"x").unwrap();
+        assert_eq!(used(), Some(2 * size));
     }
 
     #[test]
