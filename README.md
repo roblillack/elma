@@ -57,6 +57,9 @@ Supported backends are:
 - `demo`: A mock backend that generates fake messages for demonstration
   purposes.
 
+`gmail` and `jmap` can do more than `imap`, so use them where you can. See
+[Which backend to use](#which-backend-to-use).
+
 An account that is not configured properly is listed all the same. Opening it
 shows what is wrong; the other accounts are not affected.
 
@@ -122,6 +125,36 @@ The command is run by `sh` (`cmd` on Windows) each time Elma starts, before the
 interface comes up, so it can ask for a passphrase. The first line it prints is
 the credential. If it fails or prints nothing, Elma says so and does not start.
 Each is used in place of `password` or `token`; setting both is an error.
+
+### Which backend to use
+
+IMAP works with nearly every server, but it only knows folders of messages. Where
+there is something better, Elma can do more:
+
+| | `gmail` | `jmap` | `imap` |
+| --- | --- | --- | --- |
+| [Threads](#threads) in an open message | across folders | across folders | in the open folder |
+| Archive, Sent, Trash and so on | known | named by the server | named by the server, or guessed |
+| Labels | yes | the other folders a message is in | no |
+| Sending | SMTP, already set up | JMAP, nothing to set up | SMTP, to be set up |
+| Copy in Sent | kept by the server | kept by the server | uploaded separately |
+| Your name and signature | from the configuration | also from the server | from the configuration |
+| Signing in | app password | browser, token or password | password |
+| Web interface (`O`) | yes | Fastmail, others to be set up | no |
+
+So use `gmail` for Gmail, and `jmap` for Fastmail and any other server that offers
+it, such as Stalwart or Cyrus. `imap` is for everything else.
+
+The difference shows most in conversations. Your own answers are in Sent, and what
+you are done with is in the archive. Gmail and JMAP servers keep track of which
+messages belong together, so Elma can ask for all of them at once. With plain
+IMAP, it would have to search one folder after the other, which many servers are
+slow at, so there a thread ends where the folder does.
+
+For Gmail, Elma looks for the thread in _All Mail_, over a second connection that
+it opens with the first message you read. If you have turned off _Show in IMAP_
+for _All Mail_ in Gmail's label settings, threads are limited to the open folder.
+An `imap` account on a Gmail server gets the same treatment as a `gmail` one.
 
 ### IMAP accounts
 
@@ -383,6 +416,14 @@ An open message that is part of a thread shows a small map of it next to the
 headers: what the message answers, the answers to it, and the other answers next
 to it. Unread ones stand out. `+3 more` in the frame says how many messages are
 left out: at the top those before the open one, at the bottom those after it. Click a message to open it. The map is left out if the window is too small.
+
+With a `gmail` or `jmap` account, the map and `n` / `p` also cover the messages of
+the thread that are in other folders, such as your own answers and what has been
+archived. They are looked up when you open a message and are dimmed in the map.
+Drafts, spam and what is in the trash are left out. You can read, answer and
+forward such a message, but to star, move or delete it, go to its folder. See
+[Which backend to use](#which-backend-to-use) for why `imap` accounts do not have
+this.
 
 `t` switches between threads and messages in the order they arrived. `v` folds
 the selected thread into its first message, or unfolds it, and `V` does so with

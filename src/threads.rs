@@ -5,8 +5,8 @@
 //! A message that is referred to but not in the mailbox still holds the answers
 //! to it together.  The tree is drawn the way Mutt does it.
 
-use crate::model::Message;
-use std::collections::HashMap;
+use crate::model::{Message, MessageId};
+use std::collections::{HashMap, HashSet};
 
 /// What decides where in the list a thread goes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
@@ -185,6 +185,118 @@ struct Thread {
     last: usize,
 }
 
+/// The thread of the open message, with what is in other folders.
+#[derive(Default)]
+pub(crate) struct WholeThread {
+    pub(crate) messages: Vec<Message>,
+    /// Which of `messages` the open mailbox lists.
+    pub(crate) listed: Vec<bool>,
+    /// The thread, with `index` being the place in `messages`.
+    rows: Vec<ListRow>,
+}
+
+impl WholeThread {
+    /// The thread of the message `open`, out of the messages in a mailbox, whose
+    /// threads are `threads`, and those `found` elsewhere.
+    ///
+    /// What is in both is taken from the mailbox.
+    pub(crate) fn new(
+        mailbox: &[Message],
+        threads: &[ListRow],
+        found: &[Message],
+        open: MessageId,
+        order: ThreadOrder,
+    ) -> Self {
+        let found_ids: HashSet<MessageId> = found.iter().map(|message| message.id).collect();
+        // Those found, and those they answer.
+        let found_headers: HashSet<&str> = found
+            .iter()
+            .flat_map(|message| message.thread.id.iter().chain(&message.thread.ancestors))
+            .map(String::as_str)
+            .collect();
+        let belongs = |row: &ListRow| {
+            let Message { id, thread, .. } = &mailbox[row.index];
+            *id == open
+                || found_ids.contains(id)
+                || (thread.id.iter().chain(&thread.ancestors))
+                    .any(|id| found_headers.contains(id.as_str()))
+        };
+        // Threads that are apart in the mailbox can be one with what was found.
+        let mut here: Vec<usize> = threads
+            .chunk_by(|a, b| a.thread == b.thread)
+            .filter(|thread| thread.iter().any(belongs))
+            .flatten()
+            .map(|row| row.index)
+            .collect();
+        here.sort_unstable();
+
+        let mut messages: Vec<Message> = here.iter().map(|&at| mailbox[at].clone()).collect();
+        let listed_count = messages.len();
+        for message in found {
+            if !messages.iter().any(|known| is_copy(known, message)) {
+                messages.push(message.clone());
+            }
+        }
+        let mut entries: Vec<(Message, bool)> = messages
+            .into_iter()
+            .enumerate()
+            .map(|(at, message)| (message, at < listed_count))
+            .collect();
+        // The mailbox has an order of its own, which says nothing about the
+        // messages that are not in it.
+        if entries.len() > listed_count {
+            entries.sort_by_key(|(message, _)| message.sent);
+        }
+        let (messages, listed): (Vec<_>, Vec<_>) = entries.into_iter().unzip();
+
+        let everything: Vec<usize> = (0..messages.len()).collect();
+        let rows = arrange(&messages, &everything, order)
+            .chunk_by(|a, b| a.thread == b.thread)
+            .find(|thread| thread.iter().any(|row| messages[row.index].id == open))
+            .map(<[ListRow]>::to_vec)
+            .unwrap_or_default();
+        Self {
+            messages,
+            listed,
+            rows,
+        }
+    }
+
+    /// The part of it around the message `open`, in `max_rows` or less.
+    pub(crate) fn map(&self, open: MessageId, max_rows: usize) -> Option<ThreadMap> {
+        let row = self.rows.get(self.position(open)?)?;
+        ThreadMap::new(&self.rows, row.index, max_rows)
+    }
+
+    /// The message `offset` further on than the message `from`.
+    pub(crate) fn beside(&self, from: MessageId, offset: isize) -> Option<MessageId> {
+        let at = self.position(from)?.checked_add_signed(offset)?;
+        Some(self.messages[self.rows.get(at)?.index].id)
+    }
+
+    /// The first message that the open mailbox lists.
+    pub(crate) fn first_listed(&self) -> Option<MessageId> {
+        let mut places = self.rows.iter().map(|row| row.index);
+        let first = places.find(|&at| self.listed[at])?;
+        Some(self.messages[first].id)
+    }
+
+    fn position(&self, id: MessageId) -> Option<usize> {
+        self.rows
+            .iter()
+            .position(|row| self.messages[row.index].id == id)
+    }
+}
+
+/// Whether both are the same message, if maybe in different folders.
+fn is_copy(a: &Message, b: &Message) -> bool {
+    a.id == b.id
+        || match (&a.thread.id, &b.thread.id) {
+            (None, None) => a.sent == b.sent && a.size == b.size,
+            (a, b) => a == b,
+        }
+}
+
 /// The open message with what is around it in its thread.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct ThreadMap {
@@ -200,7 +312,7 @@ pub(crate) struct ThreadMap {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct MapRow {
     pub(crate) tree: String,
-    /// The message, by its place in the mailbox.
+    /// The message, by its place in what the thread was made from.
     pub(crate) index: usize,
     /// Whether it is the open one.
     pub(crate) open: bool,
@@ -254,7 +366,7 @@ impl ThreadMap {
 
 /// The places in `thread` of a message and those right around it: what it
 /// answers, the answers to it and the other answers next to it, starting with
-/// what matters most.
+/// what matters most.  The rest of the thread comes after that, from near to far.
 fn nearest(thread: &[ListRow], place: usize) -> Vec<usize> {
     let row = &thread[place];
     let parent_of = |row: &ListRow| {
@@ -280,6 +392,11 @@ fn nearest(thread: &[ListRow], place: usize) -> Vec<usize> {
         found.extend(grandparent.take());
     }
     found.extend(grandparent);
+
+    let mut rest: Vec<usize> = (0..thread.len()).filter(|at| !found.contains(at)).collect();
+    // Of two that are just as far away, the later one.
+    rest.sort_by_key(|&at| (at.abs_diff(place), at < place));
+    found.extend(rest);
     found
 }
 
@@ -593,6 +710,30 @@ mod tests {
     }
 
     #[test]
+    fn the_map_of_a_long_thread_is_full() {
+        let messages = [
+            message("a", &[], "A"),
+            message("b", &["a"], "A"),
+            message("c", &["b"], "A"),
+            message("d", &["c"], "A"),
+            message("e", &["d"], "A"),
+            message("f", &["e"], "A"),
+        ];
+        assert_eq!(
+            map(&messages, "a", 4),
+            ["[a]", "└─>b", "  └─>c", "    └─>d", "+0 +2"]
+        );
+        assert_eq!(
+            map(&messages, "f", 4),
+            ["c", "└─>d", "  └─>e", "    └─>[f]", "+2 +0"]
+        );
+        assert_eq!(
+            map(&messages, "c", 5),
+            ["a", "└─>b", "  └─>[c]", "    └─>d", "      └─>e", "+0 +1"]
+        );
+    }
+
+    #[test]
     fn the_map_does_without_the_first_message() {
         let messages = [
             message("x", &["gone"], "A"),
@@ -604,6 +745,51 @@ mod tests {
         assert_eq!(map(&messages, "y", 2), ["├─>[y]", "└─>z", "+1 +0"]);
         assert!(map(&messages, "alone", 9).is_empty());
         assert_eq!(map(&messages[..2], "y", 2), ["┌─>x", "└─>[y]", "+0 +0"]);
+    }
+
+    #[test]
+    fn a_thread_is_whole_with_what_is_in_other_folders() {
+        let at = |minute: i64, message: Message| Message {
+            id: minute as MessageId + 1,
+            sent: OffsetDateTime::UNIX_EPOCH + time::Duration::minutes(minute),
+            ..message
+        };
+        let root = at(0, message("root", &[], "A"));
+        let first = at(1, message("first", &["root"], "A"));
+        let mine = at(2, message("mine", &["root"], "A"));
+        let reply = at(3, message("reply", &["mine"], "A"));
+        let other = at(4, message("other", &[], "B"));
+        // The answer to `mine` says nothing about `root`, so in the mailbox it
+        // is a thread of its own.
+        let mailbox = [first.clone(), reply.clone(), other.clone()];
+        let threads = arrange(&mailbox, &[0, 1, 2], ThreadOrder::Latest);
+        let whole = |found: &[Message], open: &Message| {
+            let whole = WholeThread::new(&mailbox, &threads, found, open.id, ThreadOrder::Latest);
+            let rows = whole.rows.iter().map(|row| {
+                let name = whole.messages[row.index].thread.id.as_deref().unwrap();
+                let mark = if whole.listed[row.index] { "" } else { "*" };
+                format!("{}{name}{mark}", row.tree)
+            });
+            (rows.collect::<Vec<_>>(), whole)
+        };
+
+        assert_eq!(whole(&[], &reply).0, ["reply"]);
+        // The copy of `first` has another id, being in another folder.
+        let copy = Message {
+            id: 99,
+            ..first.clone()
+        };
+        let found = [root.clone(), copy, mine.clone(), reply.clone()];
+        for open in [&first, &reply, &mine] {
+            let (rows, whole) = whole(&found, open);
+            assert_eq!(rows, ["root*", "├─>first", "└─>mine*", "  └─>reply"]);
+            assert_eq!(whole.first_listed(), Some(first.id));
+            assert_eq!(whole.beside(root.id, 1), Some(first.id));
+            assert_eq!(whole.beside(reply.id, 1), None);
+            assert_eq!(whole.beside(root.id, -1), None);
+            assert_eq!(whole.map(open.id, 9).unwrap().count, 4);
+        }
+        assert_eq!(whole(&found, &other).0, ["other"]);
     }
 
     #[test]

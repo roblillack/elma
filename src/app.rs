@@ -23,14 +23,14 @@ use crate::mailto::{Mailto, percent_decode};
 use crate::model::{
     Action, ActionType, MailboxKind, Message, MessageAttachment, MessageContent,
     MessageContentPart, MessageId, MessageStatus, SecurityInfo, ThreadIds, format_size,
-    padded_sender, short_sender,
+    padded_sender,
 };
 use crate::mouse::{CaptureMouse, Click, Clicks, ReleaseMouse, WHEEL_STEP};
 use crate::openpgp::prompt::{PassphraseQueue, PassphraseRequest, PendingPassphrase};
 use crate::scroll::Scroll;
 use crate::shell::{self, Outcome};
 use crate::signatures;
-use crate::threads::{self, ListRow, ThreadMap, ThreadSettings};
+use crate::threads::{self, ListRow, MapRow, ThreadMap, ThreadSettings, WholeThread};
 use crate::unsubscribe::{self, Unsubscribe};
 use anyhow::{Context, Result, anyhow};
 use crossterm::{
@@ -560,6 +560,8 @@ pub struct AccountState {
     connected: bool,
     /// Message body being fetched for this account, if any.
     message_loader: Option<MessageLoadOperation>,
+    /// The thread of the open message.
+    open_thread: OpenThread,
     scheduled_actions: Vec<Action>,
     /// Said once in the status line, when the mailbox has loaded.
     notice: Option<String>,
@@ -568,6 +570,17 @@ pub struct AccountState {
     /// tell whether that list is still the one on screen.
     mailbox_generation: u64,
     search: Option<SearchState>,
+}
+
+/// The thread of the open message, as far as it is known.
+#[derive(Default)]
+struct OpenThread {
+    /// What the backend came up with, in the open mailbox or any other.
+    found: Vec<Message>,
+    /// The backend looking for that.
+    lookup: Option<Receiver<Result<Vec<Message>, String>>>,
+    /// That together with what is in the mailbox.
+    whole: WholeThread,
 }
 
 /// Which screen the UI is currently rendering.
@@ -1051,7 +1064,9 @@ pub(crate) struct MessageLayout {
 /// Snapshot of the currently opened message.
 pub(crate) struct MessageViewState {
     pub(crate) message_id: MessageId,
-    pub(crate) message_index: usize,
+    /// Its place in the mailbox.  `None` for a message of the thread that is
+    /// in another folder, which can be read and answered, but no more.
+    pub(crate) message_index: Option<usize>,
     pub(crate) message: Message,
     pub(crate) content: MessageContent,
     pub(crate) body: Vec<BodySection>,
@@ -3129,6 +3144,7 @@ impl App {
                     reselect: None,
                     connected: false,
                     message_loader: None,
+                    open_thread: OpenThread::default(),
                     scheduled_actions: Vec::new(),
                     notice: None,
                     current_mailbox: MailboxKind::Inbox,
@@ -3490,7 +3506,7 @@ impl App {
                 return self.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
             }
             Click::Nothing | Click::MessageText => {}
-            Click::InThread(index) => self.open_message_at(index),
+            Click::InThread(id) => self.open_thread_message(id),
             Click::Message(index) => {
                 self.leave_search_field()?;
                 if self.mailbox.selected == Some(index) {
@@ -3715,7 +3731,7 @@ impl App {
             return;
         }
         if self.target_message().is_none() {
-            self.mailbox.status_line = Some("Message is still loading.".to_string());
+            self.explain_missing_target();
             return;
         }
         self.open_folder_picker(FolderPurpose::Move);
@@ -3836,10 +3852,11 @@ impl App {
     /// Everything there is to do with the open or selected message, as things
     /// stand.
     fn message_actions(&self) -> Vec<ActionItem> {
-        let Some(message) = self.target_message() else {
+        let Some(message) = self.message_to_read() else {
             return Vec::new();
         };
         let view = self.message_view.as_ref();
+        let is_listed = view.is_none_or(|view| view.message_index.is_some());
         let status = message.status;
         let scheduled = self
             .scheduled_actions
@@ -3859,14 +3876,16 @@ impl App {
         add(KeyCode::Char('a'), "Reply to all");
         add(KeyCode::Char('f'), "Forward");
 
-        add(
-            KeyCode::Char('s'),
-            if message.starred { "Unstar" } else { "Star" },
-        );
-        if message.important {
-            add(KeyCode::Char('-'), "Mark as not important");
-        } else {
-            add(KeyCode::Char('+'), "Mark as important");
+        if is_listed {
+            add(
+                KeyCode::Char('s'),
+                if message.starred { "Unstar" } else { "Star" },
+            );
+            if message.important {
+                add(KeyCode::Char('-'), "Mark as not important");
+            } else {
+                add(KeyCode::Char('+'), "Mark as important");
+            }
         }
         if view.is_none()
             && self.threads.enabled
@@ -3892,27 +3911,29 @@ impl App {
             add(KeyCode::Char('u'), label);
         }
 
-        // What is scheduled already does not need to be offered.
-        let coming_back = status == MessageStatus::PendingInbox;
-        match self.current_mailbox {
-            MailboxKind::Archive if coming_back => {}
-            MailboxKind::Archive => add(KeyCode::Char('y'), back),
-            _ if status == MessageStatus::Archived => {}
-            _ => add(KeyCode::Char('y'), "Archive"),
+        if is_listed {
+            // What is scheduled already does not need to be offered.
+            let coming_back = status == MessageStatus::PendingInbox;
+            match self.current_mailbox {
+                MailboxKind::Archive if coming_back => {}
+                MailboxKind::Archive => add(KeyCode::Char('y'), back),
+                _ if status == MessageStatus::Archived => {}
+                _ => add(KeyCode::Char('y'), "Archive"),
+            }
+            match self.current_mailbox {
+                MailboxKind::Trash if coming_back => {}
+                MailboxKind::Trash => add(KeyCode::Char('d'), back),
+                _ if status == MessageStatus::Deleted => {}
+                _ => add(KeyCode::Char('d'), "Delete"),
+            }
+            match self.current_mailbox {
+                MailboxKind::Spam if coming_back => {}
+                MailboxKind::Spam => add(KeyCode::Char('!'), "Not spam"),
+                _ if status == MessageStatus::Spam => add(KeyCode::Char('!'), "Not spam"),
+                _ => add(KeyCode::Char('!'), "Move to Spam"),
+            }
+            add(KeyCode::Char('m'), "Move to a folder...");
         }
-        match self.current_mailbox {
-            MailboxKind::Trash if coming_back => {}
-            MailboxKind::Trash => add(KeyCode::Char('d'), back),
-            _ if status == MessageStatus::Deleted => {}
-            _ => add(KeyCode::Char('d'), "Delete"),
-        }
-        match self.current_mailbox {
-            MailboxKind::Spam if coming_back => {}
-            MailboxKind::Spam => add(KeyCode::Char('!'), "Not spam"),
-            _ if status == MessageStatus::Spam => add(KeyCode::Char('!'), "Not spam"),
-            _ => add(KeyCode::Char('!'), "Move to Spam"),
-        }
-        add(KeyCode::Char('m'), "Move to a folder...");
         let may_have_html =
             view.is_none_or(|view| view.body.iter().any(|section| section.document.is_some()));
         if may_have_html {
@@ -3988,10 +4009,10 @@ impl App {
             if self.message_beside(view, -1).is_some() {
                 add(KeyCode::Char('k'), "Previous message");
             }
-            if self.message_in_thread(view.message_index, 1).is_some() {
+            if self.beside_in_thread(1).is_some() {
                 add(KeyCode::Char('n'), "Next in thread");
             }
-            if self.message_in_thread(view.message_index, -1).is_some() {
+            if self.beside_in_thread(-1).is_some() {
                 add(KeyCode::Char('p'), "Previous in thread");
             }
             add(KeyCode::Char('q'), "Close");
@@ -4290,6 +4311,7 @@ impl App {
             // A body still arriving for the mailbox we are leaving is of no use.
             account.message_loader = None;
             account.message_view = None;
+            account.open_thread = OpenThread::default();
             account.search = None;
             if account.current_mailbox != target {
                 account.mailbox.fold_all = self.threads.folded;
@@ -4483,6 +4505,7 @@ impl App {
         }
         self.poll_mailbox_loader();
         self.poll_message_loader();
+        self.poll_thread_lookup();
         // Every account's batches, not just the visible one's: a commit made
         // right before switching accounts settles in the account it was made
         // in, instead of waiting for the user to come back to it.
@@ -4522,6 +4545,7 @@ impl App {
             .current_account()
             .message_view
             .as_ref()
+            .filter(|view| view.message_index.is_some())
             .map(|view| view.message_id);
 
         loop {
@@ -5082,6 +5106,7 @@ impl App {
             Some(previous.min(last?))
         });
         self.normalize_scroll();
+        self.refresh_open_thread();
     }
 
     /// What is searched for, once there is something.
@@ -5114,12 +5139,10 @@ impl App {
             .unwrap_or_default()
     }
 
-    /// The message `offset` further on in the thread of the one at `index`.
-    fn message_in_thread(&self, index: usize, offset: isize) -> Option<usize> {
-        let thread = self.thread_of(index);
-        let at = thread.iter().position(|row| row.index == index)?;
-        let row = thread.get(at.checked_add_signed(offset)?)?;
-        Some(row.index)
+    /// The message `offset` further on in the thread of the open one.
+    fn beside_in_thread(&self, offset: isize) -> Option<MessageId> {
+        let open = self.message_view.as_ref()?.message_id;
+        self.open_thread.whole.beside(open, offset)
     }
 
     /// The first row of the thread after the one in `row`, or of the one
@@ -5240,6 +5263,33 @@ impl App {
                 .find(|msg| msg.id == view.message_id),
             None => self.selected_loaded_message(),
         }
+    }
+
+    /// The message to answer or to look at: the one a key acts on, or else the
+    /// open one, wherever that is.
+    fn message_to_read(&self) -> Option<&Message> {
+        match self.message_view.as_ref() {
+            Some(view) if view.message_index.is_none() => Some(&view.message),
+            _ => self.target_message(),
+        }
+    }
+
+    /// Say why there is no [`Self::target_message`].
+    fn explain_missing_target(&mut self) {
+        let is_elsewhere = |view: &MessageViewState| view.message_index.is_none();
+        if self.message_view.as_ref().is_some_and(is_elsewhere) {
+            self.report(self.not_listed());
+        } else {
+            self.mailbox
+                .status_line
+                .get_or_insert_with(|| "Message is still loading.".to_string());
+        }
+    }
+
+    /// What there is to say about a message from another folder.
+    fn not_listed(&self) -> String {
+        let mailbox = self.current_mailbox;
+        format!("This message is not listed in {mailbox}. It can only be read and answered here.")
     }
 
     fn target_message_mut(&mut self) -> Option<&mut Message> {
@@ -5368,15 +5418,24 @@ impl App {
         if self.has_scheduled_actions() {
             text.push_str(" $:Commit");
         }
-        text.push_str(" s:Star");
+        let is_listed = view.message_index.is_some();
+        if is_listed {
+            text.push_str(" s:Star");
+        }
         if !view.content.attachments.is_empty() {
             text.push_str(" S:SaveAttachment");
         }
         if view.unsubscribe.is_some() {
             text.push_str(" U:Unsubscribe");
         }
-        text.push_str(" +/=:Important -:NotImportant r:Reply f:Forward ");
-        text.push_str(&self.viewer_schedule_actions(&view.message));
+        if is_listed {
+            text.push_str(" +/=:Important -:NotImportant");
+        }
+        text.push_str(" r:Reply f:Forward");
+        if is_listed {
+            text.push(' ');
+            text.push_str(&self.viewer_schedule_actions(&view.message));
+        }
         text.push_str(" Up/Down/Space:Scroll");
 
         let mut entries = Vec::new();
@@ -6492,10 +6551,8 @@ impl App {
     /// Start loading the message on screen -- the selected one, outside the
     /// viewer -- so compose can be seeded from it.
     fn begin_compose_from_selected(&mut self, purpose: MessageLoadPurpose) {
-        let Some(message) = self.target_message().cloned() else {
-            self.mailbox
-                .status_line
-                .get_or_insert_with(|| "Message is still loading.".to_string());
+        let Some(message) = self.message_to_read().cloned() else {
+            self.explain_missing_target();
             return;
         };
 
@@ -7587,7 +7644,7 @@ impl App {
         }
         let is_there = self.message_view.is_some() || self.mailbox.selected.is_some();
         let message = if is_there {
-            let Some(id) = self.target_message().map(|message| message.id) else {
+            let Some(id) = self.message_to_read().map(|message| message.id) else {
                 self.report("Message is still loading.".to_string());
                 return;
             };
@@ -7634,7 +7691,7 @@ impl App {
 
     /// The open or selected message, or `None` after saying that there is none.
     fn message_at_hand(&mut self) -> Option<Message> {
-        let message = self.target_message().cloned();
+        let message = self.message_to_read().cloned();
         if message.is_none() {
             let is_there = self.message_view.is_some() || self.mailbox.selected.is_some();
             self.report(match is_there {
@@ -7802,7 +7859,8 @@ impl App {
         if self.browser_page.is_some() {
             return;
         }
-        let Some(message) = self.mailbox.messages.iter().find(|it| it.id == message_id) else {
+        let mut known = (self.mailbox.messages.iter()).chain(&self.open_thread.found);
+        let Some(message) = known.find(|it| it.id == message_id) else {
             return;
         };
         let subject = message.subject.clone();
@@ -8419,9 +8477,7 @@ impl App {
         }
 
         let Some(msg) = self.target_message_mut() else {
-            self.mailbox
-                .status_line
-                .get_or_insert_with(|| "Message is still loading.".to_string());
+            self.explain_missing_target();
             return;
         };
 
@@ -8442,9 +8498,7 @@ impl App {
         }
 
         let Some(msg) = self.target_message_mut() else {
-            self.mailbox
-                .status_line
-                .get_or_insert_with(|| "Message is still loading.".to_string());
+            self.explain_missing_target();
             return;
         };
 
@@ -8534,9 +8588,7 @@ impl App {
             return false;
         }
         let Some(message) = self.target_message() else {
-            self.mailbox
-                .status_line
-                .get_or_insert_with(|| "Message is still loading.".to_string());
+            self.explain_missing_target();
             return false;
         };
         let (message_id, current_status) = (message.id, message.status);
@@ -8561,10 +8613,14 @@ impl App {
 
     /// Everything in the thread of the open or selected message, as far as the
     /// list shows it: folded messages count, those that are no match of a
-    /// search do not.
+    /// search do not.  Neither does what is in other folders.
     fn shown_thread(&self) -> Vec<usize> {
         let index = match &self.message_view {
-            Some(view) => Some(view.message_index),
+            Some(view) => view.message_index.or_else(|| {
+                let id = self.open_thread.whole.first_listed()?;
+                let messages = &self.mailbox.messages;
+                messages.iter().position(|message| message.id == id)
+            }),
             None => self.real_selected_index(),
         };
         let Some(index) = index.filter(|index| {
@@ -8597,7 +8653,7 @@ impl App {
         if !self.threads.enabled {
             self.report(THREADS_ARE_OFF.to_string());
         } else if thread.is_empty() {
-            self.report("Message is still loading.".to_string());
+            self.explain_missing_target();
         } else {
             match letter {
                 'd' => self.schedule_thread(&thread, MailboxKind::Trash)?,
@@ -9057,9 +9113,14 @@ impl App {
             .iter()
             .enumerate()
             .find(|(_, msg)| msg.id == message_id)
-            .map(|(idx, msg)| (idx, msg.clone()));
+            .map(|(idx, msg)| (Some(idx), msg.clone()))
+            .or_else(|| {
+                let mut elsewhere = self.open_thread.found.iter();
+                let message = elsewhere.find(|msg| msg.id == message_id)?;
+                Some((None, message.clone()))
+            });
 
-        let Some((real_idx, mut message)) = found else {
+        let Some((message_index, mut message)) = found else {
             self.mailbox.status_line = Some("Message is no longer in this mailbox.".to_string());
             return;
         };
@@ -9078,7 +9139,7 @@ impl App {
         });
 
         // Schedule mark-as-read after 3 seconds if the message is unread.
-        let read_at = if message.status == MessageStatus::New {
+        let read_at = if message.status == MessageStatus::New && message_index.is_some() {
             Some(Instant::now() + std::time::Duration::from_secs(3))
         } else {
             None
@@ -9093,16 +9154,28 @@ impl App {
         // to the message the viewer is about to show, so the two agree.
         // Reading a folded thread unfolds it, so that the next message is the
         // next one in it.
-        if self.is_thread_folded(real_idx) {
-            self.set_thread_folded(real_idx, false);
+        if let Some(index) = message_index {
+            if self.is_thread_folded(index) {
+                self.set_thread_folded(index, false);
+            }
+            if let Some(row) = self.row_of(index) {
+                self.mailbox.selected = Some(row);
+            }
         }
-        if let Some(row) = self.row_of(real_idx) {
-            self.mailbox.selected = Some(row);
-        }
+
+        // Going from message to message in a thread, it stays known.
+        let is_known = self.message_view.is_some()
+            && self
+                .open_thread
+                .whole
+                .messages
+                .iter()
+                .any(|known| known.id == message_id);
+        let info_line = message_index.is_none().then(|| self.not_listed());
 
         self.message_view = Some(MessageViewState {
             message_id: message.id,
-            message_index: real_idx,
+            message_index,
             message,
             content,
             body,
@@ -9115,9 +9188,72 @@ impl App {
             unsubscribe,
             unformatted: false,
             all_headers: false,
-            info_line: None,
+            info_line,
             read_at,
         });
+        if !is_known {
+            self.begin_thread_lookup(message_id);
+        }
+        self.refresh_open_thread();
+    }
+
+    /// Ask the backend for the rest of the thread of a message, which can be in
+    /// other folders.
+    fn begin_thread_lookup(&mut self, message_id: MessageId) {
+        let backend = Arc::clone(&self.backend);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let found = backend.load_thread(message_id);
+            let _ = sender.send(found.map_err(|err| format!("{err:#}")));
+        });
+        self.open_thread = OpenThread {
+            lookup: Some(receiver),
+            ..OpenThread::default()
+        };
+    }
+
+    fn poll_thread_lookup(&mut self) {
+        let Some(lookup) = self.open_thread.lookup.as_ref() else {
+            return;
+        };
+        let result = match lookup.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => {
+                Err("the worker thread exited unexpectedly".to_string())
+            }
+        };
+        self.open_thread.lookup = None;
+        let Some(view) = self.message_view.as_mut() else {
+            return;
+        };
+        match result {
+            Ok(found) => {
+                self.open_thread.found = found;
+                self.refresh_open_thread();
+            }
+            Err(err) => {
+                view.info_line.get_or_insert_with(|| {
+                    format!("Failed to look up the rest of the thread: {err}")
+                });
+            }
+        }
+    }
+
+    /// Put the thread of the open message together again, after any of its
+    /// messages has changed.
+    fn refresh_open_thread(&mut self) {
+        let whole = match &self.message_view {
+            Some(view) => WholeThread::new(
+                &self.mailbox.messages,
+                &self.mailbox.threads,
+                &self.open_thread.found,
+                view.message_id,
+                self.threads.order,
+            ),
+            None => WholeThread::default(),
+        };
+        self.open_thread.whole = whole;
     }
 
     fn open_adjacent_message(&mut self, offset: isize) -> Result<()> {
@@ -9133,9 +9269,12 @@ impl App {
     }
 
     /// The row of the open message.  One the list does not show, because it is
-    /// no match of the search, counts as where the selection is.
+    /// no match of the search or in another folder, counts as where the
+    /// selection is.
     fn row_of_view(&self, view: &MessageViewState) -> Option<usize> {
-        self.row_of(view.message_index).or(self.mailbox.selected)
+        view.message_index
+            .and_then(|index| self.row_of(index))
+            .or(self.mailbox.selected)
     }
 
     /// The row `offset` below the one of the open message.
@@ -9167,13 +9306,15 @@ impl App {
         Ok(())
     }
 
-    /// Open a message by its place in the mailbox, whether or not the list
+    /// Open a message in the thread of the open one, whether or not the list
     /// shows it.
-    fn open_message_at(&mut self, index: usize) {
-        let Some(message) = self.mailbox.messages.get(index).cloned() else {
+    fn open_thread_message(&mut self, id: MessageId) {
+        let mut messages = self.open_thread.whole.messages.iter();
+        let Some(message) = messages.find(|message| message.id == id).cloned() else {
             return;
         };
-        if let Some(row) = self.row_of(index) {
+        let index = self.mailbox.messages.iter().position(|msg| msg.id == id);
+        if let Some(row) = index.and_then(|index| self.row_of(index)) {
             self.mailbox.selected = Some(row);
         }
         self.begin_message_load(message, MessageLoadPurpose::View, None);
@@ -9181,32 +9322,26 @@ impl App {
 
     /// What is around the open message in its thread, in `max_rows` or less.
     pub(crate) fn thread_map(&self, max_rows: usize) -> Option<ThreadMap> {
-        let index = self.message_view.as_ref()?.message_index;
-        ThreadMap::new(self.thread_of(index), index, max_rows)
+        let open = self.message_view.as_ref()?.message_id;
+        self.open_thread.whole.map(open, max_rows)
     }
 
-    /// Who wrote a message, in short, and whether it is unread.
-    pub(crate) fn map_entry(&self, index: usize) -> (String, bool) {
-        self.mailbox
-            .messages
-            .get(index)
-            .map(|message| {
-                let unread = message.status == MessageStatus::New;
-                (short_sender(&message.sender), unread)
-            })
-            .unwrap_or_default()
+    /// The message in a row of the map, and whether the mailbox lists it.
+    pub(crate) fn map_entry(&self, row: &MapRow) -> (&Message, bool) {
+        let whole = &self.open_thread.whole;
+        (&whole.messages[row.index], whole.listed[row.index])
     }
 
     /// Open the message `offset` further on in the thread of the open one,
     /// whether or not the list shows threads, or that message.
     fn open_in_thread(&mut self, offset: isize) {
-        let Some(view) = self.message_view.as_ref() else {
-            return;
-        };
-        if let Some(index) = self.message_in_thread(view.message_index, offset) {
-            self.open_message_at(index);
+        let is_looking = self.open_thread.lookup.is_some();
+        if let Some(id) = self.beside_in_thread(offset) {
+            self.open_thread_message(id);
         } else if let Some(view) = self.message_view.as_mut() {
-            view.info_line = Some(if offset > 0 {
+            view.info_line = Some(if is_looking {
+                "Still looking for the rest of the thread.".to_string()
+            } else if offset > 0 {
                 "This is the last message in the thread.".to_string()
             } else {
                 "This is the first message in the thread.".to_string()
@@ -9231,14 +9366,20 @@ impl App {
         match update {
             Some((idx, message)) => {
                 if let Some(view) = self.message_view.as_mut() {
-                    view.message_index = idx;
+                    view.message_index = Some(idx);
                     view.message = message;
                 }
             }
+            // It never was in the list.
+            None if self
+                .message_view
+                .as_ref()
+                .is_some_and(|view| view.message_index.is_none()) => {}
             None => {
                 self.message_view = None;
             }
         }
+        self.refresh_open_thread();
     }
 
     fn update_selection_after_refresh(&mut self, current_id: Option<MessageId>) {
@@ -10058,6 +10199,7 @@ impl App {
         self.accounts.iter().any(|account| {
             account.mailbox_loader.is_some()
                 || account.message_loader.is_some()
+                || account.open_thread.lookup.is_some()
                 || !account.commit_batches.is_empty()
         }) || self.outgoing.is_some()
             || self.unsubscribing.is_some()
@@ -10319,6 +10461,7 @@ mod tests {
             reselect: None,
             connected: true,
             message_loader: None,
+            open_thread: OpenThread::default(),
             scheduled_actions: vec![],
             notice: None,
             current_mailbox: MailboxKind::Inbox,
@@ -11836,7 +11979,10 @@ mod tests {
         press(&mut app, KeyCode::Char('$'));
         assert_eq!(app.mailbox.messages.len(), 1);
         assert_eq!(app.message_view.as_ref().map(|v| v.message_id), Some(2));
-        assert_eq!(app.message_view.as_ref().map(|v| v.message_index), Some(0));
+        assert_eq!(
+            app.message_view.as_ref().map(|v| v.message_index),
+            Some(Some(0))
+        );
     }
 
     #[test]
@@ -13481,7 +13627,7 @@ mod tests {
 
         app.message_view = Some(MessageViewState {
             message_id: message.id,
-            message_index: 0,
+            message_index: Some(0),
             message: message.clone(),
             content: MessageContent {
                 mailer: String::new(),
@@ -15453,6 +15599,41 @@ mod tests {
     fn view(app: &mut App, id: MessageId) {
         app.show_loaded_message(id, MessageContent::default());
         assert_eq!(app.message_view.as_ref().unwrap().message_id, id);
+        // This backend has nothing to add to the thread.
+        app.open_thread.lookup = None;
+    }
+
+    #[test]
+    fn a_message_from_another_folder_stays_out_of_the_list() {
+        let mut app = threaded_app();
+        view(&mut app, 3);
+        let selected = app.mailbox.selected;
+        app.open_thread.found = vec![answer(9, &[1, 3])];
+        app.refresh_open_thread();
+        view(&mut app, 9);
+        assert_eq!(app.mailbox.messages.len(), 5);
+        assert_eq!(app.mailbox.selected, selected);
+        let is_open = |app: &App| {
+            let view = app.message_view.as_ref();
+            view.is_some_and(|view| view.message_id == 9 && view.message_index.is_none())
+        };
+
+        // It stays open whatever happens to the list.
+        app.update_selection_after_refresh(None);
+        app.sync_message_view_state();
+        assert!(is_open(&app));
+
+        // What only reads a message works wherever it is.
+        assert_eq!(app.message_at_hand().map(|message| message.id), Some(9));
+        app.view_in_browser(9, false);
+        assert!(app.browser_page.is_some());
+
+        // Only what the list has goes with the thread.
+        ctrl(&mut app, 'y');
+        let mut scheduled: Vec<_> = app.scheduled_actions.iter().collect();
+        scheduled.sort_by_key(|action| action.message_id);
+        let ids: Vec<_> = scheduled.iter().map(|action| action.message_id).collect();
+        assert_eq!(ids, [1, 3, 4]);
     }
 
     /// The message that a key in the viewer started to load.

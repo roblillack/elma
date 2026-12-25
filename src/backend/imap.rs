@@ -51,7 +51,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use time::OffsetDateTime;
 use tokio::time as tokio_time;
@@ -658,6 +658,11 @@ const FETCH_MESSAGE_QUERY: &str = "(FLAGS INTERNALDATE RFC822.SIZE ENVELOPE UID 
 /// cannot read.  The message is listed without an attachment marker, and its
 /// place in a thread comes from the ENVELOPE alone.
 const FETCH_MESSAGE_QUERY_WITHOUT_STRUCTURE: &str = "(FLAGS INTERNALDATE RFC822.SIZE ENVELOPE UID)";
+/// What there is to know about a message in the thread of another.  Without
+/// its BODYSTRUCTURE, as a single one that the parser cannot read would cost
+/// the whole thread.
+const FETCH_THREAD_QUERY: &str = "(FLAGS INTERNALDATE RFC822.SIZE ENVELOPE UID X-GM-LABELS \
+     BODY.PEEK[HEADER.FIELDS (REFERENCES)])";
 /// Format of the IMAP `INTERNALDATE` attribute (RFC 3501 section 2.3.3).
 const INTERNAL_DATE_FORMAT: &str = "%d-%b-%Y %H:%M:%S %z";
 /// How many times [`ImapInner::drain_exists`] re-enters
@@ -685,6 +690,10 @@ const MIN_TRANSFER_RATE: usize = 1024;
 /// How long [`ImapInner::pause_idle`] waits for the IDLE task to hand the
 /// session back before giving up on it.
 const IDLE_STOP_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long the connection for lookups may go unused before it is not worth
+/// trying anymore.  It may well be dead by then, which only a timeout tells.
+const LOOKUP_MAX_IDLE: Duration = Duration::from_secs(5 * 60);
 
 /// How often a server without IDLE is asked for news.
 const POLL_INTERVAL: Duration = Duration::from_secs(60);
@@ -852,6 +861,8 @@ struct ImapInner {
     features: Mutex<Features>,
     runtime: Arc<Runtime>,
     session: AsyncMutex<Option<AsyncSession>>,
+    /// See [`Self::look_up`].
+    lookup: AsyncMutex<Option<LookupSession>>,
     state: AsyncMutex<SharedState>,
     labels: AsyncMutex<SpecialMailboxes>,
     /// Every folder the account offers, from the same `LIST` that finds the
@@ -919,6 +930,12 @@ struct OpenedSession {
     /// Its UIDs by sequence number, unless there was nothing to compare.
     uids: Option<Vec<u32>>,
     renumbered: bool,
+}
+
+/// A second connection, for looking at folders other than the open one.
+struct LookupSession {
+    session: AsyncSession,
+    last_used: Instant,
 }
 
 /// Metadata we retain for every message the server reports.
@@ -1119,6 +1136,7 @@ impl ImapBackend {
                 features: Mutex::new(features),
                 runtime,
                 session: AsyncMutex::new(None),
+                lookup: AsyncMutex::new(None),
                 state: AsyncMutex::new(SharedState::default()),
                 labels: AsyncMutex::new(labels),
                 folders: AsyncMutex::new(Vec::new()),
@@ -1254,7 +1272,15 @@ impl MailBackend for ImapBackend {
             // A load that outlived a folder switch.  The UI has stopped waiting
             // for it, so there is no point in interrupting IDLE to fetch it.
             let open = *self.inner.current_mailbox.lock().await;
-            if message_location(message_id).map(|(folder, _)| folder) != Some(open) {
+            let location = message_location(message_id);
+            // Unless it is from Gmail's All Mail, where the threads are.
+            if let Some((MailboxKind::Archive, uid)) = location
+                && open != MailboxKind::Archive
+                && self.inner.features().gmail
+            {
+                return self.inner.fetch_archived(uid).await;
+            }
+            if location.map(|(folder, _)| folder) != Some(open) {
                 return Err(anyhow!("message {message_id} is not in {open}"));
             }
 
@@ -1285,6 +1311,17 @@ impl MailBackend for ImapBackend {
             self.inner.start_idle_loop().await?;
             raw
         })
+    }
+
+    /// Gmail knows which messages belong together.  Any other server would have
+    /// to search one folder after the other.
+    fn load_thread(&self, message_id: MessageId) -> Result<Vec<Message>> {
+        if !self.inner.features().gmail {
+            return Ok(Vec::new());
+        }
+        self.inner
+            .runtime
+            .block_on(self.inner.fetch_thread(message_id))
     }
 
     /// Schedule a batch of actions on the internal runtime.
@@ -1346,23 +1383,7 @@ impl ImapInner {
             .ok_or_else(|| anyhow!("IMAP session is not available"))?;
 
         let loaded = async {
-            // The body arrives as a single response, so its limit grows
-            // with the message instead of allowing one round trip.
-            let raw = bounded_by(transfer_timeout(size), async {
-                let mut raw = None;
-                let mut fetches = session
-                    .uid_fetch(uid.to_string(), "(BODY.PEEK[])")
-                    .await
-                    .context("fetching full message")?;
-
-                while let Some(fetch) = fetches.try_next().await? {
-                    if let Some(body) = fetch.body() {
-                        raw = Some(body.to_vec());
-                    }
-                }
-                Ok::<_, anyhow::Error>(raw)
-            })
-            .await?;
+            let raw = fetch_source(session, uid, size).await?;
 
             let label_exists = self
                 .fetch_labels(session, &format!("UID FETCH {uid}"))
@@ -1374,6 +1395,130 @@ impl ImapInner {
 
         retire_if_lost(&mut session_guard, loaded)?
             .ok_or_else(|| anyhow!("message body not returned by server"))
+    }
+
+    /// Fetch all of the message with `uid` in All Mail, whatever folder is
+    /// open.
+    async fn fetch_archived(&self, uid: u32) -> Result<Vec<u8>> {
+        let all_mail = self.mailbox_name(MailboxKind::Archive).await?;
+        self.look_up(async |session| {
+            examine(session, &all_mail).await?;
+            let size = fetch_each(
+                session,
+                &format!("UID FETCH {uid} (RFC822.SIZE)"),
+                |attrs| {
+                    attrs.iter().find_map(|attr| match attr {
+                        AttributeValue::Rfc822Size(size) => Some(*size as usize),
+                        _ => None,
+                    })
+                },
+            )
+            .await?;
+            let size = size.first().copied().unwrap_or_default();
+            fetch_source(session, uid, size).await
+        })
+        .await?
+        .ok_or_else(|| anyhow!("message body not returned by server"))
+    }
+
+    /// Everything in the thread of `message_id` that Gmail has in All Mail,
+    /// which is all but spam and trash.
+    async fn fetch_thread(&self, message_id: MessageId) -> Result<Vec<Message>> {
+        let (folder, uid) = message_location(message_id)
+            .ok_or_else(|| anyhow!("message {message_id} names no folder"))?;
+        // Gmail lets its users hide it from other programs.
+        if !self.folders.lock().await.contains(&MailboxKind::Archive) {
+            return Ok(Vec::new());
+        }
+        let folder = self.mailbox_name(folder).await?;
+        let all_mail = self.mailbox_name(MailboxKind::Archive).await?;
+
+        let mut messages = self
+            .look_up(async |session| {
+                examine(session, &folder).await?;
+                let command = format!("UID FETCH {uid} (X-GM-THRID)");
+                let thread = fetch_each(session, &command, |attrs| {
+                    attrs.iter().find_map(|attr| match attr {
+                        AttributeValue::GmailThrId(id) => Some(*id),
+                        _ => None,
+                    })
+                })
+                .await?;
+                let Some(thread) = thread.first() else {
+                    return Ok(Vec::new());
+                };
+                if folder != all_mail {
+                    examine(session, &all_mail).await?;
+                }
+                let uids = bounded(session.uid_search(format!("X-GM-THRID {thread}")))
+                    .await
+                    .context("searching for the thread")?;
+                if uids.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let uids: Vec<String> = uids.iter().map(u32::to_string).collect();
+                let command = format!("UID FETCH {} {FETCH_THREAD_QUERY}", uids.join(","));
+                fetch_each(session, &command, |attrs| {
+                    build_message_from_attrs(MailboxKind::Archive, 0, attrs)
+                        .transpose()
+                        .map(|stored| {
+                            let mut message = stored?.message;
+                            message.labels = gmail_labels(attrs).unwrap_or_default();
+                            message.important = has_important_label(&message.labels);
+                            Ok(message)
+                        })
+                })
+                .await?
+                .into_iter()
+                .collect::<Result<Vec<Message>>>()
+            })
+            .await?;
+        messages.retain(|message| !message.draft);
+        messages.sort_by_key(|message| message.uid);
+        Ok(messages)
+    }
+
+    /// Run `work` on a connection of its own, which opens folders read-only.
+    ///
+    /// The main one stays where it is, in the open folder: going elsewhere for
+    /// every message that is read would interrupt IDLE and backfill, and take
+    /// catching up with the open folder each time.
+    ///
+    /// The connection is kept for the next time.  If it turns out to have been
+    /// lost since, `work` runs again on a new one.
+    async fn look_up<T>(&self, work: impl AsyncFn(&mut AsyncSession) -> Result<T>) -> Result<T> {
+        let mut slot = self.lookup.lock().await;
+        if slot
+            .as_ref()
+            .is_some_and(|lookup| lookup.last_used.elapsed() > LOOKUP_MAX_IDLE)
+        {
+            *slot = None;
+        }
+        loop {
+            let (mut lookup, is_new) = match slot.take() {
+                Some(lookup) => (lookup, false),
+                None => {
+                    let session = self.log_in().await?;
+                    let last_used = Instant::now();
+                    (LookupSession { session, last_used }, true)
+                }
+            };
+            let result = work(&mut lookup.session).await;
+            match result {
+                Err(err) if is_connection_lost(&err) => {
+                    if is_new {
+                        return Err(err);
+                    }
+                }
+                result => {
+                    // Nobody reads these, and there is only so much room.
+                    while lookup.session.unsolicited_responses.try_recv().is_ok() {}
+                    lookup.last_used = Instant::now();
+                    *slot = Some(lookup);
+                    return result;
+                }
+            }
+        }
     }
 
     /// Ensure we have an authenticated IMAP session ready to use.
@@ -1528,17 +1673,14 @@ impl ImapInner {
         Ok((Box::new(stream), *security == Security::Tls))
     }
 
-    /// Dial the server, log in, and open the current mailbox: a session ready for
-    /// UID commands, which nobody else has seen yet.
-    ///
-    /// The cached list is brought up to date on the way, except for new mail.
-    async fn open_session(&self) -> Result<OpenedSession> {
+    /// Dial the server and log in.
+    async fn log_in(&self) -> Result<AsyncSession> {
         // Registered before the connection exists, so the debug log can scrub
         // the password out of everything it writes -- whichever way the
         // protocol, or a future version of async-imap, happens to frame it.
         register_secret(&self.account.password);
 
-        let mut session = bounded_by(CONNECT_TIMEOUT, async {
+        bounded_by(CONNECT_TIMEOUT, async {
             let (stream, greets) = self.dial().await?;
             let stream = wrap_stream(stream).context("enabling IMAP debug logging")?;
             let mut client = async_imap::Client::new(stream);
@@ -1555,7 +1697,15 @@ impl ImapInner {
                 .map_err(|(err, _)| err)
                 .with_context(|| format!("logging in to {}", self.account.imap.host))
         })
-        .await?;
+        .await
+    }
+
+    /// Dial the server, log in, and open the current mailbox: a session ready for
+    /// UID commands, which nobody else has seen yet.
+    ///
+    /// The cached list is brought up to date on the way, except for new mail.
+    async fn open_session(&self) -> Result<OpenedSession> {
+        let mut session = self.log_in().await?;
 
         self.determine_features(&mut session).await?;
         self.determine_special_mailboxes(&mut session).await?;
@@ -2931,7 +3081,7 @@ impl ImapInner {
         attrs: &[AttributeValue<'_>],
     ) -> Result<Option<u32>> {
         let mut flags: Option<Vec<String>> = None;
-        let mut labels: Option<Vec<String>> = None;
+        let labels = gmail_labels(attrs);
         let mut uid = None;
 
         for attr in attrs {
@@ -2941,13 +3091,6 @@ impl ImapInner {
                     flags = Some(snapshot);
                 }
                 AttributeValue::Uid(value) => uid = Some(*value),
-                AttributeValue::GmailLabels(values) => {
-                    let snapshot = values
-                        .iter()
-                        .map(|value| value.as_ref().to_string())
-                        .collect();
-                    labels = Some(snapshot);
-                }
                 _ => {}
             }
         }
@@ -3499,13 +3642,7 @@ impl SharedState {
     fn update_labels(&mut self, uid: u32, labels: Vec<String>) -> Option<Message> {
         let id = *self.uid_to_id.get(&uid)?;
         let stored = self.messages.get_mut(&id)?;
-        // Gmail may send \Important as either a flag atom (`\Important`,
-        // one backslash) or a quoted string (`"\\Important"`, which the IMAP
-        // parser keeps as two backslashes since nom's `escaped` does not
-        // unescape).  Match both representations.
-        let important = labels.iter().any(|l| {
-            l.eq_ignore_ascii_case("\\Important") || l.eq_ignore_ascii_case("\\\\Important")
-        });
+        let important = has_important_label(&labels);
         if stored.message.labels == labels && stored.message.important == important {
             return None;
         }
@@ -3513,6 +3650,98 @@ impl SharedState {
         stored.message.important = important;
         Some(stored.message.clone())
     }
+}
+
+/// The labels in the answer to a `FETCH` that asked for them.
+fn gmail_labels(attrs: &[AttributeValue<'_>]) -> Option<Vec<String>> {
+    attrs.iter().find_map(|attr| match attr {
+        AttributeValue::GmailLabels(labels) => {
+            Some(labels.iter().map(|label| label.to_string()).collect())
+        }
+        _ => None,
+    })
+}
+
+fn has_important_label(labels: &[String]) -> bool {
+    // Gmail may send \Important as either a flag atom (`\Important`,
+    // one backslash) or a quoted string (`"\\Important"`, which the IMAP
+    // parser keeps as two backslashes since nom's `escaped` does not
+    // unescape).  Match both representations.
+    labels.iter().any(|label| {
+        label.eq_ignore_ascii_case("\\Important") || label.eq_ignore_ascii_case("\\\\Important")
+    })
+}
+
+/// Open the folder `name` without changing anything in it.
+async fn examine(session: &mut AsyncSession, name: &str) -> Result<()> {
+    bounded(session.examine(name))
+        .await
+        .with_context(|| format!("opening mailbox {name}"))?;
+    Ok(())
+}
+
+/// Run `command`, some form of `FETCH`, and collect what `read` makes of the
+/// answers.
+async fn fetch_each<T>(
+    session: &mut AsyncSession,
+    command: &str,
+    read: impl Fn(&[AttributeValue<'_>]) -> Option<T>,
+) -> Result<Vec<T>> {
+    let tag = bounded(session.run_command(command))
+        .await
+        .with_context(|| format!("issuing command `{command}`"))?;
+    let mut found = Vec::new();
+    loop {
+        let Some(response) = bounded(session.read_response())
+            .await
+            .with_context(|| format!("reading the response to `{command}`"))?
+        else {
+            return Err(ConnectionLost.into());
+        };
+        match response.parsed() {
+            Response::Fetch(_, attrs) => found.extend(read(attrs)),
+            Response::Done {
+                tag: done_tag,
+                status,
+                ..
+            } if done_tag == &tag => {
+                return match status {
+                    Status::Ok => Ok(found),
+                    _ => Err(anyhow!("the server refused `{command}`")),
+                };
+            }
+            Response::Data {
+                status: Status::Bye,
+                ..
+            } => return Err(ConnectionLost.into()),
+            _ => {}
+        }
+    }
+}
+
+/// All of the message with `uid` in the folder that `session` has open.
+async fn fetch_source(
+    session: &mut AsyncSession,
+    uid: u32,
+    size: usize,
+) -> Result<Option<Vec<u8>>> {
+    // It arrives as a single response, so its limit grows with the message
+    // instead of allowing one round trip.
+    bounded_by(transfer_timeout(size), async {
+        let mut raw = None;
+        let mut fetches = session
+            .uid_fetch(uid.to_string(), "(BODY.PEEK[])")
+            .await
+            .context("fetching full message")?;
+
+        while let Some(fetch) = fetches.try_next().await? {
+            if let Some(body) = fetch.body() {
+                raw = Some(body.to_vec());
+            }
+        }
+        Ok::<_, anyhow::Error>(raw)
+    })
+    .await
 }
 
 /// Does this LIST entry carry Gmail's `\Important` special-use attribute?
@@ -4274,6 +4503,9 @@ mod fake_server {
         pub(super) refuse_bodies: bool,
         /// Refuse to log anyone in.
         pub(super) refuse_logins: bool,
+        /// What Gmail has in All Mail, all of it one thread: the UID there,
+        /// the number in the Message-ID, and that of the message it answers.
+        pub(super) all_mail: Vec<(u32, u32, u32)>,
         /// Every command received, without its tag.
         pub(super) commands: Vec<String>,
         connections: Vec<TcpStream>,
@@ -4354,6 +4586,7 @@ mod fake_server {
             out.write_all(b"* OK ready\r\n").ok()?;
             // How many messages the client has been told of.
             let mut announced = 0;
+            let mut is_lookup = false;
             loop {
                 let mut line = String::new();
                 if reader.read_line(&mut line).ok()? == 0 {
@@ -4394,6 +4627,12 @@ mod fake_server {
                         .ok()?;
                     }
                 }
+                is_lookup |= command.starts_with("EXAMINE");
+                if is_lookup {
+                    let answer = self.answer_lookup(tag, command);
+                    out.write_all(answer.as_bytes()).ok()?;
+                    continue;
+                }
                 if command.starts_with("SELECT") {
                     announced = self.account().uids.len();
                 }
@@ -4431,6 +4670,48 @@ mod fake_server {
                 }
             }
             stream.set_read_timeout(None).ok()
+        }
+
+        /// What there is to say on a connection that only looks around.
+        fn answer_lookup(&self, tag: &str, command: &str) -> String {
+            let account = self.account();
+            let ok = format!("{tag} OK done\r\n");
+            if command.starts_with("EXAMINE") {
+                return format!("* 3 EXISTS\r\n* OK [UIDVALIDITY 1] valid\r\n{ok}");
+            }
+            if command.contains("(X-GM-THRID)") {
+                return format!("* 1 FETCH (X-GM-THRID 1278455344230334865 UID 5)\r\n{ok}");
+            }
+            if command == "UID SEARCH X-GM-THRID 1278455344230334865" {
+                let uids = account.all_mail.iter().map(|(uid, ..)| format!(" {uid}"));
+                return format!("* SEARCH{}\r\n{ok}", uids.collect::<String>());
+            }
+            let mut out = String::new();
+            let uids = command.split(' ').nth(2).expect("UIDs");
+            for uid in uids.split(',').map(|uid| uid.parse::<u32>().unwrap()) {
+                let mut known = account.all_mail.iter();
+                let (_, number, parent) = known.find(|(known, ..)| *known == uid).unwrap();
+                if command.contains("BODY.PEEK[]") {
+                    let body = format!("Content-Type: text/plain\r\n\r\nArchived {uid}");
+                    let size = body.len();
+                    out += &format!("* 1 FETCH (UID {uid} BODY[] {{{size}}}\r\n{body})\r\n");
+                } else if command.contains("ENVELOPE") {
+                    let references = format!("References: <{parent}@example.com>\r\n\r\n");
+                    let flags = if *number == 99 { "\\Draft" } else { "\\Seen" };
+                    out += &format!(
+                        "* 1 FETCH (FLAGS ({flags}) X-GM-LABELS (\"\\\\Sent\" Work) UID {uid} \
+                         INTERNALDATE \"01-Jan-2026 10:00:00 +0000\" RFC822.SIZE 100 \
+                         ENVELOPE (\"Thu, 1 Jan 2026 10:00:00 +0000\" \"Subject\" \
+                         ((\"Ada\" NIL \"ada\" \"example.com\")) NIL NIL NIL NIL NIL NIL \
+                         \"<{number}@example.com>\") \
+                         BODY[HEADER.FIELDS (REFERENCES)] {{{}}}\r\n{references})\r\n",
+                        references.len()
+                    );
+                } else {
+                    out += &format!("* 1 FETCH (UID {uid} RFC822.SIZE 100)\r\n");
+                }
+            }
+            out + &ok
         }
 
         fn answer(&self, tag: &str, command: &str) -> String {
@@ -5448,6 +5729,82 @@ mod tests {
                  #search/in%3Aanywhere+rfc822msgid%3A5%40example.com"
             )
         );
+    }
+
+    const GMAIL_FOLDERS: &str = "* LIST (\\All) \"/\" \"[Gmail]/All Mail\"\r\n";
+
+    #[test]
+    fn gmail_finds_the_thread_in_all_mail() {
+        let server = FakeServer::start([5, 6]);
+        {
+            let mut account = server.account();
+            account.capabilities = "X-GM-EXT-1 IDLE";
+            account.folders = GMAIL_FOLDERS;
+            account.all_mail = vec![(40, 5, 1), (41, 77, 5), (42, 99, 77)];
+        }
+        let backend = plain_account(&server, server.address());
+        let (snapshot, _events) = backend.load_mailbox(MailboxKind::Inbox).expect("the inbox");
+        server.wait_for_idle();
+        server.account().commands.clear();
+
+        let thread = backend
+            .load_thread(snapshot.messages[0].id)
+            .expect("the thread");
+        // All but the draft.
+        let ids: Vec<_> = thread.iter().map(|found| found.thread.clone()).collect();
+        let ids_of = |id: u32, parent: u32| ThreadIds {
+            id: Some(format!("{id}@example.com")),
+            ancestors: vec![format!("{parent}@example.com")],
+        };
+        assert_eq!(ids, [ids_of(5, 1), ids_of(77, 5)]);
+        assert_eq!(thread[1].status, MessageStatus::Read);
+        assert_eq!(thread[1].labels.len(), 2);
+
+        let text = |id| {
+            let content = backend.load_message(id).expect("the message");
+            String::from_utf8_lossy(&content.parts[0].content).into_owned()
+        };
+        assert!(text(thread[1].id).contains("Archived 41"));
+        let raw = backend.load_raw_message(thread[1].id).expect("the source");
+        assert!(raw.starts_with(b"Content-Type: text/plain\r\n"));
+        // From there, it is the same thread.
+        assert_eq!(backend.load_thread(thread[1].id).unwrap().len(), 2);
+
+        let commands = std::mem::take(&mut server.account().commands);
+        let count = |start: &str| commands.iter().filter(|it| it.starts_with(start)).count();
+        assert_eq!(
+            count("LOGIN"),
+            1,
+            "one more connection does for all: {commands:?}"
+        );
+        assert_eq!(count("SELECT"), 0, "the open folder is left alone");
+        assert_eq!(count("DONE"), 0);
+
+        // A connection that died in the meantime is replaced.
+        server.disconnect(|_| {});
+        assert!(text(thread[1].id).contains("Archived 41"));
+        // Messages of the open folder still come from there.
+        assert!(text(snapshot.messages[0].id).contains("Body 5"));
+    }
+
+    #[test]
+    fn threads_are_not_looked_up_without_gmail_or_all_mail() {
+        for (capabilities, folders) in [("IDLE", GMAIL_FOLDERS), ("X-GM-EXT-1 IDLE", "")] {
+            let server = FakeServer::start([5]);
+            server.account().capabilities = capabilities;
+            server.account().folders = folders;
+            let backend = plain_account(&server, server.address());
+            let (snapshot, _events) = backend.load_mailbox(MailboxKind::Inbox).expect("the inbox");
+            assert!(
+                backend
+                    .load_thread(snapshot.messages[0].id)
+                    .expect("no thread")
+                    .is_empty()
+            );
+            let account = server.account();
+            let logins = account.commands.iter().filter(|it| it.starts_with("LOGIN"));
+            assert_eq!(logins.count(), 1);
+        }
     }
 
     /// No IDLE, no MOVE, nothing said about folders, and no labels to ask for.

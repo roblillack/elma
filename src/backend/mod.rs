@@ -389,6 +389,17 @@ pub trait MailBackend: Send + Sync {
             "this backend does not have the source of its messages"
         ))
     }
+    /// Every message in the thread of `message_id`, whatever folder it is in,
+    /// except for drafts, spam and what is in the trash.  Those in the open
+    /// mailbox may be among them.  [`load_message`](MailBackend::load_message)
+    /// takes the ids of all of them.
+    ///
+    /// Empty if the server has no quick way to tell.
+    ///
+    /// Called from a worker thread, so blocking here is expected.
+    fn load_thread(&self, _message_id: MessageId) -> Result<Vec<Message>> {
+        Ok(Vec::new())
+    }
     /// Begin processing a batch of actions and return a channel with completion updates.
     fn apply_actions(&self, actions: Vec<Action>) -> Result<Receiver<ActionStatus>>;
     /// Submit actions that should be executed ahead of any pending queued work.

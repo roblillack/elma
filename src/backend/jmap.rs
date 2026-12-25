@@ -776,6 +776,11 @@ impl MailBackend for JmapBackend {
         }))
     }
 
+    fn load_thread(&self, message_id: MessageId) -> Result<Vec<Message>> {
+        let inner = self.inner()?;
+        inner.noting_refusal(inner.runtime.block_on(inner.load_thread(message_id)))
+    }
+
     fn apply_actions(&self, actions: Vec<Action>) -> Result<mpsc::Receiver<ActionStatus>> {
         let (tx, rx) = mpsc::channel();
         let inner = self.inner()?;
@@ -1185,6 +1190,66 @@ impl JmapInner {
                 format!("bytes={}", blob.len())
             })
             .with_context(|| format!("downloading JMAP blob {blob_id}"))
+    }
+
+    /// See [`MailBackend::load_thread`].
+    async fn load_thread(&self, message_id: MessageId) -> Result<Vec<Message>> {
+        let jmap_id = self.lookup_message(message_id).await?;
+
+        // Each call picks up the ids that the one before it came up with, so
+        // that all of it takes a single round trip.
+        let client = self.client();
+        let mut request = client.build();
+        let thread_id = request
+            .get_email()
+            .ids([jmap_id.as_str()])
+            .properties([EmailProperty::ThreadId])
+            .result_reference(EmailProperty::ThreadId);
+        request.get_thread().ids_ref(thread_id);
+        let email_ids = request.last_result_reference("/list/*/emailIds");
+        request
+            .get_email()
+            .ids_ref(email_ids)
+            .properties(listed_properties());
+
+        let trace = debug_logging::request(
+            "Email/get",
+            format_args!("thread of id={jmap_id} properties=envelope"),
+        );
+        let emails = trace
+            .response(
+                request
+                    .send()
+                    .await
+                    .and_then(|response| emails_of_thread(response.unwrap_method_responses())),
+                |emails| format!("emails={}", emails.len()),
+            )
+            .context("fetching the thread")?;
+
+        let mailbox = self.current_mailbox();
+        let mailboxes = self.mailboxes.lock().await.clone();
+        let hidden = mailboxes.ids_for_kinds(&[MailboxKind::Trash, MailboxKind::Spam]);
+        let mut state = self.state.lock().await;
+        let mut messages = Vec::new();
+        for data in emails.into_iter().filter_map(FetchedEmail::from_email) {
+            if data.mailbox_ids.iter().any(|id| hidden.contains(id)) {
+                continue;
+            }
+            let (id, uid) = state.ensure_ids(&data.jmap_id);
+            let message = build_message(id, uid, 0, &data, &mailboxes, mailbox)?;
+            if message.draft {
+                continue;
+            }
+            messages.push(message.clone());
+            // For what is done to it later.  What the listing knows of a
+            // message stays, as that is what changes are compared to.
+            state.messages.entry(id).or_insert(StoredMessage {
+                message,
+                jmap_id: data.jmap_id,
+                received_at: data.received_at,
+            });
+        }
+        Ok(messages)
     }
 
     /// Everything [`build_message_content`] needs: with `limit`, up to that
@@ -2210,21 +2275,7 @@ impl JmapInner {
         let mut request = client.build();
         let get = request.get_email();
         get.ids(ids.iter().map(|id| id.as_str()));
-        get.properties([
-            EmailProperty::Id,
-            EmailProperty::From,
-            EmailProperty::To,
-            EmailProperty::Subject,
-            EmailProperty::SentAt,
-            EmailProperty::ReceivedAt,
-            EmailProperty::Size,
-            EmailProperty::MailboxIds,
-            EmailProperty::Keywords,
-            EmailProperty::HasAttachment,
-            EmailProperty::MessageId,
-            EmailProperty::InReplyTo,
-            EmailProperty::References,
-        ]);
+        get.properties(listed_properties());
         let trace = debug_logging::request(
             "Email/get",
             format_args!("mailbox={mailbox} ids={} properties=envelope", ids.len()),
@@ -2824,6 +2875,39 @@ impl FetchedEmail {
             thread,
         })
     }
+}
+
+/// The properties that [`FetchedEmail::from_email`] reads.
+fn listed_properties() -> [EmailProperty; 13] {
+    [
+        EmailProperty::Id,
+        EmailProperty::From,
+        EmailProperty::To,
+        EmailProperty::Subject,
+        EmailProperty::SentAt,
+        EmailProperty::ReceivedAt,
+        EmailProperty::Size,
+        EmailProperty::MailboxIds,
+        EmailProperty::Keywords,
+        EmailProperty::HasAttachment,
+        EmailProperty::MessageId,
+        EmailProperty::InReplyTo,
+        EmailProperty::References,
+    ]
+}
+
+/// The emails that the last of the calls in [`JmapInner::load_thread`] found.
+/// If one before it failed, that is the reason to give.
+fn emails_of_thread(responses: Vec<TaggedMethodResponse>) -> jmap_client::Result<Vec<JmapEmail>> {
+    let mut emails = Vec::new();
+    for response in responses {
+        if response.is_type(Method::GetThread) {
+            response.unwrap_get_thread()?;
+        } else {
+            emails = response.unwrap_get_email()?.take_list();
+        }
+    }
+    Ok(emails)
 }
 
 fn build_message(
@@ -4005,6 +4089,85 @@ mod tests {
                 "the raw message is only the last resort"
             );
         }
+    }
+
+    #[test]
+    fn a_thread_is_found_in_a_single_request() {
+        let email = |id: &str, mailbox: &str, keyword: &str| {
+            serde_json::json!({
+                "id": id, "messageId": [format!("{id}@example.com")],
+                "references": ["M1@example.com"], "subject": "Plan",
+                "mailboxIds": {mailbox: true}, "keywords": {keyword: true}, "size": 10
+            })
+        };
+        let (port, server) = fake_jmap_server_with(4, 0, move |_, body| {
+            if body.contains("Mailbox/get") {
+                return Some(method_responses(&[(
+                    "Mailbox/get",
+                    serde_json::json!({
+                        "accountId": "u1", "state": "1", "notFound": [],
+                        "list": [
+                            {"id": "sent", "name": "Sent", "role": "sent"},
+                            {"id": "trash", "name": "Trash", "role": "trash"}
+                        ]
+                    }),
+                )]));
+            }
+            let get = |list| {
+                serde_json::json!({
+                    "accountId": "u1", "state": "1", "notFound": [], "list": list
+                })
+            };
+            body.contains("Thread/get").then(|| {
+                method_responses(&[
+                    (
+                        "Email/get",
+                        get(serde_json::json!([{"id": "M1", "threadId": "T1"}])),
+                    ),
+                    (
+                        "Thread/get",
+                        get(
+                            serde_json::json!([{"id": "T1", "emailIds": ["M1", "M2", "M3", "M4"]}]),
+                        ),
+                    ),
+                    (
+                        "Email/get",
+                        get(serde_json::json!([
+                            email("M1", "inbox", "$seen"),
+                            email("M2", "sent", "$seen"),
+                            email("M3", "trash", "$seen"),
+                            email("M4", "sent", "$draft"),
+                        ])),
+                    ),
+                ])
+            })
+        });
+        let backend = backend_at(port);
+        let inner = backend.inner().expect("a session");
+        inner.runtime.block_on(async {
+            let mut state = inner.state.lock().await;
+            state.next_message_id = 1;
+            state.jmap_to_id.insert("M1".to_string(), 1);
+            state.messages.insert(1, stored(1, fetched(1)));
+        });
+
+        let thread = backend.load_thread(1).expect("the thread");
+        let found: Vec<_> = thread
+            .iter()
+            .map(|message| (message.id, message.thread.id.as_deref().unwrap()))
+            .collect();
+        assert_eq!(found, [(1, "M1@example.com"), (2, "M2@example.com")]);
+        assert_eq!(thread[1].labels, ["Sent"]);
+        // What was found can be acted on, such as being marked as answered.
+        let known = inner.runtime.block_on(inner.lookup_message(2));
+        assert_eq!(known.expect("a known message"), "M2");
+
+        let seen = server.join().expect("the server thread to finish");
+        let request: serde_json::Value = serde_json::from_str(&seen[3].body).unwrap();
+        let calls = &request["methodCalls"];
+        assert_eq!(calls[1][1]["#ids"]["path"], "/list/*/threadId");
+        assert_eq!(calls[2][1]["#ids"]["path"], "/list/*/emailIds");
+        assert_eq!(calls[2][1]["#ids"]["resultOf"], calls[1][2]);
     }
 
     #[test]

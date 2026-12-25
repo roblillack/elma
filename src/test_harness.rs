@@ -627,6 +627,8 @@ pub(crate) struct FixtureBackend {
     gate: Option<Arc<Gate>>,
     /// What every mailbox load fails with, if the account is meant to fail.
     failure: Option<String>,
+    /// What there is of threads in no particular folder.
+    archived: Vec<Message>,
 }
 
 /// A latch a load waits on, so a test decides when the mailbox arrives.
@@ -662,6 +664,7 @@ impl FixtureBackend {
             totals: HashMap::new(),
             gate: None,
             failure: None,
+            archived: Vec::new(),
         }
     }
 
@@ -708,6 +711,43 @@ impl FixtureBackend {
         backend
     }
 
+    /// [`Self::threaded`] on a server that also finds what is in other
+    /// folders: an answer that was sent, and one that got archived.
+    pub(crate) fn with_whole_threads() -> Self {
+        let mut backend = Self::threaded();
+        let message = |id, sent, sender, ancestors| Fixture {
+            ancestors,
+            ..Fixture::new(
+                id,
+                sent,
+                sender,
+                "Re: Release plan",
+                4_200,
+                MessageStatus::Read,
+            )
+        };
+        let archived = [
+            message(
+                71,
+                datetime!(2026-03-12 11:30:00 UTC),
+                "rob@example.com",
+                &[51, 52],
+            ),
+            message(
+                72,
+                datetime!(2026-03-12 17:00:00 UTC),
+                "zoe@example.com",
+                &[51],
+            ),
+        ];
+        for (seq, fixture) in archived.iter().enumerate() {
+            backend.archived.push(fixture.build(seq as u32 + 1));
+            let content = backend.contents[&4].clone();
+            backend.contents.insert(fixture.id, content);
+        }
+        backend
+    }
+
     /// An empty account -- every mailbox loads, and there is nothing in any of
     /// them.
     pub(crate) fn empty() -> Self {
@@ -717,6 +757,7 @@ impl FixtureBackend {
             totals: HashMap::new(),
             gate: None,
             failure: None,
+            archived: Vec::new(),
         }
     }
 }
@@ -771,6 +812,10 @@ impl MailBackend for FixtureBackend {
 
     fn load_raw_message(&self, message_id: MessageId) -> Result<Vec<u8>> {
         Ok(format!("Message-ID: <{message_id}@example.com>\r\n\r\nHello\r\n").into_bytes())
+    }
+
+    fn load_thread(&self, _message_id: MessageId) -> Result<Vec<Message>> {
+        Ok(self.archived.clone())
     }
 
     fn apply_actions(&self, actions: Vec<Action>) -> Result<Receiver<ActionStatus>> {

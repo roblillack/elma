@@ -16,7 +16,10 @@ use crate::calendar::{Answer, Invitation};
 use crate::clock;
 use crate::help::HelpTopic;
 use crate::links::{Link, LinkPicker};
-use crate::model::{MailboxKind, MessageAttachment, SecurityInfo, SecurityLevel, format_size};
+use crate::model::{
+    MailboxKind, MessageAttachment, MessageId, MessageStatus, SecurityInfo, SecurityLevel,
+    format_size, short_sender,
+};
 use crate::mouse::{Click, Clicks};
 use crate::signatures;
 use crate::threads::MapRow;
@@ -1722,7 +1725,7 @@ struct MapPopup {
     more_after: Line<'static>,
     lines: Vec<Line<'static>>,
     /// Which message each line stands for.
-    targets: Vec<Option<usize>>,
+    targets: Vec<Option<MessageId>>,
     width: u16,
     surface: Surface,
 }
@@ -1761,8 +1764,8 @@ impl MapPopup {
             .padding(Padding::horizontal(1));
         let inner = block.inner(popup);
         for (row, target) in inner.rows().zip(self.targets) {
-            if let Some(index) = target {
-                clicks.add(row, Click::InThread(index));
+            if let Some(id) = target {
+                clicks.add(row, Click::InThread(id));
             }
         }
         frame.render_widget(Clear, popup);
@@ -1780,12 +1783,17 @@ fn thread_map(app: &App, area: Rect, theme: Theme) -> Option<MapPopup> {
 
     let mut lines = Vec::new();
     let mut targets = Vec::new();
-    for MapRow { tree, index, open } in map.rows {
-        let (sender, unread) = app.map_entry(index);
+    for row in map.rows {
+        let (message, is_listed) = app.map_entry(&row);
+        let sender = short_sender(&message.sender);
+        let id = message.id;
+        let MapRow { tree, open, .. } = row;
         let style = if open {
             surface.select_style()
-        } else if unread {
+        } else if message.status == MessageStatus::New {
             surface.label_style()
+        } else if !is_listed {
+            surface.muted_style()
         } else {
             surface.text_style()
         };
@@ -1793,7 +1801,7 @@ fn thread_map(app: &App, area: Rect, theme: Theme) -> Option<MapPopup> {
             Span::styled(tree, surface.text_style()),
             Span::styled(sender, style),
         ]));
-        targets.push((!open).then_some(index));
+        targets.push((!open).then_some(id));
     }
 
     let title = surface.title(&format!("Thread {}/{}", map.place, map.count));
