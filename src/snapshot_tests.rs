@@ -944,10 +944,39 @@ fn search_on_the_server() {
     assert_on_screen(&app, "Invoice 2026-0342");
     assert_svg("search_on_the_server_found", &mut app);
 
+    app.click("Tab:Search all folders");
     app.click("Tab:Filter list");
     assert_on_screen(&app, "Showing results for:");
     app.click("Tab:Search server");
     assert_on_screen(&app, "Found on the server for:");
+}
+
+/// Once more, and the results of all folders take the place of the open one.
+#[test]
+fn search_all_folders() {
+    let mut app = inbox();
+    app.char('/');
+    app.key(KeyCode::Tab);
+    app.key(KeyCode::Tab);
+    app.type_text("Thursday");
+    assert_svg("search_all_folders_typing", &mut app);
+
+    app.key_without_settling(KeyCode::Enter);
+    assert_on_screen(&app, "Searching all folders for:");
+
+    app.settle();
+    app.draw();
+    assert_on_screen(&app, "Found in all folders for:");
+    assert_on_screen(&app, "Search: Thursday");
+    assert_svg("search_all_folders_found", &mut app);
+
+    app.click("Tab:Filter list");
+    assert_on_screen(&app, "Showing results for:");
+    app.click("Tab:Search server");
+    app.click("Tab:Search all folders");
+    assert_on_screen(&app, "Found in all folders for:");
+    app.key(KeyCode::Esc);
+    assert_on_screen(&app, "Personal • Inbox");
 }
 
 /// The list falls back to what it can find by itself, and says so.

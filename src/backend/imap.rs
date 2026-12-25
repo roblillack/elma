@@ -10,8 +10,8 @@
 use super::web::percent_encode;
 use crate::{
     backend::{
-        ActionStatus, BackendEvent, FAILURES_BEFORE_REPORT, LeafPart, MailBackend, MailboxSnapshot,
-        NotStored, OutgoingMessage,
+        ActionStatus, BackendEvent, FAILURES_BEFORE_REPORT, FoundMessages, LeafPart, MAX_FOUND,
+        MailBackend, MailboxSnapshot, NotStored, OutgoingMessage,
         mime::{build_compose_message, build_message_content, message_ids},
         retry_backoff,
     },
@@ -903,6 +903,8 @@ struct ImapInner {
     /// [`start_idle_loop`] may re-take the IMAP session before the other
     /// task's [`apply_action_internal`] can use it.
     action_lock: AsyncMutex<()>,
+    /// The `Message-ID` of each result of the last search in all folders.
+    found: AsyncMutex<HashMap<MessageId, Option<String>>>,
 }
 
 /// Cached view of the open mailbox.
@@ -1159,6 +1161,7 @@ impl ImapBackend {
                 backfill_active: AtomicBool::new(false),
                 sync_trouble_reported: AtomicBool::new(false),
                 action_lock: AsyncMutex::new(()),
+                found: AsyncMutex::new(HashMap::new()),
             }),
         })
     }
@@ -1224,8 +1227,15 @@ impl MailBackend for ImapBackend {
             return Ok(Some(gmail_url(email, &gmail_folder(mailbox))));
         };
         let header_id = self.inner.runtime.block_on(async {
-            let state = self.inner.state.lock().await;
-            state.messages.get(&message)?.message.thread.id.clone()
+            let listed = {
+                let state = self.inner.state.lock().await;
+                let stored = state.messages.get(&message);
+                stored.map(|stored| stored.message.thread.id.clone())
+            };
+            match listed {
+                Some(header_id) => header_id,
+                None => self.inner.found.lock().await.get(&message)?.clone(),
+            }
         });
         Ok(header_id.map(|id| {
             // A search leaves out Spam and Trash, unless told otherwise.
@@ -1294,10 +1304,11 @@ impl MailBackend for ImapBackend {
             // for it, so there is no point in interrupting IDLE to fetch it.
             let open = *self.inner.current_mailbox.lock().await;
             let location = message_location(message_id);
-            // Unless it is from Gmail's All Mail, where the threads are.
+            // Unless it is from Gmail's All Mail, where the threads are, and the
+            // results of a search.
             if let Some((MailboxKind::Archive, uid)) = location
-                && open != MailboxKind::Archive
                 && self.inner.features().gmail
+                && !(open == MailboxKind::Archive && self.inner.is_listed(message_id).await)
             {
                 return self.inner.fetch_archived(uid).await;
             }
@@ -1349,6 +1360,17 @@ impl MailBackend for ImapBackend {
         self.inner
             .runtime
             .block_on(self.inner.search(mailbox, query))
+    }
+
+    /// Any other server searches one folder at a time.
+    fn searches_everywhere(&self) -> bool {
+        self.inner.features().gmail
+    }
+
+    fn search_everywhere(&self, query: &str) -> Result<FoundMessages> {
+        self.inner
+            .runtime
+            .block_on(self.inner.search_everywhere(query))
     }
 
     /// Schedule a batch of actions on the internal runtime.
@@ -1483,21 +1505,8 @@ impl ImapInner {
                 if uids.is_empty() {
                     return Ok(Vec::new());
                 }
-                let uids: Vec<String> = uids.iter().map(u32::to_string).collect();
-                let command = format!("UID FETCH {} {FETCH_THREAD_QUERY}", uids.join(","));
-                fetch_each(session, &command, |attrs| {
-                    build_message_from_attrs(MailboxKind::Archive, 0, attrs)
-                        .transpose()
-                        .map(|stored| {
-                            let mut message = stored?.message;
-                            message.labels = gmail_labels(attrs).unwrap_or_default();
-                            message.important = has_important_label(&message.labels);
-                            Ok(message)
-                        })
-                })
-                .await?
-                .into_iter()
-                .collect::<Result<Vec<Message>>>()
+                let uids: Vec<u32> = uids.into_iter().collect();
+                fetch_from_all_mail(session, &uids).await
             })
             .await?;
         messages.retain(|message| !message.draft);
@@ -1529,6 +1538,60 @@ impl ImapInner {
             log_backend_event("BACKEND", &format!("loading matches failed: {err:?}"));
         }
         Ok(uids.iter().map(|uid| message_id(mailbox, *uid)).collect())
+    }
+
+    /// See [`MailBackend::search_everywhere`].
+    ///
+    /// Gmail has everything but spam and trash in All Mail.
+    async fn search_everywhere(&self, query: &str) -> Result<FoundMessages> {
+        if !self.features().gmail {
+            return Err(anyhow!("this server searches one folder at a time"));
+        }
+        // Gmail lets its users hide it from other programs.
+        if !self.folders.lock().await.contains(&MailboxKind::Archive) {
+            return Err(anyhow!(
+                "All Mail is hidden, see \"Show in IMAP\" in the label settings of Gmail"
+            ));
+        }
+        let Some(command) = search_command(query, true) else {
+            return Ok(FoundMessages::default());
+        };
+        let all_mail = self.mailbox_name(MailboxKind::Archive).await?;
+        let (total, mut messages) = self
+            .look_up(async |session| {
+                examine(session, &all_mail).await?;
+                let mut uids = bounded_by(SEARCH_TIMEOUT, run_search(session, &command))
+                    .await
+                    .context("searching all folders")?;
+                uids.sort_unstable_by(|a, b| b.cmp(a));
+                let total = uids.len();
+                uids.truncate(MAX_FOUND);
+                let mut messages = Vec::new();
+                for uids in uids.chunks(BACKFILL_BATCH_SIZE as usize) {
+                    messages.extend(fetch_from_all_mail(session, uids).await?);
+                }
+                Ok((total, messages))
+            })
+            .await?;
+        messages.sort_by_key(|message| message.uid);
+
+        let header_ids = messages.iter().map(|it| (it.id, it.thread.id.clone()));
+        *self.found.lock().await = header_ids.collect();
+        Ok(FoundMessages {
+            total,
+            messages: messages
+                .into_iter()
+                .map(|message| {
+                    let folder = main_folder(&message);
+                    (message, folder)
+                })
+                .collect(),
+        })
+    }
+
+    /// Whether `message_id` is among what is known of the open folder.
+    async fn is_listed(&self, message_id: MessageId) -> bool {
+        self.state.lock().await.messages.contains_key(&message_id)
     }
 
     /// List those of `uids`, latest first, that the backfill has yet to get to.
@@ -3304,7 +3367,8 @@ impl ImapInner {
         };
 
         let open = *self.current_mailbox.lock().await;
-        if folder != open {
+        // A search can be ahead of the backfill.
+        if folder != open || !self.is_listed(id).await {
             return self.apply_in_folder(folder, open, uid, &commands).await;
         }
 
@@ -3848,6 +3912,44 @@ async fn examine(session: &mut AsyncSession, name: &str) -> Result<()> {
     Ok(())
 }
 
+/// What there is to list of these messages.  All Mail has to be open.
+async fn fetch_from_all_mail(session: &mut AsyncSession, uids: &[u32]) -> Result<Vec<Message>> {
+    let uids: Vec<String> = uids.iter().map(u32::to_string).collect();
+    let command = format!("UID FETCH {} {FETCH_THREAD_QUERY}", uids.join(","));
+    fetch_each(session, &command, |attrs| {
+        build_message_from_attrs(MailboxKind::Archive, 0, attrs)
+            .transpose()
+            .map(|stored| {
+                let mut message = stored?.message;
+                message.labels = gmail_labels(attrs).unwrap_or_default();
+                message.important = has_important_label(&message.labels);
+                Ok(message)
+            })
+    })
+    .await?
+    .into_iter()
+    .collect()
+}
+
+/// The folder a message from All Mail counts as being in: see
+/// [`FoundMessages::messages`].
+fn main_folder(message: &Message) -> MailboxKind {
+    // See `has_important_label` for the backslashes.
+    let is_in = |name: &str| {
+        let mut labels = message.labels.iter();
+        labels.any(|label| label.starts_with('\\') && label.trim_start_matches('\\') == name)
+    };
+    if is_in("Inbox") {
+        MailboxKind::Inbox
+    } else if message.draft {
+        MailboxKind::Drafts
+    } else if is_in("Sent") {
+        MailboxKind::Sent
+    } else {
+        MailboxKind::Archive
+    }
+}
+
 /// The command that searches the open folder for `query`, in the pieces to send
 /// it in: the server has to ask for what comes after each but the last.  None
 /// if there is nothing to search for.
@@ -4184,6 +4286,10 @@ impl ActionCommand {
     ) -> Result<Vec<Self>> {
         let move_to = |mailbox| labels.name(mailbox).map(|name| vec![Self::Move(name)]);
         Ok(match action_type {
+            // It is in All Mail as it is.
+            ActionType::Archive if gmail && folder == MailboxKind::Archive => {
+                vec![Self::Labels("-X-GM-LABELS (\\Inbox)".into())]
+            }
             ActionType::Archive => move_to(MailboxKind::Archive)?,
             ActionType::Delete => move_to(MailboxKind::Trash)?,
             ActionType::MoveToSpam => move_to(MailboxKind::Spam)?,
@@ -6105,6 +6211,92 @@ mod tests {
         assert!(text(thread[1].id).contains("Archived 41"));
         // Messages of the open folder still come from there.
         assert!(text(snapshot.messages[0].id).contains("Body 5"));
+    }
+
+    #[test]
+    fn gmail_searches_all_folders_in_all_mail() {
+        let server = FakeServer::start([5, 6]);
+        {
+            let mut account = server.account();
+            account.capabilities = "X-GM-EXT-1 IDLE";
+            account.folders = GMAIL_FOLDERS;
+            account.all_mail = vec![(40, 5, 1), (41, 77, 5), (42, 99, 77)];
+            account.matches = vec![42, 40];
+        }
+        let backend = plain_account(&server, server.address());
+        assert!(!backend.searches_everywhere(), "not that it was known");
+        let (_snapshot, _events) = backend.load_mailbox(MailboxKind::Inbox).expect("the inbox");
+        server.wait_for_idle();
+        assert!(backend.searches_everywhere());
+        server.account().commands.clear();
+
+        let found = backend
+            .search_everywhere("has:attachment")
+            .expect("matches");
+        let id = |uid| message_id(MailboxKind::Archive, uid);
+        let folders: Vec<_> = found.messages.iter().map(|(it, at)| (it.id, *at)).collect();
+        assert_eq!(
+            folders,
+            [(id(40), MailboxKind::Sent), (id(42), MailboxKind::Drafts)]
+        );
+        assert_eq!(found.total, 2);
+        {
+            let commands = &server.account().commands;
+            assert!(commands.contains(&r#"UID SEARCH X-GM-RAW "has:attachment""#.to_string()));
+            assert!(
+                !commands
+                    .iter()
+                    .any(|it| it == "DONE" || it.starts_with("SELECT"))
+            );
+        }
+
+        // They work without being in the open folder, even if that is All Mail
+        // and the backfill has not got to them.
+        for folder in [MailboxKind::Inbox, MailboxKind::Archive] {
+            let (_snapshot, _events) = backend.load_mailbox(folder).expect("the folder");
+            let content = backend.load_message(id(40)).expect("the message");
+            assert!(String::from_utf8_lossy(&content.parts[0].content).contains("Archived 40"));
+            server.account().commands.clear();
+            apply(&backend, Action::new(ActionType::Archive, id(40))).expect("the action");
+            let commands = &server.account().commands;
+            let store = commands.iter().position(|it| it.starts_with("UID STORE"));
+            let store = store.expect("a change");
+            assert_eq!(commands[store], r"UID STORE 40 -X-GM-LABELS (\Inbox)");
+            assert!(commands[store - 1].contains("All Mail"), "{commands:?}");
+        }
+        let header_id = backend.inner.runtime.block_on(async {
+            let found = backend.inner.found.lock().await;
+            found[&id(40)].clone()
+        });
+        assert_eq!(header_id.as_deref(), Some("5@example.com"));
+    }
+
+    #[test]
+    fn the_main_folder_of_a_message_is_the_one_to_act_on() {
+        let server = FakeServer::start([5]);
+        let backend = plain_account(&server, server.address());
+        let (snapshot, _events) = backend.load_mailbox(MailboxKind::Inbox).expect("the inbox");
+        let mut message = snapshot.messages[0].clone();
+        let mut folder = |labels: &[&str]| {
+            message.labels = labels.iter().map(|label| label.to_string()).collect();
+            main_folder(&message)
+        };
+        assert_eq!(folder(&["Work", r"\\Sent", r"\\Inbox"]), MailboxKind::Inbox);
+        assert_eq!(folder(&[r"\Sent"]), MailboxKind::Sent);
+        assert_eq!(folder(&["Work", "Sent"]), MailboxKind::Archive);
+    }
+
+    #[test]
+    fn only_gmail_searches_all_folders() {
+        for (capabilities, folders) in [("IDLE", GMAIL_FOLDERS), ("X-GM-EXT-1 IDLE", "")] {
+            let server = FakeServer::start([5]);
+            server.account().capabilities = capabilities;
+            server.account().folders = folders;
+            let backend = plain_account(&server, server.address());
+            let (_snapshot, _events) = backend.load_mailbox(MailboxKind::Inbox).expect("the inbox");
+            assert_eq!(backend.searches_everywhere(), folders.is_empty());
+            assert!(backend.search_everywhere("plan").is_err());
+        }
     }
 
     #[test]

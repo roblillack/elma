@@ -10,7 +10,7 @@ use crate::app::{
     ActiveView, App, AttachmentUse, ComposeButton, ComposeField, ComposeFocus, ComposeState,
     FolderListState, FolderPicker, FolderPurpose, LoadPhase, LoadingState, MessageLayout,
     MessageViewState, PipeState, ProgressMode, SaveAttachmentDialog, SaveAttachmentFocus,
-    SearchSource, SecurityToggle, ShortcutMenu, byte_index_for, expand_tabs,
+    SearchScope, SearchSource, SecurityToggle, ShortcutMenu, byte_index_for, expand_tabs,
 };
 use crate::calendar::{Answer, Invitation};
 use crate::clock;
@@ -758,20 +758,25 @@ fn render_search_panel(
         return None;
     }
 
-    let on_server = app.searches_server();
-    let label = if on_server {
-        "Find on the server: "
-    } else {
-        "Find: "
+    let scope = app.search_scope();
+    let label = match scope {
+        SearchScope::Loaded => "Find: ",
+        SearchScope::Folder => "Find on the server: ",
+        SearchScope::Everywhere => "Find in all folders: ",
     };
     let label_width = label.width() as u16;
     let (visible, cursor_col) =
         text_field_view(value, cursor, area.width.saturating_sub(label_width));
-    let help = if on_server {
-        " (<Enter> to search, <Tab> to filter the list instead, <Esc> to cancel)"
-    } else {
-        " (<Enter> to activate, <Tab> to search on the server, <Esc> to cancel)"
+    let enter = match scope {
+        SearchScope::Loaded => "activate",
+        SearchScope::Folder | SearchScope::Everywhere => "search",
     };
+    let tab = match app.next_search_scope() {
+        SearchScope::Loaded => "filter the list instead",
+        SearchScope::Folder => "search on the server",
+        SearchScope::Everywhere => "search all folders",
+    };
+    let help = format!(" (<Enter> to {enter}, <Tab> to {tab}, <Esc> to cancel)");
 
     let spans = vec![
         Span::raw(label),
@@ -798,9 +803,14 @@ fn render_search_popup(frame: &mut Frame<'_>, area: Rect, app: &App, surface: Su
     let margin_top: u16 = 1;
     let margin_right: u16 = 3;
 
+    let is_everywhere = app.search_scope() == SearchScope::Everywhere;
     let line1 = match app.search_source() {
         SearchSource::Loaded => "Showing results for:".to_string(),
+        SearchSource::Waiting(elapsed) if is_everywhere => {
+            progress_text("Searching all folders for:", elapsed)
+        }
         SearchSource::Waiting(elapsed) => progress_text("Searching the server for:", elapsed),
+        SearchSource::Server if is_everywhere => "Found in all folders for:".to_string(),
         SearchSource::Server => "Found on the server for:".to_string(),
         SearchSource::Failed(_) => "The server did not search for:".to_string(),
     };
@@ -811,10 +821,10 @@ fn render_search_popup(frame: &mut Frame<'_>, area: Rect, app: &App, surface: Su
     // 1 char padding on each side inside the border
     let inner_width = text_width(&line1).max(value.width()) as u16 + 2;
 
-    let toggle = if app.searches_server() {
-        "Filter list"
-    } else {
-        "Search server"
+    let toggle = match app.next_search_scope() {
+        SearchScope::Loaded => "Filter list",
+        SearchScope::Folder => "Search server",
+        SearchScope::Everywhere => "Search all folders",
     };
     let hints = [("/", "Change"), ("Tab", toggle), ("Esc", "Clear")];
     let hints_width = surface.key_hints(&hints).width() as u16;

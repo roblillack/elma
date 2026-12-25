@@ -39,7 +39,9 @@ use time::{OffsetDateTime, macros::datetime};
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::{AccountDescriptor, App};
-use crate::backend::{ActionStatus, BackendEvent, MailBackend, MailboxSnapshot, OutgoingMessage};
+use crate::backend::{
+    ActionStatus, BackendEvent, FoundMessages, MailBackend, MailboxSnapshot, OutgoingMessage,
+};
 use crate::clock;
 use crate::model::{
     Action, Folder, MailboxKind, Message, MessageAttachment, MessageContent, MessageContentPart,
@@ -762,6 +764,16 @@ impl FixtureBackend {
     }
 }
 
+impl FixtureBackend {
+    fn has_text(&self, id: MessageId, text: &str) -> bool {
+        let parts = self.contents.get(&id).map(|content| &content.parts);
+        parts
+            .into_iter()
+            .flatten()
+            .any(|part| String::from_utf8_lossy(&part.content).contains(text))
+    }
+}
+
 impl MailBackend for FixtureBackend {
     /// The fixture inbox is addressed to rob@example.com.
     fn own_addresses(&self) -> Vec<String> {
@@ -834,14 +846,37 @@ impl MailBackend for FixtureBackend {
         let messages = self.mailboxes.get(&mailbox).into_iter().flatten();
         Ok(messages
             .map(|message| message.id)
-            .filter(|id| {
-                let parts = self.contents.get(id).map(|content| &content.parts);
-                parts
-                    .into_iter()
-                    .flatten()
-                    .any(|part| String::from_utf8_lossy(&part.content).contains(query))
-            })
+            .filter(|id| self.has_text(*id, query))
             .collect())
+    }
+
+    fn searches_everywhere(&self) -> bool {
+        true
+    }
+
+    fn search_everywhere(&self, query: &str) -> Result<FoundMessages> {
+        if query == "refuse" {
+            return Err(anyhow!("the server refuses"));
+        }
+        let mut messages = Vec::new();
+        for (folder, listed) in &self.mailboxes {
+            // What is starred is in the inbox as well.
+            if *folder == MailboxKind::Starred {
+                continue;
+            }
+            for message in listed.iter().filter(|it| self.has_text(it.id, query)) {
+                let mut message = message.clone();
+                if *folder != MailboxKind::Drafts {
+                    message.labels.insert(0, folder.title().to_string());
+                }
+                messages.push((message, *folder));
+            }
+        }
+        messages.sort_by_key(|(message, _)| (message.sent, message.id));
+        Ok(FoundMessages {
+            total: messages.len(),
+            messages,
+        })
     }
 
     fn apply_actions(&self, actions: Vec<Action>) -> Result<Receiver<ActionStatus>> {

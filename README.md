@@ -136,6 +136,7 @@ there is something better, Elma can do more:
 | [Threads](#threads) in an open message | across folders | across folders | in the open folder |
 | Archive, Sent, Trash and so on | known | named by the server | named by the server, or guessed |
 | [Search](#searching) on the server | with Gmail's search operators | full text | full text, slow on some servers |
+| [Search](#searching) in all folders | yes | yes | no, one folder at a time |
 | Labels | yes | the other folders a message is in | no |
 | Sending | SMTP, already set up | JMAP, nothing to set up | SMTP, to be set up |
 | Copy in Sent | kept by the server | kept by the server | uploaded separately |
@@ -460,11 +461,22 @@ message, work without it, and those keys also work without the map.
 recipients and subject, among the messages that are loaded. `Enter` keeps the
 filter and goes back to the list, and `Esc` ends the search.
 
-`Tab` has the server search instead, before or after `Enter`. That also finds what
-is in the text of the messages, and messages that have not been loaded yet. Up to
-500 or so of these are loaded right away, the latest first. If there are more, they
-are added to the list as the folder goes on loading. `Tab` again goes back to the
-filter.
+`Tab` has the server search the folder instead, before or after `Enter`. That also
+finds what is in the text of the messages, and messages that have not been loaded
+yet. Up to 500 or so of these are loaded right away, the latest first. If there are
+more, they are added to the list as the folder goes on loading.
+
+`Tab` once more has it search all folders except _Spam_ and _Trash_, on `gmail` and
+`jmap` accounts. The results, or the latest 500 of them, take the place of the folder
+in the message list, and the labels say where each one is. They work like any other
+messages: you can open, answer, move, label and archive them, and what a key does
+goes by the folder the message is in. New matches do not show up by themselves;
+`F5` searches again. `Esc` goes back to the folder, which has been kept up to date in
+the meantime. The next `Tab` does so as well, and filters it.
+
+On `imap` accounts, `Tab` goes back to the filter right after the folder. IMAP can only
+search one folder at a time, and going through all of them would take most servers too
+long. To find a message there, open the folder it could be in and search that.
 
 What a query can say is up to the server:
 
@@ -475,7 +487,8 @@ What a query can say is up to the server:
 - `imap` accounts look for all of the words and `"quoted phrases"`. A server without
   an index has to read the whole folder for that, which can take a while.
 
-To search all of your mail on Gmail, go to _Archive_ first, which is _All Mail_ there.
+On Gmail, a search in all folders goes through _All Mail_. If you have hidden that from
+other programs, turn on _Show in IMAP_ for it in the label settings of Gmail.
 
 ### Acting on messages
 
