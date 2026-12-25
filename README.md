@@ -273,6 +273,7 @@ Elma follows the [XDG Base Directory Specification][xdg], on macOS as well:
 | --- | --- | --- |
 | Configuration | `$XDG_CONFIG_HOME/elma/config.toml` | `%APPDATA%\elma` |
 | People you have written to | `$XDG_STATE_HOME/elma/recipients.toml` | `%LOCALAPPDATA%\elma` |
+| Commands you have piped messages to | `$XDG_STATE_HOME/elma/commands` | `%LOCALAPPDATA%\elma` |
 | Tokens of JMAP accounts | `$XDG_STATE_HOME/elma/oauth.toml` | `%LOCALAPPDATA%\elma` |
 
 Without these variables, that is `~/.config` and `~/.local/state`.
@@ -437,6 +438,7 @@ shows everything as it is.
 - `!` schedules the message to move to spam.
 - `m` schedules the message to move to any folder: type part of its name to narrow the list, and press `Enter`.
 - `o` opens the selected or open message in the web interface of its account, and `O` the current folder. This works for Gmail, for Fastmail, and for [other JMAP servers](#jmap-accounts) whose addresses are configured.
+- `|` hands the selected or open message to a command, see [Piping a message to a command](#piping-a-message-to-a-command).
 - `u` unschedules a pending action (delete/archive/spam/move), or toggles unread/read state on normal messages.
 - `s` toggles the star flag. In the message list `S` does the same; in the
   message viewer `S` opens the _Save attachment_ dialog instead (see
@@ -577,6 +579,23 @@ headers and attachments. The file has exactly the bytes the server has, so signa
 apply a patch. It is named after the subject and goes to the download folder
 unless you type another path. If you enter a folder, the file is created in there,
 and an existing file is never overwritten.
+
+### Piping a message to a command
+
+`|` asks for a shell command and runs it with the message as its standard input,
+for example `git -C ~/src/elma am` to apply a patch. What the command prints is
+shown together with its exit status.
+
+The command gets the original message, just like a saved `.eml` file. `Tab`
+switches to the decoded text: the most important headers and the body, with HTML
+turned into plain text, for example to print it with `lpr`.
+
+`Up` and `Down` go through the commands you have run before. They are kept in
+`~/.local/state/elma/commands`, a file only you can read. A command that begins
+with a space is not remembered.
+
+The command does not get the terminal, so it cannot ask for anything. `Esc` stops
+one that is still running.
 
 ### OpenPGP
 

@@ -509,6 +509,31 @@ fn save_message_prompt() {
     assert_on_screen(&app, "q:Close");
 }
 
+/// `|` asks for a command, and shows what it printed and how it ended.
+#[cfg(unix)]
+#[test]
+fn pipe_message_to_a_command() {
+    let mut app = message_view();
+    app.char('|');
+    app.type_text("cat; printf 'Applying:\\tfix' >&2; exit 3");
+    app.key(KeyCode::Tab);
+    assert_on_screen(&app, "decoded text");
+    app.key(KeyCode::Tab);
+    assert_svg("pipe_message_prompt", &mut app);
+
+    app.key(KeyCode::Enter);
+    assert_on_screen(&app, "Exit status 3");
+    assert_svg("pipe_message_output", &mut app);
+    app.key(KeyCode::Esc);
+    assert_on_screen(&app, "q:Close");
+
+    app.char('|');
+    app.type_text("seq 100; true");
+    app.key(KeyCode::Enter);
+    app.key(KeyCode::End);
+    assert_on_screen(&app, "100");
+}
+
 /// An invitation comes before the text of the message, with its time on the
 /// clock of the user.
 #[test]

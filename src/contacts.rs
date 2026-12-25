@@ -1,14 +1,13 @@
 //! The people to suggest as recipients: those the user has written to, which
 //! are remembered in a file, and those in the messages that are loaded.
 
-use crate::{backend::compose_address, paths};
+use crate::{backend::compose_address, paths, private_file};
 use anyhow::{Context, Result};
 use lettre::Address;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     fs,
-    io::Write,
     path::{Path, PathBuf},
 };
 
@@ -233,30 +232,9 @@ fn read(path: &Path) -> Result<BookFile> {
     }
 }
 
-/// Replace the file, which nobody but the user can read, in one go.
 fn write(path: &Path, file: &BookFile) -> Result<()> {
     let text = toml::to_string(file).context("unable to write the recipients down")?;
-    let folder = path.parent().context("no folder to write to")?;
-    if !folder.is_dir() {
-        let mut builder = fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        builder
-            .create(folder)
-            .with_context(|| format!("unable to create {}", folder.display()))?;
-    }
-    // Private from the start: that is how tempfile creates one.
-    let mut temporary = tempfile::NamedTempFile::new_in(folder)
-        .with_context(|| format!("unable to write to {}", folder.display()))?;
-    temporary.write_all(text.as_bytes())?;
-    temporary
-        .persist(path)
-        .with_context(|| format!("unable to write {}", path.display()))?;
-    Ok(())
+    private_file::replace(path, &text)
 }
 
 #[cfg(test)]

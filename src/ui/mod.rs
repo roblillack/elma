@@ -9,8 +9,8 @@ use crate::action_menu::{ActionItem, ActionMenu};
 use crate::app::{
     ActiveView, App, AttachmentUse, ComposeButton, ComposeField, ComposeFocus, ComposeState,
     FolderListState, FolderPicker, FolderPurpose, LoadPhase, LoadingState, MessageLayout,
-    MessageViewState, ProgressMode, SaveAttachmentDialog, SaveAttachmentFocus, SecurityToggle,
-    ShortcutMenu, byte_index_for,
+    MessageViewState, PipeState, ProgressMode, SaveAttachmentDialog, SaveAttachmentFocus,
+    SecurityToggle, ShortcutMenu, byte_index_for, expand_tabs,
 };
 use crate::calendar::{Answer, Invitation};
 use crate::clock;
@@ -154,6 +154,7 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App, theme: Theme) {
             label: prompt.label(),
             hints: prompt.hints(),
             input: prompt.input(),
+            note: prompt.note(),
         };
         let area = frame.area();
         if let Some(cursor) = render_text_prompt(frame, area, &prompt, theme.focused(), &clicks) {
@@ -161,6 +162,7 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App, theme: Theme) {
         }
     }
 
+    render_piped_message(frame, app, theme.focused());
     render_help(frame, app, theme.focused());
     render_passphrase_prompt(frame, app, theme);
 }
@@ -254,8 +256,8 @@ fn render_help(frame: &mut Frame<'_>, app: &mut App, surface: Surface) {
     clicks.add(area, Click::Dismiss);
     clicks.add(popup, Click::Nothing);
     clicks.add_hints(popup, &HINTS);
-    help.set_extent(lines.len(), inner.height as usize);
-    let scroll = u16::try_from(help.scroll()).unwrap_or(u16::MAX);
+    help.scroll.set_extent(lines.len(), inner.height as usize);
+    let scroll = u16::try_from(help.scroll.offset()).unwrap_or(u16::MAX);
 
     frame.render_widget(Clear, popup);
     frame.render_widget(
@@ -293,6 +295,87 @@ fn help_lines(topic: HelpTopic, surface: Surface) -> Vec<Line<'static>> {
         }
     }
     lines
+}
+
+/// Show the command a message was handed to, and what it printed.
+fn render_piped_message(frame: &mut Frame<'_>, app: &mut App, surface: Surface) {
+    let clicks = app.clicks().clone();
+    let Some(piped) = app.piped_message_mut() else {
+        return;
+    };
+    let hints: &[(&str, &str)] = match piped.state() {
+        PipeState::Running { .. } => &[("Esc", "Stop")],
+        PipeState::Done(_) => &[("Up/Down", "Scroll"), ("Esc", "Close")],
+    };
+    let strong = |style: Style| style.add_modifier(Modifier::BOLD);
+    let (status, output) = match piped.state() {
+        PipeState::Running { started, .. } => (
+            Line::styled(
+                progress_text("Running", clock::elapsed(*started)),
+                strong(surface.warning_style()),
+            ),
+            Vec::new(),
+        ),
+        PipeState::Done(outcome) => {
+            let style = match outcome.success {
+                true => surface.label_style(),
+                false => strong(surface.warning_style()),
+            };
+            let output = match outcome.output.as_str() {
+                "" => vec![Line::styled("(no output)", surface.muted_style())],
+                output => output
+                    .lines()
+                    .map(|line| Line::raw(expand_tabs(line)))
+                    .collect(),
+            };
+            (Line::styled(outcome.status.clone(), style), output)
+        }
+    };
+
+    let screen = frame.area();
+    let width = screen.width.saturating_sub(4).min(100);
+    let text = Paragraph::new(output)
+        .style(surface.style())
+        .wrap(Wrap { trim: false });
+    let rows = text.line_count(width.saturating_sub(4));
+    // The status, and the frame around it all.
+    let around = 4;
+    let height = u16::try_from(rows + around).unwrap_or(u16::MAX);
+    let height = height.min(screen.height.saturating_sub(2));
+    if width < 20 || height < 4 {
+        return;
+    }
+    let popup = Rect::new(
+        screen.x + (screen.width - width) / 2,
+        screen.y + (screen.height - height) / 2,
+        width,
+        height,
+    );
+    let title = piped.command().replace(char::is_control, " ");
+    let title = fit_text_with_padding(&title, usize::from(width) - 6, false);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .style(surface.style())
+        .border_style(surface.border_style())
+        .border_type(surface.border_type())
+        .title_top(surface.title(&title))
+        .title_bottom(surface.key_hints(hints))
+        .padding(Padding::horizontal(1));
+    let [status_area, _, text_area] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(0),
+    ])
+    .areas(block.inner(popup));
+    clicks.add(screen, Click::Nothing);
+    clicks.add_hints(popup, hints);
+    piped.scroll.set_extent(rows, text_area.height.into());
+    let scroll = u16::try_from(piped.scroll.offset()).unwrap_or(u16::MAX);
+
+    frame.render_widget(Clear, popup);
+    frame.render_widget(block, popup);
+    frame.render_widget(status, status_area);
+    frame.render_widget(text.scroll((scroll, 0)), text_area);
 }
 
 /// Ask for the passphrase a worker is waiting on, over whatever is showing.
@@ -1115,6 +1198,7 @@ fn render_attachment_prompt(
         label: "Path: ",
         hints: &[("Enter", "Attach"), ("Esc", "Cancel")],
         input: (value, *cursor),
+        note: "",
     };
     render_text_prompt(frame, modal_area, &prompt, surface, clicks)
 }
@@ -1126,6 +1210,8 @@ struct TextPrompt<'a> {
     hints: &'a [(&'a str, &'a str)],
     /// The text, and where in it the cursor is.
     input: (&'a str, usize),
+    /// What to say below the field.
+    note: &'a str,
 }
 
 /// Ask for a line of text in the middle of `modal_area`.
@@ -1185,7 +1271,8 @@ fn render_text_prompt(
             surface.warning_style().add_modifier(Modifier::BOLD),
         ),
     ]);
-    let paragraph = Paragraph::new(line).style(surface.style());
+    let note = Line::styled(prompt.note, surface.muted_style());
+    let paragraph = Paragraph::new(vec![line, note]).style(surface.style());
     frame.render_widget(paragraph, inner);
 
     let max_x = inner.x + inner.width.saturating_sub(1);

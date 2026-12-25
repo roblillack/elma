@@ -12,6 +12,7 @@ use crate::backend::{
 };
 use crate::calendar::{self, Invitation};
 use crate::clock;
+use crate::command_history::{CommandHistory, Recall};
 use crate::compose_body::{Body, Quoted, Signature};
 use crate::contacts::{self, AddressBook, Contact};
 use crate::help::{HelpScreen, HelpTopic};
@@ -22,6 +23,8 @@ use crate::model::{
 };
 use crate::mouse::{CaptureMouse, Click, Clicks, ReleaseMouse, WHEEL_STEP};
 use crate::openpgp::prompt::{PassphraseQueue, PassphraseRequest, PendingPassphrase};
+use crate::scroll::Scroll;
+use crate::shell::{self, Outcome};
 use crate::signatures;
 use crate::unsubscribe::{self, Unsubscribe};
 use anyhow::{Context, Result, anyhow};
@@ -173,7 +176,7 @@ fn resequence_messages(messages: &mut [Message]) {
 }
 
 /// How many rows to move by for a page in a view `height` rows high.
-fn page_rows(height: usize) -> usize {
+pub(crate) fn page_rows(height: usize) -> usize {
     height.saturating_sub(PAGE_OVERLAP).max(1)
 }
 
@@ -626,8 +629,11 @@ pub struct App {
     help: Option<HelpScreen>,
     save_attachment: Option<SaveAttachmentDialog>,
     message_prompt: Option<MessagePrompt>,
+    /// The commands messages were piped to.
+    command_history: CommandHistory,
     /// The file a message is being saved to, once it is there.
     saving_message: Option<Receiver<Result<PathBuf, String>>>,
+    piped_message: Option<PipedMessage>,
     /// Send or draft-save running on a worker thread.
     outgoing: Option<OutgoingOperation>,
     unsubscribing: Option<UnsubscribeOperation>,
@@ -809,8 +815,10 @@ impl SaveAttachmentDialog {
 /// A line of text asked for before something is done with a message.
 pub(crate) struct MessagePrompt {
     purpose: PromptPurpose,
-    message_id: MessageId,
+    message: Message,
     input: TextFieldState,
+    /// What `Up` and `Down` put in the field.
+    recall: Recall,
 }
 
 /// What the text of a [`MessagePrompt`] is for.
@@ -818,30 +826,82 @@ enum PromptPurpose {
     /// The file to save the message to, called `file_name` if the text is just
     /// a folder.
     Save { file_name: String },
+    /// The command that gets the message or, if `decoded`, its text.
+    Pipe { decoded: bool },
 }
 
 impl MessagePrompt {
     pub(crate) fn title(&self) -> &'static str {
         match self.purpose {
             PromptPurpose::Save { .. } => "Save message",
+            PromptPurpose::Pipe { .. } => "Pipe message",
         }
     }
 
     pub(crate) fn label(&self) -> &'static str {
         match self.purpose {
             PromptPurpose::Save { .. } => "File: ",
+            PromptPurpose::Pipe { .. } => "Command: ",
         }
     }
 
     pub(crate) fn hints(&self) -> &'static [(&'static str, &'static str)] {
         match self.purpose {
             PromptPurpose::Save { .. } => &[("Enter", "Save"), ("Esc", "Cancel")],
+            PromptPurpose::Pipe { decoded: false } => &[
+                ("Enter", "Run"),
+                ("Tab", "Decoded text"),
+                ("Esc", "Cancel"),
+                ("Up/Down", "History"),
+            ],
+            PromptPurpose::Pipe { decoded: true } => &[
+                ("Enter", "Run"),
+                ("Tab", "Original message"),
+                ("Esc", "Cancel"),
+                ("Up/Down", "History"),
+            ],
+        }
+    }
+
+    /// What there is to know before pressing `Enter`.
+    pub(crate) fn note(&self) -> &'static str {
+        match self.purpose {
+            PromptPurpose::Save { .. } => "",
+            PromptPurpose::Pipe { decoded: false } => "It gets the original message.",
+            PromptPurpose::Pipe { decoded: true } => "It gets the decoded text of the message.",
         }
     }
 
     /// The text and the position of the cursor in it.
     pub(crate) fn input(&self) -> (&str, usize) {
         (&self.input.value, self.input.cursor)
+    }
+}
+
+/// A message that is being handed to a command, and what came of it.
+pub(crate) struct PipedMessage {
+    command: String,
+    state: PipeState,
+    pub(crate) scroll: Scroll,
+}
+
+pub(crate) enum PipeState {
+    Running {
+        receiver: Receiver<Result<Outcome, String>>,
+        started: Instant,
+        /// Set to have the command ended.
+        stop: Arc<AtomicBool>,
+    },
+    Done(Outcome),
+}
+
+impl PipedMessage {
+    pub(crate) fn command(&self) -> &str {
+        &self.command
+    }
+
+    pub(crate) fn state(&self) -> &PipeState {
+        &self.state
     }
 }
 
@@ -2214,7 +2274,7 @@ fn literal_paragraphs(text: &str) -> Vec<Paragraph> {
 
 /// `line` with its tabs written out as spaces, which survive where a tab is
 /// taken for any other white space.
-fn expand_tabs(line: &str) -> String {
+pub(crate) fn expand_tabs(line: &str) -> String {
     const TAB_WIDTH: usize = 8;
     let mut out = String::with_capacity(line.len());
     let mut column = 0;
@@ -3031,7 +3091,9 @@ impl App {
             flash: None,
             save_attachment: None,
             message_prompt: None,
+            command_history: CommandHistory::default(),
             saving_message: None,
+            piped_message: None,
             outgoing: None,
             unsubscribing: None,
             web_lookup: None,
@@ -3209,6 +3271,11 @@ impl App {
             return Ok(());
         }
 
+        if self.piped_message.is_some() {
+            self.handle_piped_message_key(key);
+            return Ok(());
+        }
+
         let active_view = self.active_view();
         if matches!(active_view, ActiveView::Compose) {
             return self.handle_compose_key(key);
@@ -3254,6 +3321,10 @@ impl App {
                 }
                 KeyCode::Char('O') => {
                     self.open_in_web(false);
+                    return Ok(());
+                }
+                KeyCode::Char('|') => {
+                    self.ask_where_to_pipe_message();
                     return Ok(());
                 }
                 _ => {}
@@ -3414,7 +3485,9 @@ impl App {
     /// Scroll whatever is on top.
     fn scroll_wheel(&mut self, rows: isize) {
         if let Some(help) = self.help.as_mut() {
-            help.scroll_by(rows);
+            help.scroll.by(rows);
+        } else if let Some(piped) = self.piped_message.as_mut() {
+            piped.scroll.by(rows);
         } else if let Some(menu) = self.action_menu.as_mut() {
             let next = menu.selected().saturating_add_signed(rows.signum());
             menu.select(next);
@@ -3734,6 +3807,7 @@ impl App {
         if self.backend.has_web_interface() {
             add(KeyCode::Char('o'), "Open in the web interface");
         }
+        add(KeyCode::Char('|'), "Pipe to a command...");
         if !self.scheduled_actions.is_empty() {
             add(KeyCode::Char('$'), "Commit everything scheduled");
         }
@@ -3825,21 +3899,11 @@ impl App {
             return;
         }
 
-        let page = page_rows(help.height()) as isize;
-        match key.code {
-            KeyCode::Up | KeyCode::Char('k') => help.scroll_by(-1),
-            KeyCode::Down | KeyCode::Char('j') => help.scroll_by(1),
-            KeyCode::Char(' ') if key.modifiers.contains(KeyModifiers::SHIFT) => {
-                help.scroll_by(-page);
-            }
-            KeyCode::PageUp => help.scroll_by(-page),
-            KeyCode::PageDown | KeyCode::Char(' ') => help.scroll_by(page),
-            KeyCode::Home => help.scroll_by(isize::MIN),
-            KeyCode::End => help.scroll_by(isize::MAX),
-            KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q' | '?') | KeyCode::F(1) => {
-                self.help = None;
-            }
-            _ => {}
+        if help.scroll.handle_key(&key) {
+            return;
+        }
+        if let KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q' | '?') | KeyCode::F(1) = key.code {
+            self.help = None;
         }
     }
 
@@ -4250,6 +4314,7 @@ impl App {
         self.poll_unsubscribe_operation();
         self.poll_web_lookup();
         self.poll_saved_message();
+        self.poll_piped_message();
 
         // Every account, not just the visible one -- for the same reason
         // `poll_mailbox_loader` does it: a background account has to stay
@@ -6769,7 +6834,7 @@ impl App {
         }
 
         // Compose is locked while the backend has the message; see handle_compose_key.
-        if self.outgoing.is_some() || self.help.is_some() {
+        if self.outgoing.is_some() || self.help.is_some() || self.piped_message.is_some() {
             return Ok(());
         }
 
@@ -7253,9 +7318,25 @@ impl App {
         let path = default_download_dir().join(&file_name);
         self.message_prompt = Some(MessagePrompt {
             purpose: PromptPurpose::Save { file_name },
-            message_id: message.id,
+            message,
             input: TextFieldState::with_value(path.to_string_lossy().into_owned()),
+            recall: Recall::default(),
         });
+    }
+
+    pub(crate) fn set_command_history(&mut self, history: CommandHistory) {
+        self.command_history = history;
+    }
+
+    fn ask_where_to_pipe_message(&mut self) {
+        if let Some(message) = self.message_at_hand() {
+            self.message_prompt = Some(MessagePrompt {
+                purpose: PromptPurpose::Pipe { decoded: false },
+                message,
+                input: TextFieldState::default(),
+                recall: self.command_history.recall(),
+            });
+        }
     }
 
     fn handle_message_prompt_key(&mut self, key: KeyEvent) {
@@ -7264,17 +7345,38 @@ impl App {
         };
         match key.code {
             KeyCode::Esc => self.message_prompt = None,
+            KeyCode::Tab | KeyCode::BackTab => {
+                if let PromptPurpose::Pipe { decoded } = &mut prompt.purpose {
+                    *decoded = !*decoded;
+                }
+            }
+            KeyCode::Up | KeyCode::Down => {
+                let command = match key.code {
+                    KeyCode::Up => prompt.recall.older(&prompt.input.value),
+                    _ => prompt.recall.newer(),
+                };
+                if let Some(command) = command {
+                    prompt.input = TextFieldState::with_value(command.to_string());
+                }
+            }
             KeyCode::Enter if prompt.input.value.trim().is_empty() => {}
             KeyCode::Enter => {
                 if let Some(MessagePrompt {
                     purpose,
-                    message_id,
+                    message,
                     input,
+                    ..
                 }) = self.message_prompt.take()
                 {
                     match purpose {
                         PromptPurpose::Save { file_name } => {
-                            self.save_message(message_id, input.value, file_name);
+                            self.save_message(message.id, input.value, file_name);
+                        }
+                        PromptPurpose::Pipe { decoded } => {
+                            if let Err(err) = self.command_history.remember(&input.value) {
+                                self.report(format!("Cannot remember the command: {err:#}"));
+                            }
+                            self.pipe_message(message, input.value, decoded);
                         }
                     }
                 }
@@ -7297,6 +7399,102 @@ impl App {
         });
         self.saving_message = Some(receiver);
         self.report("Saving the message...".to_string());
+    }
+
+    /// Run `command` with the source of `message` as its input or, if `decoded`,
+    /// the text of it.
+    fn pipe_message(&mut self, message: Message, command: String, decoded: bool) {
+        let backend = Arc::clone(&self.backend);
+        let shown = self
+            .message_view
+            .as_ref()
+            .filter(|view| decoded && view.message_id == message.id)
+            .map(|view| view.content.clone());
+        let source = command.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let is_stopped = Arc::clone(&stop);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let result = (|| {
+                let input = if decoded {
+                    let content = match shown {
+                        Some(content) => content,
+                        None => backend.load_message(message.id)?,
+                    };
+                    readable_text(&message, &content)?.into_bytes()
+                } else {
+                    backend.load_raw_message(message.id)?
+                };
+                // Loading may have taken longer than the user cared to wait.
+                if is_stopped.load(Ordering::Relaxed) {
+                    return Err(anyhow!("stopped"));
+                }
+                shell::pipe(&source, input, &is_stopped)
+            })();
+            let _ = sender.send(result.map_err(|err| format!("{err:#}")));
+        });
+        self.piped_message = Some(PipedMessage {
+            command,
+            state: PipeState::Running {
+                receiver,
+                started: Instant::now(),
+                stop,
+            },
+            scroll: Scroll::default(),
+        });
+    }
+
+    pub(crate) fn piped_message_mut(&mut self) -> Option<&mut PipedMessage> {
+        self.piped_message.as_mut()
+    }
+
+    fn poll_piped_message(&mut self) {
+        let Some(piped) = self.piped_message.as_mut() else {
+            return;
+        };
+        let PipeState::Running { receiver, .. } = &piped.state else {
+            return;
+        };
+        let result = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => {
+                Err("the worker thread exited unexpectedly".to_string())
+            }
+        };
+        match result {
+            Ok(outcome) => piped.state = PipeState::Done(outcome),
+            Err(err) => {
+                self.piped_message = None;
+                self.report(format!("Cannot pipe the message: {err}"));
+            }
+        }
+    }
+
+    fn handle_piped_message_key(&mut self, key: KeyEvent) {
+        let Some(piped) = self.piped_message.as_mut() else {
+            return;
+        };
+        match &piped.state {
+            PipeState::Running { stop, .. } => {
+                if key.code == KeyCode::Esc {
+                    stop.store(true, Ordering::Relaxed);
+                    self.piped_message = None;
+                    self.report("Stopped the command".to_string());
+                }
+            }
+            PipeState::Done(_) => {
+                if key.code == KeyCode::Char('q') && key.modifiers.contains(KeyModifiers::CONTROL) {
+                    self.piped_message = None;
+                    self.request_quit();
+                } else if !is_modified_char(&key)
+                    && !piped.scroll.handle_key(&key)
+                    && let KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') = key.code
+                {
+                    self.piped_message = None;
+                }
+            }
+        }
     }
 
     fn poll_saved_message(&mut self) {
@@ -8470,6 +8668,40 @@ fn sanitize_filename(name: &str) -> String {
     }
 }
 
+/// A message as text: the headers that matter, and the body.
+fn readable_text(message: &Message, content: &MessageContent) -> Result<String> {
+    let one_or = |addresses: &[String], fallback: &str| match addresses {
+        [] => fallback.to_string(),
+        _ => addresses.join(", "),
+    };
+    let date = message.sent.format(&Rfc2822);
+    let headers = [
+        ("From", one_or(&content.from, &message.sender)),
+        ("To", one_or(&content.to, &message.recipients.join(", "))),
+        ("Cc", content.cc.join(", ")),
+        ("Subject", message.subject.clone()),
+        ("Date", date.unwrap_or_else(|_| message.sent.to_string())),
+    ];
+    let mut text = String::new();
+    for (name, value) in headers {
+        // Not even a strange subject gets to look like another header.
+        let value = value.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !value.is_empty() {
+            text.push_str(&format!("{name}: {value}\n"));
+        }
+    }
+    for section in body_sections(content) {
+        let body = match &section.document {
+            Some(document) => document_to_plain_text(document, PLAIN_TEXT_WIDTH)?,
+            None => section.source.replace("\r\n", "\n"),
+        };
+        text.push('\n');
+        text.push_str(body.trim_end_matches('\n'));
+        text.push('\n');
+    }
+    Ok(text)
+}
+
 /// What to call the file a message with this subject is saved to.
 fn eml_file_name(subject: &str) -> String {
     const MAX_CHARS: usize = 80;
@@ -9044,6 +9276,10 @@ impl App {
             || self.web_lookup.is_some()
             || self.saving_message.is_some()
             || self
+                .piped_message
+                .as_ref()
+                .is_some_and(|piped| matches!(piped.state, PipeState::Running { .. }))
+            || self
                 .folder_picker
                 .as_ref()
                 .is_some_and(|picker| picker.loader.is_some())
@@ -9311,7 +9547,9 @@ mod tests {
             flash: None,
             save_attachment: None,
             message_prompt: None,
+            command_history: CommandHistory::default(),
             saving_message: None,
+            piped_message: None,
             outgoing: None,
             unsubscribing: None,
             web_lookup: None,
@@ -11802,6 +12040,113 @@ mod tests {
             app.mailbox.status_line.as_deref(),
             Some("No message selected.")
         );
+    }
+
+    /// Pipe the message at hand to `command`, and wait for it to finish.
+    #[cfg(unix)]
+    fn pipe_to(app: &mut App, command: &str, decoded: bool) -> (String, String) {
+        press(app, KeyCode::Char('|'));
+        if decoded {
+            press(app, KeyCode::Tab);
+        }
+        app.handle_paste_text(command).unwrap();
+        press(app, KeyCode::Enter);
+        pump_until(app, "the command to finish", |app| {
+            !app.has_work_in_flight()
+        });
+        let piped = app.piped_message.as_ref().expect("the outcome is shown");
+        let PipeState::Done(outcome) = &piped.state else {
+            panic!("the command is still running");
+        };
+        (outcome.output.clone(), outcome.status.clone())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn commands_can_be_run_again() {
+        let message = make_message(1, MessageStatus::Read);
+        let mut app = test_app_with_backend(vec![message], Arc::new(BlobBackend));
+        for command in ["echo one", "echo two"] {
+            pipe_to(&mut app, command, false);
+            press(&mut app, KeyCode::Esc);
+        }
+        press(&mut app, KeyCode::Char('|'));
+        app.handle_paste_text("typed").unwrap();
+        for (key, command) in [
+            (KeyCode::Down, "typed"),
+            (KeyCode::Up, "echo two"),
+            (KeyCode::Up, "echo one"),
+            (KeyCode::Up, "echo one"),
+            (KeyCode::Down, "echo two"),
+            (KeyCode::Down, "typed"),
+        ] {
+            press(&mut app, key);
+            let input = app.message_prompt.as_ref().expect("the prompt").input();
+            assert_eq!(input, (command, command.len()));
+        }
+        press(&mut app, KeyCode::Esc);
+
+        // There is no such thing for files.
+        app.ask_where_to_save_message();
+        let file = app.message_prompt.as_ref().unwrap().input.value.clone();
+        press(&mut app, KeyCode::Up);
+        assert_eq!(app.message_prompt.as_ref().unwrap().input.value, file);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_message_is_piped_as_it_is_or_as_text() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("raw");
+        let mut message = make_message(1, MessageStatus::Read);
+        message.subject = "Lunch\nBcc: x".to_string();
+        let mut app = test_app_with_backend(vec![message], Arc::new(BlobBackend));
+
+        let command = format!("cat > '{}'; echo done; exit 4", file.display());
+        let (output, status) = pipe_to(&mut app, &command, false);
+        assert_eq!(
+            (output.as_str(), status.as_str()),
+            ("done", "Exit status 4")
+        );
+        assert_eq!(fs::read(&file).unwrap(), RAW_MESSAGE);
+        press(&mut app, KeyCode::Esc);
+        assert!(app.piped_message.is_none());
+
+        app.show_loaded_message(
+            1,
+            MessageContent {
+                from: vec!["Ann <ann@example.com>".to_string()],
+                parts: vec![MessageContentPart {
+                    content_type: "text/html".to_string(),
+                    content: b"<p>At <b>noon</b>?</p>".to_vec(),
+                    superseded: false,
+                }],
+                ..Default::default()
+            },
+        );
+        let (output, _) = pipe_to(&mut app, "cat", true);
+        assert!(
+            output.starts_with("From: Ann <ann@example.com>\n"),
+            "{output}"
+        );
+        assert!(output.contains("\nSubject: Lunch Bcc: x\n"), "{output}");
+        assert!(output.ends_with("\n\nAt noon?"), "{output}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_command_that_hangs_can_be_stopped() {
+        let message = make_message(1, MessageStatus::Read);
+        let mut app = test_app_with_backend(vec![message], Arc::new(BlobBackend));
+        press(&mut app, KeyCode::Char('|'));
+        app.handle_paste_text("sleep 20").unwrap();
+        press(&mut app, KeyCode::Enter);
+        // Nothing else gets a key meanwhile.
+        press(&mut app, KeyCode::Char('d'));
+        assert!(app.piped_message.is_some());
+        press(&mut app, KeyCode::Esc);
+        assert!(app.piped_message.is_none());
+        assert!(app.scheduled_actions.is_empty());
     }
 
     #[test]
