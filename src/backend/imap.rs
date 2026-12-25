@@ -1672,24 +1672,41 @@ impl ImapInner {
     /// open.
     async fn fetch_archived(&self, uid: u32) -> Result<Vec<u8>> {
         let all_mail = self.mailbox_name(MailboxKind::Archive).await?;
-        self.look_up(async |session| {
-            examine(session, &all_mail).await?;
-            let size = fetch_each(
-                session,
-                &format!("UID FETCH {uid} (RFC822.SIZE)"),
-                |attrs| {
-                    attrs.iter().find_map(|attr| match attr {
-                        AttributeValue::Rfc822Size(size) => Some(*size as usize),
-                        _ => None,
-                    })
-                },
-            )
+        let cache = self.cache.as_ref().filter(|cache| cache.keeps_content());
+        let raw = self
+            .look_up(async |session| {
+                let uid_validity = examine(session, &all_mail).await?;
+                let command = format!("UID FETCH {uid} (INTERNALDATE RFC822.SIZE)");
+                let found = fetch_each(session, &command, |attrs| {
+                    let mut summary = Summary::default();
+                    summary.read(attrs);
+                    summary.size.map(|size| (summary.arrived, size))
+                })
+                .await?;
+                let (arrived, size) = found.first().copied().unwrap_or_default();
+                let kept_at = match (cache, uid_validity, arrived) {
+                    (Some(cache), Some(uid_validity), Some(arrived)) => {
+                        let path = content_path(&all_mail, uid_validity, uid, arrived, size);
+                        Some((cache, path))
+                    }
+                    _ => None,
+                };
+                if let Some((cache, path)) = &kept_at
+                    && let Some(raw) = cache.content(&path.each_ref().map(String::as_str))
+                {
+                    return Ok(Some(raw));
+                }
+                let raw = fetch_source(session, uid, size).await?;
+                if let Some((cache, path)) = &kept_at
+                    && let Some(raw) = raw.as_ref().filter(|raw| !raw.is_empty())
+                {
+                    cache.add_content(&path.each_ref().map(String::as_str), raw);
+                }
+                Ok(raw)
+            })
             .await?;
-            let size = size.first().copied().unwrap_or_default();
-            fetch_source(session, uid, size).await
-        })
-        .await?
-        .ok_or_else(|| anyhow!("message body not returned by server"))
+        self.tell_cache_trouble();
+        raw.ok_or_else(|| anyhow!("message body not returned by server"))
     }
 
     /// Everything in the thread of `message_id` that Gmail has in All Mail,
@@ -2928,19 +2945,17 @@ impl ImapInner {
         cache.add_messages(&name, uid_validity, &messages);
     }
 
-    /// Where the content of a message is in the cache: by folder, `UIDVALIDITY`
-    /// and UID.
-    ///
-    /// When it arrived and its size are part of the name, so that no other
-    /// message is ever taken for it, even if the server confuses the two.
+    /// Where the content of a message on the list is in the cache.
     async fn content_path(&self, id: MessageId) -> Option<[String; 3]> {
         let state = self.state.lock().await;
         let stored = state.messages.get(&id)?;
-        Some([
-            digest(state.cached_as.as_ref()?),
-            state.uid_validity?.to_string(),
-            format!("{}-{}-{}", stored.uid, stored.arrived?, stored.message.size),
-        ])
+        Some(content_path(
+            state.cached_as.as_ref()?,
+            state.uid_validity?,
+            stored.uid,
+            stored.arrived?,
+            stored.message.size,
+        ))
     }
 
     async fn cached_content(&self, id: MessageId) -> Option<Vec<u8>> {
@@ -4783,12 +4798,32 @@ fn has_important_label(labels: &[String]) -> bool {
     })
 }
 
-/// Open the folder `name` without changing anything in it.
-async fn examine(session: &mut AsyncSession, name: &str) -> Result<()> {
-    bounded(session.examine(name))
+/// Where the content of a message is in the cache: by folder, `UIDVALIDITY` and
+/// UID.
+///
+/// When it arrived and its size are part of the name, so that no other message
+/// is ever taken for it, even if the server confuses the two.
+fn content_path(
+    folder: &str,
+    uid_validity: u32,
+    uid: u32,
+    arrived: i64,
+    size: usize,
+) -> [String; 3] {
+    [
+        digest(folder),
+        uid_validity.to_string(),
+        format!("{uid}-{arrived}-{size}"),
+    ]
+}
+
+/// Open the folder `name` without changing anything in it.  Returns its
+/// `UIDVALIDITY`.
+async fn examine(session: &mut AsyncSession, name: &str) -> Result<Option<u32>> {
+    let mailbox = bounded(session.examine(name))
         .await
         .with_context(|| format!("opening mailbox {name}"))?;
-    Ok(())
+    Ok(mailbox.uid_validity)
 }
 
 /// What there is to list of these messages.  All Mail has to be open.
@@ -6072,7 +6107,12 @@ mod fake_server {
                         references.len()
                     );
                 } else {
-                    out += &format!("* 1 FETCH (UID {uid} RFC822.SIZE 100)\r\n");
+                    let arrived = " INTERNALDATE \"01-Jan-2026 10:00:00 +0000\"";
+                    let arrived = command.contains("INTERNALDATE").then_some(arrived);
+                    out += &format!(
+                        "* 1 FETCH (UID {uid} RFC822.SIZE 100{})\r\n",
+                        arrived.unwrap_or_default()
+                    );
                 }
             }
             out + &ok
@@ -7227,6 +7267,36 @@ mod tests {
         assert!(text(thread[1].id).contains("Archived 41"));
         // Messages of the open folder still come from there.
         assert!(text(snapshot.messages[0].id).contains("Body 5"));
+    }
+
+    /// The rest of a thread is no different from the messages in the folder.
+    #[test]
+    fn a_message_in_all_mail_is_only_loaded_once() {
+        let folder = tempfile::tempdir().unwrap();
+        let server = FakeServer::start([5, 6]);
+        {
+            let mut account = server.account();
+            account.capabilities = "X-GM-EXT-1 IDLE";
+            account.folders = GMAIL_FOLDERS;
+            account.all_mail = vec![(40, 5, 1), (41, 77, 5)];
+        }
+        let loads = || {
+            let commands = std::mem::take(&mut server.account().commands);
+            let loads = commands.iter().filter(|it| it.contains("BODY.PEEK[]"));
+            loads.count()
+        };
+        for expected in [1, 0] {
+            let (backend, snapshot, events) =
+                open_with_cache(&server, folder.path(), ContentLimit::Everything);
+            let thread = backend.load_thread(snapshot.messages[0].id).unwrap();
+            for _ in 0..2 {
+                let raw = backend.load_raw_message(thread[1].id).expect("the source");
+                assert!(raw.ends_with(b"Archived 41"));
+            }
+            assert_eq!(loads(), expected);
+            assert_eq!(cache_trouble(&events), None);
+            quit(backend);
+        }
     }
 
     #[test]
