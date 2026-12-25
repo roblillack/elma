@@ -2022,7 +2022,8 @@ impl ImapInner {
             let end = state.expected_exists();
             let known = state.messages.len() as u32;
             let start = end + 1 - known.min(INITIAL_FETCH_LIMIT).min(end);
-            let recent = (known > 0).then_some((start, end));
+            let oldest = state.seq_to_id.keys().next().copied();
+            let recent = oldest.map(|oldest| (oldest, start, end));
             (reconciled, recent, state.mod_seq)
         };
         log_backend_event(
@@ -2037,10 +2038,10 @@ impl ImapInner {
             self.emit_event(BackendEvent::MessageDeleted(*id));
         }
 
-        // Flags and labels as well: for the messages most likely to be looked
-        // at, and for all others if the server knows which have changed.
-        if let Some((start, end)) = recent {
-            let mut is_complete = start == 1;
+        // Flags and labels as well: for all messages on the list, unless the
+        // server knows which have changed.  Then the newest will do on top.
+        if let Some((oldest, mut start, end)) = recent {
+            let mut is_complete = start <= oldest;
             if let Some(since) = since
                 && !is_complete
             {
@@ -2049,6 +2050,10 @@ impl ImapInner {
                 let refreshed = refreshed.and_then(|(_, outcome)| outcome);
                 is_complete = refreshed.is_ok();
                 tolerate("refreshing changed flags", refreshed)?;
+            }
+            if !is_complete {
+                start = oldest;
+                is_complete = true;
             }
             let labels = if self.features().gmail {
                 " X-GM-LABELS"
@@ -8530,6 +8535,43 @@ mod tests {
             .map(|(_, since)| since)
             .collect();
         assert_eq!(asked, ["10)", "12)"]);
+    }
+
+    /// Also from a server that cannot say which have changed, or will not.
+    #[test]
+    fn a_reconnect_asks_for_all_flags_if_it_has_to() {
+        let cases = [
+            ("IDLE", None, None),
+            ("IDLE X-GM-EXT-1", None, None),
+            (
+                "IDLE CONDSTORE",
+                Some(10),
+                Some("FETCH 1:250 (UID FLAGS) (CHANGEDSINCE"),
+            ),
+        ];
+        for (capabilities, mod_seq, refuse) in cases {
+            let folder = tempfile::tempdir().unwrap();
+            let server = cached_account(1..=250, mod_seq);
+            server.account().capabilities = capabilities;
+            let (backend, _snapshot, events) =
+                open_with_cache(&server, folder.path(), ContentLimit::Nothing);
+            wait_for_backfill(&server, &backend);
+            server.wait_for_idle();
+            while events.try_recv().is_ok() {}
+            server.disconnect(|account| {
+                account.refuse = refuse;
+                account.mark(2, true);
+                account.mark(240, true);
+            });
+            // The new message comes last.
+            server.wait_for_idle();
+            server.account().uids.push(251);
+            assert_eq!(
+                events_until(&events, 251),
+                ["Read 2", "Read 240", "new 251"],
+                "{capabilities}"
+            );
+        }
     }
 
     /// The mailbox may also start over while it is open.
