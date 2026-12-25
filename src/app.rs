@@ -2935,23 +2935,32 @@ pub(crate) enum FolderPurpose {
     Open,
     /// To move the open or selected message there.
     Move,
+    /// To add it to this message as a label, or to remove it.
+    Label(MessageId),
 }
 
 impl FolderPurpose {
     /// Whether `folder` is one to pick for this, with `current` open.
     ///
     /// Nothing is moved to where it already is, nor to the folders that list
-    /// what is starred, important, sent or a draft.
+    /// what is starred, important, sent or a draft.  Labels are the folders of
+    /// the user's own.  The open one is not listed as a label of its messages
+    /// either: they leave it by being moved.
     fn allows(self, folder: MailboxKind, current: MailboxKind) -> bool {
-        self == Self::Open
-            || folder != current
-                && !matches!(
-                    folder,
-                    MailboxKind::Starred
-                        | MailboxKind::Important
-                        | MailboxKind::Sent
-                        | MailboxKind::Drafts
-                )
+        match self {
+            Self::Open => true,
+            Self::Move => {
+                folder != current
+                    && !matches!(
+                        folder,
+                        MailboxKind::Starred
+                            | MailboxKind::Important
+                            | MailboxKind::Sent
+                            | MailboxKind::Drafts
+                    )
+            }
+            Self::Label(_) => folder != current && matches!(folder, MailboxKind::Folder(_)),
+        }
     }
 }
 
@@ -3523,7 +3532,11 @@ impl App {
             Click::Folder(index) => {
                 if let Some(picker) = self.folder_picker.as_mut() {
                     picker.selected = index;
-                    return self.handle_folder_picker_key(enter);
+                    let key = match picker.purpose {
+                        FolderPurpose::Label(_) => KeyCode::Tab.into(),
+                        _ => enter,
+                    };
+                    return self.handle_folder_picker_key(key);
                 }
             }
             Click::Link(index) => {
@@ -3723,8 +3736,6 @@ impl App {
             Some("Go to: press the highlighted key.".to_string());
     }
 
-    /// Put up the [`FolderPicker`] and ask the backend for the folders to go
-    /// in it.
     /// Pick the folder to move the open or selected message to.
     fn open_move_picker(&mut self) {
         if self.message_view.is_none() && self.mailbox.selected.is_none() {
@@ -3737,6 +3748,24 @@ impl App {
         self.open_folder_picker(FolderPurpose::Move);
     }
 
+    /// Pick the labels to add to the open or selected message, or to remove.
+    fn open_label_picker(&mut self) {
+        if self.message_view.is_none() && self.mailbox.selected.is_none() {
+            return;
+        }
+        if !self.backend.has_labels() {
+            self.report("This account has no labels.".to_string());
+            return;
+        }
+        let Some(message) = self.target_message() else {
+            self.explain_missing_target();
+            return;
+        };
+        self.open_folder_picker(FolderPurpose::Label(message.id));
+    }
+
+    /// Put up the [`FolderPicker`] and ask the backend for the folders to go
+    /// in it.
     fn open_folder_picker(&mut self, purpose: FolderPurpose) {
         let backend = Arc::clone(&self.backend);
         let (sender, receiver) = std::sync::mpsc::channel();
@@ -3747,6 +3776,7 @@ impl App {
         let what = match purpose {
             FolderPurpose::Open => "Go to folder",
             FolderPurpose::Move => "Move to folder",
+            FolderPurpose::Label(_) => "Add or remove a label",
         };
         self.mailbox.status_line = Some(format!("{what}: type part of its name."));
     }
@@ -3760,8 +3790,19 @@ impl App {
         match key.code {
             KeyCode::Char('q') if control => self.request_quit(),
             KeyCode::Esc => {
+                let is_for_labels = matches!(picker.purpose, FolderPurpose::Label(_));
                 self.folder_picker = None;
-                self.mailbox.status_line = Some("Folder selection cancelled.".to_string());
+                // Labels are added and removed one by one, so there is nothing
+                // to cancel.
+                self.mailbox.status_line =
+                    (!is_for_labels).then(|| "Folder selection cancelled.".to_string());
+            }
+            KeyCode::Tab => {
+                if let FolderPurpose::Label(message_id) = picker.purpose
+                    && let Some(label) = picker.chosen()
+                {
+                    self.toggle_label(message_id, label);
+                }
             }
             KeyCode::Enter => match picker.chosen() {
                 Some(target) => {
@@ -3772,10 +3813,15 @@ impl App {
                             self.begin_navigation(NavigationTarget::Mailbox(target))?;
                         }
                         FolderPurpose::Move => self.schedule_move(target),
+                        FolderPurpose::Label(message_id) => self.toggle_label(message_id, target),
                     }
                 }
                 None if picker.folders.is_some() => {
-                    self.mailbox.status_line = Some("No folder matches.".to_string());
+                    let what = match picker.purpose {
+                        FolderPurpose::Label(_) => "label",
+                        _ => "folder",
+                    };
+                    self.mailbox.status_line = Some(format!("No {what} matches."));
                 }
                 None => {}
             },
@@ -3820,6 +3866,18 @@ impl App {
 
     pub(crate) fn folder_picker(&self) -> Option<&FolderPicker> {
         self.folder_picker.as_ref()
+    }
+
+    /// The labels of the message that some are being picked for.
+    pub(crate) fn picker_labels(&self) -> &[String] {
+        let Some(FolderPurpose::Label(id)) = self.folder_picker.as_ref().map(|it| it.purpose)
+        else {
+            return &[];
+        };
+        let mut messages = self.mailbox.messages.iter();
+        messages
+            .find(|message| message.id == id)
+            .map_or(&[], |message| &message.labels)
     }
 
     fn open_help(&mut self) {
@@ -3932,6 +3990,9 @@ impl App {
                 _ => add(KeyCode::Char('!'), "Move to Spam"),
             }
             add(KeyCode::Char('m'), "Move to a folder...");
+            if self.backend.has_labels() {
+                add(KeyCode::Char('l'), "Add or remove labels...");
+            }
         }
         let may_have_html =
             view.is_none_or(|view| view.body.iter().any(|section| section.document.is_some()));
@@ -4915,7 +4976,8 @@ impl App {
                         batch.failed.len(),
                         failure_reason(&batch.failed)
                     );
-                    self.mailbox.status_line = Some(summary);
+                    self.mailbox.status_line = Some(summary.clone());
+                    self.report(summary);
                 }
             } else {
                 // Messages were already optimistically removed in
@@ -5774,6 +5836,7 @@ impl App {
             KeyCode::Char('f') | KeyCode::Char('F') => self.open_forward()?,
             KeyCode::Char('!') => self.schedule_spam(),
             KeyCode::Char('m' | 'M') => self.open_move_picker(),
+            KeyCode::Char('l') => self.open_label_picker(),
             KeyCode::Char('$') => self.commit_actions()?,
             KeyCode::Enter => self.open_selected_entry()?,
             KeyCode::Right => self.open_selected_message()?,
@@ -5826,6 +5889,10 @@ impl App {
             }
             KeyCode::Char('m' | 'M') => {
                 self.open_move_picker();
+                return Ok(());
+            }
+            KeyCode::Char('l') => {
+                self.open_label_picker();
                 return Ok(());
             }
             KeyCode::Char('$') => return self.commit_actions(),
@@ -8462,6 +8529,8 @@ impl App {
             ActionType::MarkAsUnread => message.status = MessageStatus::Read,
             ActionType::MarkAsAnswered => message.answered = false,
             ActionType::MarkAsForwarded => message.forwarded = false,
+            ActionType::AddLabel(label) => message.set_label(label, false),
+            ActionType::RemoveLabel(label) => message.set_label(label, true),
             ActionType::Delete
             | ActionType::Archive
             | ActionType::MoveToSpam
@@ -8515,6 +8584,26 @@ impl App {
         let message_id = msg.id;
 
         self.change_flag(Action::new(action_type, message_id));
+    }
+
+    /// Add `label` to a message, or remove it if the message has it.
+    fn toggle_label(&mut self, message_id: MessageId, label: MailboxKind) {
+        let mut messages = self.mailbox.messages.iter_mut();
+        let Some(message) = messages.find(|message| message.id == message_id) else {
+            self.report("The message is not in the list anymore.".to_string());
+            return;
+        };
+        let is_set = !message.has_label(label);
+        message.set_label(label, is_set);
+        let (action_type, status) = if is_set {
+            (ActionType::AddLabel(label), format!("Added {label}."))
+        } else {
+            (ActionType::RemoveLabel(label), format!("Removed {label}."))
+        };
+
+        self.change_flag(Action::new(action_type, message_id));
+        let failure = self.mailbox.status_line.clone();
+        self.report(failure.unwrap_or(status));
     }
 
     fn schedule_archive(&mut self) {
@@ -10403,6 +10492,16 @@ mod tests {
     }
 
     impl MailBackend for DeferredBackend {
+        fn has_labels(&self) -> bool {
+            true
+        }
+
+        fn list_folders(&self) -> anyhow::Result<Vec<MailboxKind>> {
+            let mut folders = MailboxKind::ALL.to_vec();
+            folders.extend([folder("Work"), folder("Receipts")]);
+            Ok(folders)
+        }
+
         fn load_mailbox(
             &self,
             _mailbox: MailboxKind,
@@ -15563,6 +15662,108 @@ mod tests {
             app.folder_picker().map(|picker| picker.query().0),
             Some("dy")
         );
+    }
+
+    // -- Labels ---------------------------------------------------------------
+
+    /// Press `l` on a message labelled `Receipts`, in an account that also has
+    /// `Work`, and wait for the labels to be listed.
+    fn app_picking_labels(backend: Arc<dyn MailBackend>) -> App {
+        let mut message = make_message(1, MessageStatus::Read);
+        message.labels = vec!["Receipts".to_string()];
+        let mut app = test_app_with_backend(vec![message], backend);
+        press(&mut app, KeyCode::Char('l'));
+        pump_until(&mut app, "the labels", |app| {
+            app.folder_picker()
+                .is_some_and(|picker| picker.folders.is_some())
+        });
+        app
+    }
+
+    #[test]
+    fn labels_are_added_and_removed_right_away() {
+        let backend = Arc::new(DeferredBackend::new());
+        let mut app = app_picking_labels(backend.clone());
+        let picker = app.folder_picker().unwrap();
+        assert_eq!(listed(picker), ["Receipts", "Work"], "no other folders");
+
+        press(&mut app, KeyCode::Tab);
+        assert!(app.picker_labels().is_empty());
+        assert_eq!(
+            app.mailbox.status_line.as_deref(),
+            Some("Removed Receipts.")
+        );
+        for ch in "work".chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        press(&mut app, KeyCode::Enter);
+
+        assert!(app.folder_picker().is_none());
+        assert_eq!(app.mailbox.messages[0].labels, ["Work"]);
+        assert!(app.scheduled_actions.is_empty());
+        let pending = backend.pending.lock().unwrap();
+        let sent: Vec<_> = pending
+            .iter()
+            .flat_map(|(actions, _)| actions.iter().map(|action| action.action_type))
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                ActionType::RemoveLabel(folder("Receipts")),
+                ActionType::AddLabel(folder("Work")),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_label_change_that_fails_is_taken_back() {
+        let backend = Arc::new(DeferredBackend::new());
+        let mut app = app_picking_labels(backend.clone());
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Enter);
+        app.show_loaded_message(1, MessageContent::default());
+        assert_eq!(app.mailbox.messages[0].labels, ["Work"]);
+
+        backend.complete_with_failures(&HashSet::from([1]));
+        app.poll_backend_events();
+
+        assert_eq!(app.mailbox.messages[0].labels, ["Receipts"]);
+        let view = app.message_view.as_ref().unwrap();
+        assert_eq!(view.message.labels, ["Receipts"]);
+        let info = view.info_line.as_deref().unwrap();
+        assert!(info.contains("simulated failure"), "{info}");
+    }
+
+    #[test]
+    fn a_label_change_that_is_refused_says_so() {
+        let backend = Arc::new(DeferredBackend::new());
+        let mut app = app_picking_labels(backend.clone());
+        backend
+            .refuse
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        press(&mut app, KeyCode::Enter);
+
+        assert_eq!(app.mailbox.messages[0].labels, ["Receipts"]);
+        let status = app.mailbox.status_line.as_deref().unwrap();
+        assert!(status.contains("not connected"), "{status}");
+    }
+
+    #[test]
+    fn an_account_without_labels_offers_none() {
+        let mut app = test_app(vec![make_message(1, MessageStatus::Read)]);
+
+        press(&mut app, KeyCode::Char('l'));
+
+        assert!(app.folder_picker().is_none());
+        assert_eq!(
+            app.mailbox.status_line.as_deref(),
+            Some("This account has no labels.")
+        );
+        press(&mut app, KeyCode::Char('.'));
+        let items = app.action_menu.as_ref().unwrap().items();
+        assert!(!items.iter().any(|item| item.label.contains("label")));
     }
 
     // -- Threads --------------------------------------------------------------

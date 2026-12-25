@@ -768,6 +768,10 @@ impl MailBackend for FixtureBackend {
         vec!["rob@example.com".to_string()]
     }
 
+    fn has_labels(&self) -> bool {
+        true
+    }
+
     /// The standard mailboxes and the fixture's own folders.
     fn list_folders(&self) -> Result<Vec<MailboxKind>> {
         let mut folders = MailboxKind::ALL.to_vec();

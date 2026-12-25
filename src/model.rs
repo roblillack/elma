@@ -230,6 +230,20 @@ impl Message {
         }
     }
 
+    pub fn has_label(&self, label: MailboxKind) -> bool {
+        self.labels.iter().any(|name| name == label.title())
+    }
+
+    /// Add `label` to what is listed as the labels of the message, or take it
+    /// off there.
+    pub fn set_label(&mut self, label: MailboxKind, is_set: bool) {
+        if !is_set {
+            self.labels.retain(|name| name != label.title());
+        } else if !self.has_label(label) {
+            self.labels.push(label.title().to_string());
+        }
+    }
+
     pub fn is_placeholder(&self) -> bool {
         self.uid == 0
     }
@@ -497,6 +511,9 @@ pub enum ActionType {
     MarkAsAnswered,
     MarkAsForwarded,
     MoveToSpam,
+    /// Put a label on the message, which stays where it is.
+    AddLabel(MailboxKind),
+    RemoveLabel(MailboxKind),
 }
 
 #[derive(Clone, Debug)]

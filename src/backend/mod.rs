@@ -409,6 +409,14 @@ pub trait MailBackend: Send + Sync {
     fn apply_immediate_actions(&self, actions: Vec<Action>) -> Result<Receiver<ActionStatus>> {
         self.apply_actions(actions)
     }
+    /// Whether a message can have several of the account's own folders as its
+    /// labels, for [`ActionType::AddLabel`](crate::model::ActionType::AddLabel)
+    /// and its opposite.  [`Message::labels`] has them by their titles.
+    ///
+    /// Called on the UI thread, just like [`Self::own_addresses`].
+    fn has_labels(&self) -> bool {
+        false
+    }
     /// Whether [`web_url`](MailBackend::web_url) has anything to offer.
     fn has_web_interface(&self) -> bool {
         false

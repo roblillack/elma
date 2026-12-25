@@ -833,6 +833,10 @@ impl MailBackend for JmapBackend {
         inner.noting_refusal(result)
     }
 
+    fn has_labels(&self) -> bool {
+        true
+    }
+
     fn has_web_interface(&self) -> bool {
         self.config.web.message.is_some() || self.config.web.folder.is_some()
     }
@@ -1362,6 +1366,10 @@ impl JmapInner {
                 self.move_to_mailbox(action.message_id, move_sources(&from), to)
                     .await
             }
+            ActionType::AddLabel(label) => {
+                self.move_to_mailbox(action.message_id, &[], label).await
+            }
+            ActionType::RemoveLabel(label) => self.remove_label(action.message_id, label).await,
         }
     }
 
@@ -1828,14 +1836,6 @@ impl JmapInner {
     /// Move a message out of the mailboxes in `from` and into `target`,
     /// leaving every other mailbox it is in -- a label, a project folder --
     /// as it was.
-    ///
-    /// Taking one mailbox away is a patch to `mailboxIds/<id>: null`, which
-    /// jmap-client cannot send: its patch map holds booleans, and `false` is
-    /// not a value RFC 8621 allows there.  So the message's mailboxes are
-    /// read, adjusted and written back whole.  The write carries the state the
-    /// read saw (`ifInState`), and a server that has seen any change since
-    /// turns it down rather than have it undo that change; the move then reads
-    /// again and retries, a few times at most.
     async fn move_to_mailbox(
         &self,
         message_id: MessageId,
@@ -1844,21 +1844,57 @@ impl JmapInner {
     ) -> Result<()> {
         let target_id = self.mailbox_id(target).await?;
         let source_ids = self.mailboxes.lock().await.ids_for_kinds(from);
+        self.change_mailboxes(message_id, |current| {
+            Ok(moved_membership(current, &source_ids, &target_id))
+        })
+        .await
+    }
+
+    /// Take a message out of the mailbox that is `label`.
+    async fn remove_label(&self, message_id: MessageId, label: MailboxKind) -> Result<()> {
+        let label_id = self.mailbox_id(label).await?;
+        let archive_id = self
+            .mailboxes
+            .lock()
+            .await
+            .id_for_kind(MailboxKind::Archive)
+            .cloned();
+        self.change_mailboxes(message_id, |current| {
+            unlabelled_membership(current, &label_id, archive_id.as_deref())
+                .ok_or_else(|| anyhow!("the message is in no other folder than {label}"))
+        })
+        .await
+    }
+
+    /// Have a message in the mailboxes that `change` makes of those it is in.
+    ///
+    /// Taking one mailbox away is a patch to `mailboxIds/<id>: null`, which
+    /// jmap-client cannot send: its patch map holds booleans, and `false` is
+    /// not a value RFC 8621 allows there.  So the message's mailboxes are
+    /// read, adjusted and written back whole.  The write carries the state the
+    /// read saw (`ifInState`), and a server that has seen any change since
+    /// turns it down rather than have it undo that change; the move then reads
+    /// again and retries, a few times at most.
+    async fn change_mailboxes(
+        &self,
+        message_id: MessageId,
+        change: impl Fn(&[String]) -> Result<Vec<String>>,
+    ) -> Result<()> {
         let jmap_id = self.lookup_message(message_id).await?;
 
         let mut attempt = 1;
         loop {
             let (state, current) = self.mailbox_ids_of(&jmap_id).await?;
-            let moved = moved_membership(&current, &source_ids, &target_id);
-            if moved.iter().collect::<HashSet<_>>() == current.iter().collect::<HashSet<_>>() {
+            let changed = change(&current)?;
+            if changed.iter().collect::<HashSet<_>>() == current.iter().collect::<HashSet<_>>() {
                 return Ok(());
             }
 
             let trace = debug_logging::request(
                 "Email/set",
                 format_args!(
-                    "update id={jmap_id} mailboxIds=[{}] ({target}) ifInState={state}",
-                    moved.join(" ")
+                    "update id={jmap_id} mailboxIds=[{}] ifInState={state}",
+                    changed.join(" ")
                 ),
             );
             let client = self.client();
@@ -1866,7 +1902,7 @@ impl JmapInner {
             let set = request.set_email();
             set.if_in_state(state);
             set.update(jmap_id.as_str())
-                .mailbox_ids(moved.iter().map(String::as_str));
+                .mailbox_ids(changed.iter().map(String::as_str));
             let result = trace.response(
                 match request.send_single::<EmailSetResponse>().await {
                     Ok(mut response) => response.updated(&jmap_id),
@@ -2550,8 +2586,12 @@ impl MailboxCache {
             .collect()
     }
 
-    fn name_for_id(&self, id: &str) -> Option<&str> {
-        self.by_id.get(id).map(|info| info.name.as_str())
+    /// What a message in the mailbox `id` is labelled with: the name that
+    /// [`Self::folders`] lists it by, or its own name if it has a role.
+    fn label_for_id(&self, id: &str) -> Option<&str> {
+        let info = self.by_id.get(id)?;
+        let has_role = self.by_kind.values().any(|known| known == id);
+        Some(if has_role { &info.name } else { &info.path })
     }
 
     fn set_total(&mut self, kind: MailboxKind, total: usize) {
@@ -2963,7 +3003,7 @@ fn build_message(
         if Some(mailbox_id) == current_mailbox_id {
             continue;
         }
-        if let Some(name) = cache.name_for_id(mailbox_id) {
+        if let Some(name) = cache.label_for_id(mailbox_id) {
             labels.push(name.to_string());
         }
     }
@@ -3065,6 +3105,22 @@ fn moved_membership(current: &[String], sources: &[String], target: &str) -> Vec
         moved.push(target.to_owned());
     }
     moved
+}
+
+/// The mailboxes a message is in once `label` is taken off it.
+///
+/// It has to be in one, so without any other it goes to the archive.  `None`
+/// if there is none.
+fn unlabelled_membership(
+    current: &[String],
+    label: &str,
+    archive: Option<&str>,
+) -> Option<Vec<String>> {
+    let mut left: Vec<String> = current.iter().filter(|id| *id != label).cloned().collect();
+    if left.is_empty() {
+        left.push(archive?.to_owned());
+    }
+    Some(left)
 }
 
 /// Whether the server turned a write down because what it was based on has
@@ -5197,6 +5253,98 @@ mod tests {
                     "mb-elma",
                     "Projects/Elma"
                 )))
+        );
+        assert_eq!(
+            labels_in(
+                MailboxKind::Inbox,
+                &email(&["mb-inbox", "mb-elma"], &[]),
+                &cache
+            ),
+            ["Projects/Elma"],
+            "a label is called what the folder is"
+        );
+    }
+
+    #[test]
+    fn a_message_without_its_last_label_goes_to_the_archive() {
+        let without_news =
+            |current: &[&str], archive| unlabelled_membership(&ids(current), "mb-news", archive);
+        assert_eq!(
+            without_news(&["mb-inbox", "mb-news"], Some("mb-archive")),
+            Some(ids(&["mb-inbox"]))
+        );
+        assert_eq!(
+            without_news(&["mb-news"], Some("mb-archive")),
+            Some(ids(&["mb-archive"]))
+        );
+        assert_eq!(without_news(&["mb-news"], None), None);
+    }
+
+    /// Adding a label writes the mailboxes back whole, with the new one.
+    #[test]
+    fn a_label_is_a_mailbox_the_message_is_in_as_well() {
+        let (port, server) = fake_jmap_server_with(5, 0, move |_, body| {
+            if body.contains("Mailbox/get") {
+                return Some(method_responses(&[(
+                    "Mailbox/get",
+                    serde_json::json!({
+                        "accountId": "u1", "state": "1", "notFound": [],
+                        "list": [
+                            {"id": "inbox", "name": "Inbox", "role": "inbox"},
+                            {"id": "news", "name": "News"}
+                        ]
+                    }),
+                )]));
+            }
+            if body.contains("Email/set") {
+                return Some(method_responses(&[(
+                    "Email/set",
+                    serde_json::json!({
+                        "accountId": "u1", "oldState": "7", "newState": "8",
+                        "updated": {"M1": null}
+                    }),
+                )]));
+            }
+            body.contains("Email/get").then(|| {
+                method_responses(&[(
+                    "Email/get",
+                    serde_json::json!({
+                        "accountId": "u1", "state": "7", "notFound": [],
+                        "list": [{"id": "M1", "mailboxIds": {"inbox": true}}]
+                    }),
+                )])
+            })
+        });
+        let backend = backend_at(port);
+        let inner = backend.inner().expect("a session");
+        let news = MailboxKind::Folder(Folder::intern("news", "News"));
+        assert!(backend.list_folders().expect("the folders").contains(&news));
+
+        inner
+            .runtime
+            .block_on(async {
+                let message = stored(1, fetched(1));
+                let mut state = inner.state.lock().await;
+                state.messages.insert(
+                    1,
+                    StoredMessage {
+                        jmap_id: "M1".to_string(),
+                        ..message
+                    },
+                );
+                drop(state);
+                let action = Action::new(ActionType::AddLabel(news), 1);
+                inner.process_action(action).await
+            })
+            .expect("the label to be added");
+
+        let seen = server.join().expect("the server thread to finish");
+        let request: serde_json::Value = serde_json::from_str(&seen[4].body).unwrap();
+        let set = &request["methodCalls"][0][1];
+        assert_eq!(set["ifInState"], "7");
+        assert_eq!(
+            set["update"]["M1"]["mailboxIds"],
+            serde_json::json!({"inbox": true, "news": true})
         );
     }
 

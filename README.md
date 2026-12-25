@@ -531,6 +531,7 @@ shows everything as it is.
 - `y` schedules the message for archival.
 - `!` schedules the message to move to spam.
 - `m` schedules the message to move to any folder: type part of its name to narrow the list, and press `Enter`.
+- `l` adds labels to the message and removes them, right away. `Tab` toggles the highlighted label, and `Enter` does so and closes the list. Labels are the folders of your own, on Gmail and JMAP accounts. The one that is open is not listed: use `y` or `m` to take a message out of it. On JMAP accounts, a message that loses the last folder it is in goes to the Archive.
 - `o` opens the selected or open message in the browser, see [Viewing a message in the browser](#viewing-a-message-in-the-browser).
 - `O` opens it in the web interface of its account, or the current folder if there is no message. This works for Gmail, for Fastmail, and for [other JMAP servers](#jmap-accounts) whose addresses are configured.
 - `|` hands the selected or open message to a command, see [Piping a message to a command](#piping-a-message-to-a-command).
@@ -545,7 +546,7 @@ shows everything as it is.
 - Arrow keys, `j`/`k`, `PageUp`/`PageDown`, `Home`, `End` move the cursor in the inbox.
   `PageUp`/`PageDown` move by a screenful, there and in an open message.
 - While a message is open, `j` / `k` jump to the next/previous message and `u` toggles raw HTML.
-  `d`, `y`, `!`, `m` and `$` work as in the list: scheduling an action opens the next message.
+  `d`, `y`, `!`, `m`, `l` and `$` work as in the list: scheduling an action opens the next message.
 - `n` / `p` in an open message go to the next/previous message of its thread, also if the list does not show threads or, in a search, that message.
 - `Ctrl+N` / `Ctrl+P` go to the next/previous thread, in the list and in an open message.
 - `Ctrl+Y` archives the whole [thread](#threads), `Ctrl+D` deletes it, and `Ctrl+U` takes that back or marks it as read or unread.

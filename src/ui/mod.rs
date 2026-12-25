@@ -132,7 +132,8 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App, theme: Theme) {
     }
 
     if let Some(picker) = app.folder_picker()
-        && let Some((x, y)) = render_folder_picker(frame, picker, theme.focused(), &clicks)
+        && let Some((x, y)) =
+            render_folder_picker(frame, picker, app.picker_labels(), theme.focused(), &clicks)
     {
         frame.set_cursor_position((x, y));
     }
@@ -2395,6 +2396,7 @@ fn render_action_menu(frame: &mut Frame<'_>, menu: &ActionMenu, surface: Surface
 fn render_folder_picker(
     frame: &mut Frame<'_>,
     picker: &FolderPicker,
+    labels: &[String],
     surface: Surface,
     clicks: &Clicks,
 ) -> Option<(u16, u16)> {
@@ -2414,21 +2416,35 @@ fn render_folder_picker(
     let y = frame_area.y + frame_area.height.saturating_sub(height) / 2;
     let area = Rect::new(x, y, width, height);
 
-    let (title, verb) = match picker.purpose() {
-        FolderPurpose::Open => ("Go to folder", "Open"),
-        FolderPurpose::Move => ("Move to folder", "Move"),
+    let is_for_labels = matches!(picker.purpose(), FolderPurpose::Label(_));
+    let (title, hints): (_, &[_]) = match picker.purpose() {
+        FolderPurpose::Open => (
+            "Go to folder",
+            &[("Up/Down", "Pick"), ("Enter", "Open"), ("Esc", "Cancel")],
+        ),
+        FolderPurpose::Move => (
+            "Move to folder",
+            &[("Up/Down", "Pick"), ("Enter", "Move"), ("Esc", "Cancel")],
+        ),
+        FolderPurpose::Label(_) => (
+            "Labels",
+            &[
+                ("Tab", "Add/Remove"),
+                ("Enter", "Add/Remove and close"),
+                ("Esc", "Close"),
+            ],
+        ),
     };
-    let hints = [("Up/Down", "Pick"), ("Enter", verb), ("Esc", "Cancel")];
     clicks.add(frame_area, Click::Dismiss);
     clicks.add(area, Click::Nothing);
-    clicks.add_hints(area, &hints);
+    clicks.add_hints(area, hints);
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(surface.border_style())
         .border_type(surface.border_type())
         .style(surface.style())
         .title_top(surface.title(title))
-        .title_bottom(surface.key_hints(&hints))
+        .title_bottom(surface.key_hints(hints))
         .padding(Padding::horizontal(1));
     let inner = block.inner(area);
 
@@ -2444,7 +2460,7 @@ fn render_folder_picker(
         ])
         .split(inner);
 
-    let label = "Folder: ";
+    let label = if is_for_labels { "Label: " } else { "Folder: " };
     let label_width = label.width() as u16;
     let (query, cursor) = picker.query();
     let (visible, cursor_col) =
@@ -2477,10 +2493,12 @@ fn render_folder_picker(
         FolderListState::Ready => {
             let matches: Vec<(&str, bool)> = picker.matches().collect();
             if matches.is_empty() {
-                lines.push(Line::from(Span::styled(
-                    "(no folder matches)",
-                    surface.muted_style(),
-                )));
+                let text = if is_for_labels {
+                    "(no label matches)"
+                } else {
+                    "(no folder matches)"
+                };
+                lines.push(Line::from(Span::styled(text, surface.muted_style())));
             }
             let visible_rows = list_area.height.max(1) as usize;
             let selected = picker.selected();
@@ -2493,7 +2511,12 @@ fn render_folder_picker(
             {
                 let is_selected = index == selected;
                 let marker = if is_selected { "▶ " } else { "  " };
-                let mut spans = vec![Span::raw(format!("{marker}{name}"))];
+                let checkbox = match labels.iter().any(|label| label == name) {
+                    _ if !is_for_labels => "",
+                    true => "[x] ",
+                    false => "[ ] ",
+                };
+                let mut spans = vec![Span::raw(format!("{marker}{checkbox}{name}"))];
                 if *current {
                     // Muted on the plain rows; on the bar it takes the bar's
                     // colours, against which the muted ones would not read.

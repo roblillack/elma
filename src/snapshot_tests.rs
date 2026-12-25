@@ -1466,6 +1466,42 @@ fn move_to_folder() {
     assert_svg("moved_to_folder", &mut app);
 }
 
+/// `l` lists the labels there are, with those of the message checked.
+#[test]
+fn labels() {
+    let mut app = inbox();
+    app.char('l');
+    assert_on_screen(&app, "Labels");
+    assert_on_screen(&app, "[ ] Receipts");
+    app.type_text("rec");
+    app.key(KeyCode::Tab);
+    assert_on_screen(&app, "[x] Receipts");
+    app.clear_field();
+    assert_svg("labels", &mut app);
+
+    // A click does what Tab does.
+    app.click("Projects/Elma");
+    assert_on_screen(&app, "[x] Projects/Elma");
+    app.click("Projects/Elma");
+    assert_on_screen(&app, "[ ] Projects/Elma");
+
+    app.key(KeyCode::Esc);
+    assert_on_screen(&app, "[3 labels]");
+}
+
+/// They are changed in the open message just the same.
+#[test]
+fn labels_of_an_open_message() {
+    let mut app = message_view();
+    app.char('l');
+    app.type_text("rec");
+    app.key(KeyCode::Enter);
+    assert_on_screen(&app, "Added Receipts.");
+    let lines = app.buffer_lines();
+    let labels = lines.iter().find(|line| line.starts_with("Labels:"));
+    assert!(labels.is_some_and(|line| line.contains("Receipts")));
+}
+
 // -- Help ------------------------------------------------------------------
 
 /// `?` lists the keys of the view it is pressed in, and gives the view back
