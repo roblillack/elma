@@ -14,6 +14,7 @@ use crate::{
         Action, ActionType, Folder, MailboxKind, Message, MessageAttachment, MessageContent,
         MessageContentPart, MessageId, MessageStatus, ThreadIds,
     },
+    search_query,
 };
 use anyhow::{Result, anyhow};
 use lettre::message::Mailbox;
@@ -36,6 +37,8 @@ const INITIAL_MESSAGE_COUNT: usize = 250;
 const ACTION_DELAY_MS: (u64, u64) = (50, 500);
 const MAILER_NAME: &str = "MockMailer/tdoc-demo";
 const DEFAULT_SENDER: &str = "user@mock.example";
+/// What some of the messages came through.
+const MAILING_LIST: &str = "announce.lists.mock.example";
 /// The one part that is a file without being an attachment.
 const INLINE_TEMPLATE: (&str, &str) = ("signature-logo.png", "image/png");
 
@@ -625,6 +628,7 @@ impl MockBackend {
             seq: 0,
             has_attachments,
             thread,
+            list_id: None,
         };
 
         if !label.is_empty() {
@@ -731,7 +735,7 @@ impl MockBackend {
 impl MockBackend {
     /// Keep what contains every word of `query`, as part of another or not.
     fn retain_matches(&self, messages: &mut Vec<Message>, query: &str) {
-        let query = query.to_lowercase();
+        let terms = search_query::parse(query);
         let contents = self.contents.lock().expect("contents mutex poisoned");
         messages.retain(|message| {
             let mut text = format!("{}\n{}\n", message.sender, message.subject);
@@ -741,7 +745,7 @@ impl MockBackend {
                 text.push_str(&String::from_utf8_lossy(&part.content));
             }
             let text = text.to_lowercase();
-            query.split_whitespace().all(|word| text.contains(word))
+            terms.iter().all(|term| term.matches(message, &text))
         });
     }
 }
@@ -1161,6 +1165,10 @@ fn message_with(
         .collect();
     let references = answered.map_or_else(Vec::new, |answered| answered.thread.ancestors.clone());
     let thread = ThreadIds::new(Some(mock_message_id(id)), references, in_reply_to.clone());
+    let list_id = match answered {
+        Some(answered) => answered.list_id.clone(),
+        None => id.is_multiple_of(4).then(|| MAILING_LIST.to_string()),
+    };
     let recipients = generate_recipients(rng);
 
     let mut content = MessageContent {
@@ -1221,6 +1229,7 @@ fn message_with(
         seq: 0,
         has_attachments,
         thread,
+        list_id,
     };
 
     update_mailer(&mut content, message.status);
@@ -1232,6 +1241,10 @@ fn message_with(
     ]
     .map(|(name, value)| (name.to_string(), value))
     .to_vec();
+    if let Some(id) = &message.list_id {
+        let header = ("List-Id".to_string(), format!("<{id}>"));
+        content.headers.push(header);
+    }
     (message, content)
 }
 
@@ -1563,6 +1576,7 @@ mod tests {
             seq: 0,
             has_attachments: false,
             thread: ThreadIds::default(),
+            list_id: None,
         }
     }
 

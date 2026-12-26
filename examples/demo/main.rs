@@ -71,6 +71,8 @@ mod plaintext;
 mod private_file;
 #[path = "../../src/scroll.rs"]
 mod scroll;
+#[path = "../../src/search_query.rs"]
+mod search_query;
 #[path = "../../src/shell.rs"]
 mod shell;
 #[path = "../../src/signatures.rs"]

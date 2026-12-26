@@ -138,6 +138,9 @@ pub struct Message {
     pub seq: u32,
     pub has_attachments: bool,
     pub thread: ThreadIds,
+    /// The mailing list it came through, from `List-Id` without the angle
+    /// brackets.
+    pub list_id: Option<String>,
 }
 
 /// Where a message belongs in a thread, by `Message-ID` without the angle
