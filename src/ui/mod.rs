@@ -2454,12 +2454,7 @@ fn render_action_menu(frame: &mut Frame<'_>, menu: &ActionMenu, surface: Surface
     if width < 10 || height < 3 {
         return;
     }
-    let area = Rect::new(
-        screen.x + (screen.width - width) / 2,
-        screen.y + (screen.height - height) / 2,
-        width,
-        height,
-    );
+    let area = Rect::new(screen.x, screen.bottom() - height - 1, width, height);
     let block = Block::default()
         .borders(Borders::ALL)
         .style(surface.style())
