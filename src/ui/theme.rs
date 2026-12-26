@@ -37,6 +37,8 @@
 //!   help, a placeholder  grey                         faint
 //!   a selected row       the accent, behind the text  reverse video
 //!   a focused field      a darker background          underlined
+//!   a header's name      cyan or teal                 italics
+//!   parts, attachments   cyan or teal                 faint
 //!   the action bar       grey, along the top          reverse video
 //!   a covered popup      a background nearer the      faint, and framed in
 //!                        terminal's own               light rather than heavy
@@ -164,6 +166,10 @@ pub struct Scheme {
     /// Behind the headers of a message, and their text.
     header_fg: Color,
     header_bg: Color,
+    /// The names of the headers.
+    header_name: Color,
+    /// What a message consists of, listed below its text.
+    details: Color,
     /// Secondary text drawn straight onto the terminal's own background rather
     /// than onto a popup: the search prompt's hint.
     muted: Color,
@@ -318,6 +324,8 @@ pub static DEFAULT_COLORS: Colors = Colors {
         // colours, so that it follows the user's palette.
         header_fg: Color::White,
         header_bg: Color::DarkGray,
+        header_name: Color::LightCyan,
+        details: Color::LightCyan,
         // Tango Aluminium 4, the one grey that keeps its distance from both of
         // the terminal's backgrounds.
         muted: Color::Rgb(136, 138, 133),
@@ -350,6 +358,8 @@ pub static DEFAULT_COLORS: Colors = Colors {
         alert_bg: Color::Red,
         header_fg: Color::Black,
         header_bg: Color::Gray,
+        header_name: PAPER.label,
+        details: PAPER.label,
         // Tango Aluminium 4, the one grey that keeps its distance from both of
         // the terminal's backgrounds.
         muted: Color::Rgb(136, 138, 133),
@@ -543,6 +553,31 @@ impl Theme {
             style.add_modifier(Modifier::UNDERLINED)
         } else {
             style
+        }
+    }
+
+    /// The name of a header.
+    pub fn header_name_style(self) -> Style {
+        match self.scheme() {
+            Some(scheme) => Style::new().fg(scheme.header_name),
+            // Bold is for the names of people.
+            None => Style::new().add_modifier(Modifier::ITALIC),
+        }
+    }
+
+    /// The parts and attachments of a message, listed below its text.
+    pub fn details_style(self) -> Style {
+        match self.scheme() {
+            Some(scheme) => Style::new().fg(scheme.details),
+            None => Style::new().add_modifier(Modifier::DIM),
+        }
+    }
+
+    /// What is above each of these lists.
+    pub fn details_title_style(self) -> Style {
+        match self.scheme() {
+            Some(_) => self.details_style().add_modifier(Modifier::BOLD),
+            None => Style::new().add_modifier(Modifier::BOLD),
         }
     }
 
@@ -918,6 +953,9 @@ mod tests {
             ("header", theme.header_style(false)),
             ("last header", theme.header_style(true)),
             ("header alert", theme.header_alert_style()),
+            ("header name", theme.header_name_style()),
+            ("details", theme.details_style()),
+            ("title of the details", theme.details_title_style()),
             ("hint", theme.hint_style()),
             ("selection", theme.selection_style(true)),
             ("inactive selection", theme.selection_style(false)),

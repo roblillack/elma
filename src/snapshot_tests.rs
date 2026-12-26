@@ -283,6 +283,38 @@ fn message_view_rich_formatting() {
     assert_mono_svg("mono_message_view_rich_formatting", &mut app);
 }
 
+/// Names, addresses and labels stand out from the headers they are in, and what
+/// the message consists of from its text.
+#[test]
+fn message_view_people_and_parts() {
+    let mut app = message_view();
+    let view = app.app_mut().message_view_mut().expect("a message is open");
+    view.message.sender = "Vendor Billing <billing@vendor.example>".to_string();
+    view.message.labels = ["Work", "\\Important", "\\Inbox"]
+        .map(String::from)
+        .to_vec();
+    view.content.to = vec![
+        "\"Doe, John\" <john@example.com>".to_string(),
+        "rob@example.com".to_string(),
+    ];
+    view.content.cc = (1..=9)
+        .map(|number| format!("Person {number} <p{number}@example.com>"))
+        .collect();
+    view.body[0].source = "Here it is.".to_string();
+    view.body[0].document = None;
+    app.draw();
+    assert_on_screen(&app, "From:    Vendor Billing <billing@vendor.example>");
+    assert_on_screen(
+        &app,
+        "To:      Doe, John <john@example.com>, rob@example.com",
+    );
+    assert_on_screen(&app, " and 7 more");
+    assert_on_screen(&app, "Labels:  [Inbox] [Work]");
+    assert_on_screen(&app, "Attachments:");
+    assert_svg("message_view_people_and_parts", &mut app);
+    assert_mono_svg("mono_message_view_people_and_parts", &mut app);
+}
+
 /// Signatures stand back behind the text, in HTML as well as in plain text.
 #[test]
 fn message_view_signatures() {

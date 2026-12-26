@@ -484,6 +484,8 @@ These go in `[colors.dark]` and `[colors.light]`:
 | `special_label_fg`, `special_label_bg` | Labels like `[Inbox]`, and the entry of the top bar whose key was just pressed |
 | `alert_fg`, `alert_bg` | Problems with a signature or an encrypted message, and changes being saved |
 | `header_fg`, `header_bg` | The headers of an open message |
+| `header_name` | The names of the headers |
+| `details` | The list of parts and attachments below a message |
 | `muted` | The help next to the search prompt |
 | `signature` | Signatures; dimmed on dark terminals if not set |
 | `quotes` | A list with one color per level of quotes, starting over after the last one |
