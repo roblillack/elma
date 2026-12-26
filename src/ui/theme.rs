@@ -102,7 +102,7 @@ impl ThemeKind {
 }
 
 /// What the client draws with: one of its palettes, in the configured colours.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Theme {
     kind: ThemeKind,
     colors: &'static Colors,

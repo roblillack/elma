@@ -90,6 +90,14 @@ const FONT_SIZE: usize = 16;
 pub(crate) enum TerminalTheme {
     Dark,
     Light,
+    /// One with other colours, and a client that is configured to match it.
+    /// Only the pictures of the themes are taken with it.
+    #[allow(dead_code)]
+    Custom {
+        fg: &'static str,
+        bg: &'static str,
+        theme: ui::Theme,
+    },
 }
 
 impl TerminalTheme {
@@ -101,6 +109,7 @@ impl TerminalTheme {
         match self {
             Self::Dark => "dark",
             Self::Light => "light",
+            Self::Custom { .. } => "custom",
         }
     }
 
@@ -111,6 +120,7 @@ impl TerminalTheme {
         match self {
             Self::Dark => ui::ThemeKind::Dark.into(),
             Self::Light => ui::ThemeKind::Light.into(),
+            Self::Custom { theme, .. } => theme,
         }
     }
 
@@ -120,6 +130,7 @@ impl TerminalTheme {
         match self {
             Self::Dark => "#d3d7cf",
             Self::Light => "#2e3436",
+            Self::Custom { fg, .. } => fg,
         }
     }
 
@@ -130,6 +141,7 @@ impl TerminalTheme {
         match self {
             Self::Dark => "#2e3436",
             Self::Light => "#eeeeec",
+            Self::Custom { bg, .. } => bg,
         }
     }
 }

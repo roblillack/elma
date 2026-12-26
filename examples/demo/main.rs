@@ -11,6 +11,9 @@
 //! the change.  Set `ELMA_DEMO_FRAMES=<dir>` to dump each frame as a PNG while
 //! working on the script.
 //!
+//! With `-- themes` behind it, the command takes the pictures of the themes in
+//! `themes/` instead, see [`themes`].
+//!
 //! The story: a morning's mail is triaged -- two messages archived, two
 //! deleted, one reported as spam -- and the scheduled actions are committed in
 //! one go.  The invoice that is left gets opened and its PDF saved to disk.
@@ -87,6 +90,7 @@ mod welcome;
 
 mod mailbox;
 mod recorder;
+mod themes;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -137,7 +141,7 @@ impl Demo {
     fn start(screenshots: PathBuf) -> Self {
         let account = AccountDescriptor::new("Personal", Arc::new(DemoBackend::new()));
         let app = TestApp::new(COLUMNS, ROWS, vec![account]);
-        let mut recorder = Recorder::start(app);
+        let mut recorder = Recorder::start(app, recorder::THEME);
         recorder.hold(pace::FIRST);
         Self {
             recorder,
@@ -204,8 +208,10 @@ impl Demo {
 
     /// Save what is on screen as `screenshots/<name>.png`.
     fn screenshot(&mut self, name: &str) -> Result<()> {
-        self.recorder
-            .still(&self.screenshots.join(format!("{name}.png")))
+        self.recorder.still(
+            &self.screenshots.join(format!("{name}.png")),
+            recorder::STILL_SCALE,
+        )
     }
 
     fn finish(self, path: &Path) -> Result<()> {
@@ -218,6 +224,9 @@ fn main() -> Result<()> {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let output = root.join("demo.gif");
     let screenshots = root.join("screenshots");
+    if std::env::args().nth(1).as_deref() == Some("themes") {
+        return themes::record(&root.join("themes"), &screenshots.join("themes"));
+    }
 
     // The demo writes a file to disk and reads another one back, and both
     // paths end up on screen. Working from a scratch directory keeps them
