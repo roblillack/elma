@@ -629,6 +629,9 @@ pub(crate) struct FixtureBackend {
     gate: Option<Arc<Gate>>,
     /// What every mailbox load fails with, if the account is meant to fail.
     failure: Option<String>,
+    /// What everything else fails with: applying actions, sending, and saving
+    /// drafts.
+    refusal: Option<String>,
     /// What there is of threads in no particular folder.
     archived: Vec<Message>,
 }
@@ -666,6 +669,7 @@ impl FixtureBackend {
             totals: HashMap::new(),
             gate: None,
             failure: None,
+            refusal: None,
             archived: Vec::new(),
         }
     }
@@ -686,6 +690,14 @@ impl FixtureBackend {
     pub(crate) fn failing(reason: &str) -> Self {
         Self {
             failure: Some(reason.to_string()),
+            ..Self::new()
+        }
+    }
+
+    /// A fixture that can be read, but not changed or sent from.
+    pub(crate) fn refusing(reason: &str) -> Self {
+        Self {
+            refusal: Some(reason.to_string()),
             ..Self::new()
         }
     }
@@ -759,12 +771,17 @@ impl FixtureBackend {
             totals: HashMap::new(),
             gate: None,
             failure: None,
+            refusal: None,
             archived: Vec::new(),
         }
     }
 }
 
 impl FixtureBackend {
+    fn answer(&self) -> Result<(), String> {
+        self.refusal.clone().map_or(Ok(()), Err)
+    }
+
     fn has_text(&self, id: MessageId, text: &str) -> bool {
         let parts = self.contents.get(&id).map(|content| &content.parts);
         parts
@@ -884,18 +901,18 @@ impl MailBackend for FixtureBackend {
         for action in actions {
             let _ = sender.send(ActionStatus {
                 action,
-                result: Ok(()),
+                result: self.answer(),
             });
         }
         Ok(receiver)
     }
 
     fn send_message(&self, _message: OutgoingMessage) -> Result<()> {
-        Ok(())
+        self.answer().map_err(anyhow::Error::msg)
     }
 
     fn save_draft(&self, _message: OutgoingMessage) -> Result<()> {
-        Ok(())
+        self.answer().map_err(anyhow::Error::msg)
     }
 
     fn fetch_attachment_blob(&self, _blob_id: &str) -> Result<Vec<u8>> {

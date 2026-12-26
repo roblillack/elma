@@ -1537,6 +1537,34 @@ fn leaving_scheduled_actions_behind_asks_in_a_menu() {
     assert!(app.app.message_view().is_some());
 }
 
+/// What went wrong is told where questions are asked.
+#[test]
+fn failures_are_told_in_a_menu() {
+    let reason = "Could not connect to smtp.example.com: connection timed out";
+    let backend = FixtureBackend::refusing(reason);
+    let mut app = TestApp::new(WIDTH, HEIGHT, vec![account("Personal", backend)]);
+    app.char('d');
+    app.key(KeyCode::Enter);
+    app.char('$');
+    assert_on_screen(&app, "Failed to apply 1 action(s):");
+    assert_on_screen(&app, "Esc  Keep scheduled");
+    assert_svg("failed_actions", &mut app);
+    app.click("Esc  Keep scheduled");
+    assert!(app.app.question().is_none());
+    app.key(KeyCode::Esc);
+
+    app.char('c');
+    app.type_text("ada@example.com");
+    app.click("[Send]");
+    assert_on_screen(&app, "r    Try again");
+    assert_svg("failed_send", &mut app);
+    app.click("r    Try again");
+    assert_on_screen(&app, "r    Try again");
+    app.click("Esc  Keep editing");
+    assert!(app.app.question().is_none());
+    assert_on_screen(&app, "ada@example.com");
+}
+
 /// `.` shows what there is to do, in the list and in a message.
 #[test]
 fn action_menu() {
