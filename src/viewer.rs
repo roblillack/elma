@@ -80,7 +80,7 @@ mod tests {
     use tdoc::html;
 
     use super::*;
-    use crate::ui::theme::Colors;
+    use crate::ui::theme::DEFAULT_COLORS;
 
     fn render(source: &str, kind: ThemeKind) -> Vec<Line<'static>> {
         let document = html::parse(Cursor::new(source)).unwrap();
@@ -116,7 +116,7 @@ mod tests {
     #[test]
     fn links_and_code_have_the_configured_colors() {
         let settings = "[dark]\nlink = \"#010203\"\ncode = \"208\"\ncode_bg = \"blue\"";
-        let colors = Colors::from_config(&settings.parse().unwrap()).unwrap();
+        let colors = DEFAULT_COLORS.with(&settings.parse().unwrap()).unwrap();
         let theme = Theme::new(ThemeKind::Dark, Box::leak(Box::new(colors)));
         let source = format!("{SOURCE}<p><code>inline</code></p>");
         let document = html::parse(Cursor::new(source)).unwrap();

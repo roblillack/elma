@@ -1,7 +1,9 @@
 # Gruvbox, https://github.com/morhetz/gruvbox
 #
-# Try it with `elma --demo --config themes/gruvbox.toml`, and copy it to your own
-# configuration to keep it. It is made for terminals that use the same theme:
+# Try it with `elma --demo --config themes/gruvbox.toml`. To keep it, copy it to
+# `~/.config/elma/themes/`, and put `theme = "gruvbox"` in your configuration.
+#
+# It is made for terminals that use the same theme:
 #
 #   dark:   #ebdbb2 on #282828
 #   light:  #3c3836 on #fbf1c7
