@@ -1,0 +1,62 @@
+# Dracula, https://draculatheme.com
+#
+# Try it with `elma --demo --config themes/dracula.toml`, and copy it to your own
+# configuration to keep it. It is made for terminals that use the same theme:
+#
+#   dark:   #f8f8f2 on #282a36
+
+[colors.dark]
+bar_fg = "#d5d6e0"
+bar_bg = "#343746"
+selection_fg = "#282a36"
+selection_bg = "#ff79c6"
+unread = "#f1fa8c"
+archived = "#8be9fd"
+spam = "#bd93f9"
+label_fg = "#f8f8f2"
+label_bg = "#44475a"
+special_label_fg = "#282a36"
+special_label_bg = "#8be9fd"
+alert_fg = "#282a36"
+alert_bg = "#ff5555"
+header_fg = "#f8f8f2"
+header_bg = "#21222c"
+muted = "#9aa5ce"
+signature = "#9aa5ce"
+quotes = ["#bd93f9", "#ffb86c", "#ff79c6"]
+added = "#50fa7b"
+removed = "#ff5555"
+hunk = "#8be9fd"
+link = "#8be9fd"
+code = "#bd93f9"
+code_bg = "#343746"
+
+[colors.dark.focused]
+bg = "#343746"
+fg = "#f8f8f2"
+border = "#ff79c6"
+title = "#ff79c6"
+label = "#8be9fd"
+key = "#ff5555"
+warning = "#f1fa8c"
+accepted = "#50fa7b"
+tentative = "#f1fa8c"
+muted = "#9aa5ce"
+field_bg = "#44475a"
+selection_fg = "#282a36"
+selection_bg = "#ff79c6"
+
+[colors.dark.covered]
+bg = "#21222c"
+fg = "#f8f8f2"
+border = "#6272a4"
+title = "#ff79c6"
+label = "#8be9fd"
+key = "#ff5555"
+warning = "#f1fa8c"
+accepted = "#50fa7b"
+tentative = "#f1fa8c"
+muted = "#9aa5ce"
+field_bg = "#44475a"
+selection_fg = "#282a36"
+selection_bg = "#ff79c6"

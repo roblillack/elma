@@ -401,6 +401,16 @@ dark background. Say so in the configuration to skip the question:
 theme = "light"
 ```
 
+#### Themes
+
+There are ready-made themes in [`themes/`](themes/README.md), with screenshots of each:
+Catppuccin, Dracula, Gruvbox, Nord, Solarized, and Tokyo Night. Try one with the demo
+mailbox, and copy the content of the file to your configuration to keep it:
+
+```bash
+cargo run -- --demo --config themes/gruvbox.toml
+```
+
 #### Your own colors
 
 Every color can be changed, separately for dark and for light terminals. What is
@@ -1045,3 +1055,10 @@ Because it is the real client throughout — real event handling, real rendering
 real backend threads — the recording cannot drift away from what Elma does; a
 changed view simply shows up in the next take. Set `ELMA_DEMO_FRAMES=<dir>` to
 also dump every frame as a PNG while working on the script.
+
+The pictures of the [themes](themes/README.md) are taken the same way, and end up in
+`screenshots/themes/`. A new theme has to be added to `examples/demo/themes.rs` for that:
+
+```bash
+cargo run --release --example demo --features recorder -- themes
+```

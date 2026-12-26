@@ -12,8 +12,9 @@
 //! Set `ELMA_DEMO_FRAMES=<dir>` to additionally dump every frame as a PNG,
 //! which is how one debugs a script that ends up showing the wrong thing.
 //!
-//! [`Recorder::still`] saves the frame on screen as a standalone PNG, at
-//! twice the GIF's resolution -- the README's screenshots.
+//! [`Recorder::still`] saves the frame on screen as a standalone PNG -- the
+//! README's screenshots, at [`STILL_SCALE`] times the GIF's resolution, and the
+//! pictures of the themes.
 
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -38,11 +39,11 @@ const METRICS: CellMetrics = CellMetrics {
 
 /// The terminal the recording is of.  Both halves of every snapshot are
 /// checked either way; this only decides which one the README shows.
-const THEME: TerminalTheme = TerminalTheme::Light;
+pub const THEME: TerminalTheme = TerminalTheme::Light;
 
 /// How much larger than the GIF a still is rendered: the SVG is resolution
 /// independent, and a screenshot is looked at closer than an animation.
-const STILL_SCALE: f32 = 2.0;
+pub const STILL_SCALE: f32 = 2.0;
 
 /// The monospace families the harness's SVG asks for, in the order it asks.
 /// The first one installed is what the recording is set in, so a machine
@@ -57,6 +58,7 @@ struct RecordedFrame {
 /// A scripted Elma session on its way to becoming a GIF.
 pub struct Recorder {
     app: TestApp,
+    theme: TerminalTheme,
     options: usvg::Options<'static>,
     frames: Vec<RecordedFrame>,
     width: u16,
@@ -65,8 +67,9 @@ pub struct Recorder {
 }
 
 impl Recorder {
-    /// Start recording `app`, capturing the frame it is showing now.
-    pub fn start(app: TestApp) -> Self {
+    /// Start recording `app` on a terminal with `theme`, capturing the frame it is
+    /// showing now.
+    pub fn start(app: TestApp, theme: TerminalTheme) -> Self {
         let mut options = usvg::Options::default();
         let fontdb = options.fontdb_mut();
         fontdb.load_system_fonts();
@@ -90,6 +93,7 @@ impl Recorder {
 
         let mut recorder = Self {
             app,
+            theme,
             options,
             frames: Vec::new(),
             width: 0,
@@ -120,14 +124,14 @@ impl Recorder {
         self.app.buffer_lines()
     }
 
-    /// Save the frame on screen as a PNG at `path`, rendered at
-    /// [`STILL_SCALE`] times the GIF's resolution.
-    pub fn still(&mut self, path: &Path) -> Result<()> {
+    /// Save the frame on screen as a PNG at `path`, rendered at `scale` times the
+    /// GIF's resolution.
+    pub fn still(&mut self, path: &Path, scale: f32) -> Result<()> {
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir)
                 .with_context(|| format!("failed to create {}", dir.display()))?;
         }
-        self.render(STILL_SCALE)
+        self.render(scale)
             .save_png(path)
             .with_context(|| format!("failed to write {}", path.display()))?;
         println!("{}", path.display());
@@ -180,7 +184,7 @@ impl Recorder {
 
     /// Rasterise the frame on screen, `scale` times the size of its SVG.
     fn render(&mut self, scale: f32) -> tiny_skia::Pixmap {
-        let svg = self.app.svg_with(METRICS, THEME);
+        let svg = self.app.svg_with(METRICS, self.theme);
         let tree = usvg::Tree::from_str(&svg, &self.options).expect("harness SVG parses");
         let size = tree
             .size()

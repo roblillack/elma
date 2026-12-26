@@ -41,6 +41,15 @@ impl DemoBackend {
             contents: contents(),
         }
     }
+
+    /// The same mail with [`patch`] on top, for the pictures of the themes.
+    pub fn with_patch() -> Self {
+        let mut backend = Self::new();
+        let (message, content) = patch(backend.messages.len() as u32 + 1);
+        backend.contents.insert(message.id, content);
+        backend.messages.push(message);
+        backend
+    }
 }
 
 impl MailBackend for DemoBackend {
@@ -257,6 +266,56 @@ fn inbox() -> Vec<Message> {
     .enumerate()
     .map(|(index, entry)| entry.build(index as u32 + 1))
     .collect()
+}
+
+/// A message in plain text with everything that is highlighted in one.
+fn patch(seq: u32) -> (Message, MessageContent) {
+    let entry = Entry {
+        labels: &["Work"],
+        ..Entry::new(
+            10,
+            datetime!(2026-03-14 09:05:00 UTC),
+            "jonas@example.org",
+            "Re: [PATCH] Fold long threads",
+            3_900,
+            MessageStatus::New,
+        )
+    };
+    let content = MessageContent {
+        mailer: "git-send-email 2.52.0".to_string(),
+        parts: vec![MessageContentPart {
+            content_type: "text/plain".to_string(),
+            content: b"\
+Mira wrote:
+> Anna wrote:
+> > Rob wrote:
+> > > Should threads be folded from the start?
+> > Only the long ones, I would say.
+> Five messages is what I would call long.
+
+Works for me. This is what it comes down to:
+
+diff --git a/src/threads.rs b/src/threads.rs
+--- a/src/threads.rs
++++ b/src/threads.rs
+@@ -12,5 +12,6 @@ impl Thread {
+     fn is_folded(&self) -> bool {
+-        self.settings.folded
++        // Short ones fit the screen anyway.
++        self.settings.folded && self.len() >= 5
+     }
+ }
+
+-- 
+Jonas Weber
+"
+            .to_vec(),
+            superseded: false,
+        }],
+        attachments: Vec::new(),
+        ..Default::default()
+    };
+    (entry.build(seq), content)
 }
 
 /// Bodies for the messages the demo opens.

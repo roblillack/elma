@@ -1629,6 +1629,51 @@ mod tests {
         assert_ne!(colors, ui::theme::DEFAULT_COLORS);
     }
 
+    /// Every file in `themes/` works as a configuration, and sets all there is, so
+    /// that none of the default colors end up in between.
+    #[test]
+    fn the_themes_are_complete() {
+        fn settings_in(table: &toml::Table) -> Vec<String> {
+            let mut names: Vec<_> = table.keys().cloned().collect();
+            for (name, value) in table {
+                if let Some(table) = value.as_table() {
+                    names.extend(settings_in(table).iter().map(|key| format!("{name}.{key}")));
+                }
+            }
+            names.sort();
+            names
+        }
+
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("themes");
+        let mut expected = settings_in(&toml::Table::try_from(&ui::theme::DEFAULT_COLORS).unwrap());
+        expected.retain_mut(|name| match name.strip_prefix("light.") {
+            Some(rest) => {
+                *name = rest.to_string();
+                true
+            }
+            None => false,
+        });
+        expected.extend(["selection_bg".to_string(), "selection_fg".to_string()]);
+        expected.sort();
+
+        let mut themes = 0;
+        for entry in fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|extension| extension != "toml") {
+                continue;
+            }
+            let config = parse_config(&fs::read_to_string(&path).unwrap()).unwrap();
+            let settings = config.colors.unwrap();
+            Colors::from_config(&settings).unwrap_or_else(|err| panic!("{path:?}: {err:#}"));
+            for (kind, scheme) in &settings {
+                let set = settings_in(scheme.as_table().unwrap());
+                assert_eq!(set, expected, "{path:?}, {kind}");
+            }
+            themes += 1;
+        }
+        assert!(themes > 0);
+    }
+
     #[test]
     fn threads_can_be_configured() {
         let settings = parse_config("").unwrap().thread_settings();
