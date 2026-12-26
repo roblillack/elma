@@ -41,10 +41,18 @@
 //!   a covered popup      a background nearer the      faint, and framed in
 //!                        terminal's own               light rather than heavy
 //! ```
+//!
+//! The colours of the other two can be configured: [`Colors`] is what they are,
+//! and [`DEFAULT_COLORS`] what they are unless told otherwise.
 
+use std::borrow::Cow;
+
+use anyhow::{Context, Result, bail};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::BorderType;
+use serde::{Deserialize, Serialize};
+use toml::{Table, Value};
 
 use super::DisplayLabelKind;
 use crate::app::ProgressMode;
@@ -52,14 +60,59 @@ use crate::calendar::Answer;
 use crate::model::MessageStatus;
 use crate::plaintext::Kind;
 
-/// Which palette the client draws with.
+/// Which of its palettes the client draws with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Theme {
+pub enum ThemeKind {
     Dark,
     Light,
     /// No colour at all, for `NO_COLOR`, `--no-color`, and terminals that have
     /// none to give.
     Mono,
+}
+
+impl ThemeKind {
+    /// The one for a background of this colour, by its perceived brightness
+    /// (ITU-R BT.709).
+    pub fn for_rgb((r, g, b): (u8, u8, u8)) -> Self {
+        let luminance = 0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32;
+        if luminance >= 128.0 {
+            Self::Light
+        } else {
+            Self::Dark
+        }
+    }
+
+    /// The one for a background from the 256 colours of a terminal.  What the
+    /// first 16 look like is up to the terminal, so go by what is common.
+    pub fn for_index(index: u8) -> Self {
+        let level = |step: u8| if step == 0 { 0 } else { 55 + 40 * step };
+        match index {
+            0..=6 | 8 => Self::Dark,
+            7 | 9..=15 => Self::Light,
+            16..=231 => {
+                let cube = index - 16;
+                Self::for_rgb((level(cube / 36), level(cube / 6 % 6), level(cube % 6)))
+            }
+            232..=255 => {
+                let gray = 8 + 10 * (index - 232);
+                Self::for_rgb((gray, gray, gray))
+            }
+        }
+    }
+}
+
+/// What the client draws with: one of its palettes, in the configured colours.
+#[derive(Clone, Copy, Debug)]
+pub struct Theme {
+    kind: ThemeKind,
+    colors: &'static Colors,
+}
+
+/// In the default colours.
+impl From<ThemeKind> for Theme {
+    fn from(kind: ThemeKind) -> Self {
+        Self::new(kind, &DEFAULT_COLORS)
+    }
 }
 
 /// Where a popup sits in the stack: the one keys go to, or one covered by it.
@@ -73,9 +126,70 @@ pub enum Focus {
     Covered,
 }
 
+/// Everything that can be configured in the `[colors]` section.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Colors {
+    /// On a dark terminal.
+    dark: Scheme,
+    /// On a light one.
+    light: Scheme,
+}
+
+/// The colours for one of the terminal's two backgrounds.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Scheme {
+    /// The bar along the top of the client and the one along the bottom, and the
+    /// selected message while a popup has the keys.
+    bar_fg: Color,
+    bar_bg: Color,
+    /// The selected message.  Reverse video if there is neither.
+    selection_fg: Option<Color>,
+    selection_bg: Option<Color>,
+    unread: Color,
+    /// A message that has been archived or moved.
+    archived: Color,
+    spam: Color,
+    /// The `[Work]`, `[Invoices]` chips the user names.
+    label_fg: Color,
+    label_bg: Color,
+    /// The `[Inbox]`, `[Sent]`, `[Trash]` ones the server names itself, and the
+    /// entry of the action bar whose key was just pressed.
+    special_label_fg: Color,
+    special_label_bg: Color,
+    /// Something wrong with a message, and the progress of a write.
+    alert_fg: Color,
+    alert_bg: Color,
+    /// Behind the headers of a message, and their text.
+    header_fg: Color,
+    header_bg: Color,
+    /// Secondary text drawn straight onto the terminal's own background rather
+    /// than onto a popup: the search prompt's hint.
+    muted: Color,
+    /// A signature in an open message.  Dimmed if there is none.
+    signature: Option<Color>,
+    /// Quotes in a plain text, one per level, starting over after the last.
+    quotes: Cow<'static, [Color]>,
+    /// The lines of a patch.
+    added: Color,
+    removed: Color,
+    hunk: Color,
+    /// In formatted text.
+    pub link: Color,
+    pub code: Color,
+    pub code_bg: Color,
+    /// The popup taking keys.
+    focused: Palette,
+    /// A popup covered by it, the search popup, and boxes next to or within the
+    /// text of a message.
+    covered: Palette,
+}
+
 /// The colours of one popup surface: a background and everything that has to
 /// read on it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Palette {
     /// What the popup fills its area with.
     pub bg: Color,
@@ -84,27 +198,27 @@ pub struct Palette {
     /// The frame around the popup -- a step back from `fg`, so the box reads as
     /// a container rather than as more text.
     pub border: Color,
-    /// Field labels inside a dialog: `To:`, `Folder:`, `Attachments (3):`.
-    pub accent: Color,
     /// The name of a dialog, in the top of its frame.  See [`Surface::title`].
-    pub heading: Color,
+    pub title: Color,
+    /// Field labels inside a dialog: `To:`, `Folder:`, `Attachments (3):`.
+    pub label: Color,
+    /// Keys the user can press, and errors.
+    pub key: Color,
     /// The value of whichever field has focus, and a warning that is not yet an
     /// error.
-    pub key: Color,
-    /// Keys the user can press, and errors.
-    pub hot: Color,
+    pub warning: Color,
     /// Something that was agreed to.
-    pub good: Color,
+    pub accepted: Color,
     /// Something still open.  Only for large marks: on a light surface, a yellow
     /// that looks like one is too pale for text.
-    pub open: Color,
+    pub tentative: Color,
     /// Placeholders and help text: present, but not competing with `fg`.
     pub muted: Color,
     /// Behind the text field that has focus, so the caret sits in a lit row.
     pub field_bg: Color,
     /// The selected row of a list, or a button with focus.
-    pub select_bg: Color,
-    pub select_fg: Color,
+    pub selection_fg: Color,
+    pub selection_bg: Color,
 }
 
 /// How one popup is drawn: with a palette of its own, or without colour at all.
@@ -118,48 +232,25 @@ pub enum Surface {
     Mono(Focus),
 }
 
-/// Secondary text drawn straight onto the terminal's own background rather than
-/// onto a popup: the search prompt's hint, and anything else that has to stay
-/// legible without knowing what is behind it.
-///
-/// Tango Aluminium 4, the one grey that keeps its distance from both of the
-/// terminal's backgrounds -- unlike the DarkGray this used to be, which on a
-/// dark terminal is very nearly the background itself.
-const MUTED_ON_TERMINAL: Color = Color::Rgb(136, 138, 133);
-
-/// The bar along the top of the client and the one along the bottom.
-const BAR_BG: Color = Color::Rgb(211, 211, 211);
-const BAR_FG: Color = Color::Rgb(105, 105, 105);
-
-/// A message that has been archived: dark enough to read on either terminal.
-const ARCHIVED_FG: Color = Color::Rgb(0, 139, 139);
-
-/// The `[Inbox]`, `[Sent]`, `[Trash]` chips the server names itself, and the
-/// `[Work]`, `[Invoices]` ones the user does.
-const LABEL_SPECIAL_BG: Color = Color::Rgb(64, 64, 64);
-const LABEL_SPECIAL_FG: Color = Color::White;
-const LABEL_DEFAULT_BG: Color = Color::Rgb(224, 224, 224);
-const LABEL_DEFAULT_FG: Color = Color::Black;
-
 /// Focused on a light terminal: white on black, framed in light grey.
 const INK: Palette = Palette {
     bg: Color::Black,
     fg: Color::White,
     border: Color::Rgb(211, 211, 211),
-    accent: Color::Cyan,
-    heading: Color::LightBlue,
-    key: Color::Yellow,
+    label: Color::Cyan,
+    title: Color::LightBlue,
+    warning: Color::Yellow,
     // Tango's bright scarlet.  The normal one is dark enough against black that
     // a lit key reads as a smudge.
-    hot: Color::LightRed,
-    good: Color::LightGreen,
-    open: Color::Yellow,
+    key: Color::LightRed,
+    accepted: Color::LightGreen,
+    tentative: Color::Yellow,
     // Tango Aluminium 4.  Brighter than the DarkGray placeholders used to be,
     // which on black were barely there.
     muted: Color::Rgb(136, 138, 133),
     field_bg: Color::DarkGray,
-    select_bg: Color::Cyan,
-    select_fg: Color::Black,
+    selection_bg: Color::Cyan,
+    selection_fg: Color::Black,
 };
 
 /// Covered on a light terminal, focused on a dark one: black on light grey.
@@ -170,20 +261,20 @@ const PAPER: Palette = Palette {
     bg: Color::Rgb(211, 211, 211),
     fg: Color::Black,
     border: Color::Rgb(105, 105, 105),
-    accent: Color::Rgb(0, 92, 94),
+    label: Color::Rgb(0, 92, 94),
     // Tango Sky Blue 3 and Chocolate 3: the dark ends of the palette, which are
     // the only ones that hold up against a light grey.
-    heading: Color::Rgb(32, 74, 135),
-    key: Color::Rgb(143, 89, 2),
-    hot: Color::Rgb(164, 0, 0),
+    title: Color::Rgb(32, 74, 135),
+    warning: Color::Rgb(143, 89, 2),
+    key: Color::Rgb(164, 0, 0),
     // Tango Chameleon 3.
-    good: Color::Rgb(78, 154, 6),
+    accepted: Color::Rgb(78, 154, 6),
     // Tango Butter 3.
-    open: Color::Rgb(196, 160, 0),
+    tentative: Color::Rgb(196, 160, 0),
     muted: Color::Rgb(85, 87, 83),
     field_bg: Color::Rgb(186, 189, 182),
-    select_bg: Color::Rgb(0, 92, 94),
-    select_fg: Color::Rgb(238, 238, 236),
+    selection_bg: Color::Rgb(0, 92, 94),
+    selection_fg: Color::Rgb(238, 238, 236),
 };
 
 /// Covered on a dark terminal: light grey on dark grey.
@@ -194,96 +285,221 @@ const SLATE: Palette = Palette {
     bg: Color::Rgb(72, 72, 72),
     fg: Color::Rgb(238, 238, 236),
     border: Color::Rgb(136, 138, 133),
-    accent: Color::LightCyan,
-    heading: Color::LightBlue,
-    key: Color::LightYellow,
-    hot: Color::LightRed,
-    good: Color::LightGreen,
-    open: Color::LightYellow,
+    label: Color::LightCyan,
+    title: Color::LightBlue,
+    warning: Color::LightYellow,
+    key: Color::LightRed,
+    accepted: Color::LightGreen,
+    tentative: Color::LightYellow,
     muted: Color::Rgb(186, 189, 182),
     field_bg: Color::Rgb(95, 95, 95),
-    select_bg: Color::Cyan,
-    select_fg: Color::Black,
+    selection_bg: Color::Cyan,
+    selection_fg: Color::Black,
 };
 
-/// Behind the headers of a message: the grey next to the terminal's own
-/// background.  From its sixteen colours, so that it follows the user's
-/// palette.
-const HEADER_ON_DARK: Palette = Palette {
-    bg: Color::DarkGray,
-    fg: Color::White,
-    ..SLATE
-};
-const HEADER_ON_LIGHT: Palette = Palette {
-    bg: Color::Gray,
-    fg: Color::Black,
-    ..PAPER
+/// What the client draws with unless the configuration says otherwise.
+pub static DEFAULT_COLORS: Colors = Colors {
+    dark: Scheme {
+        bar_fg: Color::Rgb(105, 105, 105),
+        bar_bg: Color::Rgb(211, 211, 211),
+        selection_fg: None,
+        selection_bg: None,
+        unread: Color::Red,
+        // Dark enough to read on either terminal.
+        archived: Color::Rgb(0, 139, 139),
+        spam: Color::Magenta,
+        label_fg: Color::Black,
+        label_bg: Color::Rgb(224, 224, 224),
+        special_label_fg: Color::White,
+        special_label_bg: Color::Rgb(64, 64, 64),
+        alert_fg: Color::White,
+        alert_bg: Color::Red,
+        // The grey next to the terminal's own background.  From its sixteen
+        // colours, so that it follows the user's palette.
+        header_fg: Color::White,
+        header_bg: Color::DarkGray,
+        // Tango Aluminium 4, the one grey that keeps its distance from both of
+        // the terminal's backgrounds.
+        muted: Color::Rgb(136, 138, 133),
+        signature: None,
+        // Red and green are left to patches.
+        quotes: Cow::Borrowed(&[Color::LightBlue, Color::LightYellow, Color::LightMagenta]),
+        added: Color::LightGreen,
+        removed: Color::LightRed,
+        hunk: Color::LightCyan,
+        link: Color::LightBlue,
+        code: Color::LightMagenta,
+        code_bg: Color::Indexed(236),
+        focused: PAPER,
+        covered: SLATE,
+    },
+    light: Scheme {
+        bar_fg: Color::Rgb(105, 105, 105),
+        bar_bg: Color::Rgb(211, 211, 211),
+        selection_fg: None,
+        selection_bg: None,
+        unread: Color::Red,
+        // Dark enough to read on either terminal.
+        archived: Color::Rgb(0, 139, 139),
+        spam: Color::Magenta,
+        label_fg: Color::Black,
+        label_bg: Color::Rgb(224, 224, 224),
+        special_label_fg: Color::White,
+        special_label_bg: Color::Rgb(64, 64, 64),
+        alert_fg: Color::White,
+        alert_bg: Color::Red,
+        header_fg: Color::Black,
+        header_bg: Color::Gray,
+        // Tango Aluminium 4, the one grey that keeps its distance from both of
+        // the terminal's backgrounds.
+        muted: Color::Rgb(136, 138, 133),
+        // Dimming leaves too little contrast on a light background.
+        signature: Some(Color::DarkGray),
+        // Tango Sky Blue 3, Chocolate 3, and Plum 3.
+        quotes: Cow::Borrowed(&[
+            Color::Rgb(32, 74, 135),
+            Color::Rgb(143, 89, 2),
+            Color::Rgb(92, 53, 102),
+        ]),
+        // Darker than any green of Tango's, for text.
+        added: Color::Rgb(40, 100, 0),
+        removed: PAPER.key,
+        hunk: PAPER.label,
+        link: Color::Blue,
+        code: Color::Magenta,
+        code_bg: Color::Indexed(255),
+        focused: INK,
+        covered: PAPER,
+    },
 };
 
-/// Quotes in a plain text, one color per level.  Red and green are left to patches.
-const QUOTES_ON_DARK: [Color; 3] = [Color::LightBlue, Color::LightYellow, Color::LightMagenta];
-/// Tango Sky Blue 3, Chocolate 3, and Plum 3.
-const QUOTES_ON_LIGHT: [Color; 3] = [
-    Color::Rgb(32, 74, 135),
-    Color::Rgb(143, 89, 2),
-    Color::Rgb(92, 53, 102),
-];
+impl Colors {
+    /// The default ones with what the `[colors]` section changes about them.
+    pub fn from_config(settings: &Table) -> Result<Self> {
+        let mut colors = Table::try_from(&DEFAULT_COLORS)?;
+        merge(&mut colors, settings)?;
+        Ok(colors.try_into()?)
+    }
+}
 
-/// An added line of a patch.  Darker than any green of Tango's, for text.
-const ADDED_ON_LIGHT: Color = Color::Rgb(40, 100, 0);
+/// Put `settings` in the place of what `colors` has under the same names.
+fn merge(colors: &mut Table, settings: &Table) -> Result<()> {
+    for (name, setting) in settings {
+        match (colors.get_mut(name), setting) {
+            (Some(Value::Table(colors)), Value::Table(settings)) => merge(colors, settings),
+            _ => {
+                colors.insert(name.clone(), setting.clone());
+                check(setting)
+            }
+        }
+        .with_context(|| format!("in \"{name}\""))?;
+    }
+    Ok(())
+}
+
+/// Say which of the colors in `setting` is none.
+fn check(setting: &Value) -> Result<()> {
+    match setting {
+        Value::String(color) => match color.parse::<Color>() {
+            Ok(_) => Ok(()),
+            Err(_) => bail!(
+                "\"{color}\" is not a color: expected a name like \"light-blue\", \
+                 a number up to \"255\", or \"#rrggbb\""
+            ),
+        },
+        Value::Array(colors) => colors.iter().try_for_each(check),
+        // Reported for what is expected in its place.
+        _ => Ok(()),
+    }
+}
 
 impl Theme {
+    pub const fn new(kind: ThemeKind, colors: &'static Colors) -> Self {
+        Self { kind, colors }
+    }
+
+    pub fn kind(self) -> ThemeKind {
+        self.kind
+    }
+
+    /// The colours to draw with, if there are to be any.
+    pub const fn scheme(self) -> Option<&'static Scheme> {
+        match self.kind {
+            ThemeKind::Dark => Some(&self.colors.dark),
+            ThemeKind::Light => Some(&self.colors.light),
+            ThemeKind::Mono => None,
+        }
+    }
+
+    /// The theme for text on a popup, which has a background of its own.
+    pub fn on(self, surface: Surface) -> Self {
+        let kind = match surface {
+            Surface::Mono(_) => ThemeKind::Mono,
+            Surface::Colour(palette) => match palette.bg {
+                Color::Reset => self.kind,
+                Color::Rgb(r, g, b) => ThemeKind::for_rgb((r, g, b)),
+                Color::Indexed(index) => ThemeKind::for_index(index),
+                Color::Black
+                | Color::Red
+                | Color::Green
+                | Color::Yellow
+                | Color::Blue
+                | Color::Magenta
+                | Color::Cyan
+                | Color::DarkGray => ThemeKind::Dark,
+                _ => ThemeKind::Light,
+            },
+        };
+        Self { kind, ..self }
+    }
+
     /// Text that is quoted `depth` times, starting at one.
     pub fn quote_style(self, depth: usize) -> Style {
         let level = depth.saturating_sub(1);
-        match self {
-            Self::Dark => Style::new().fg(QUOTES_ON_DARK[level % QUOTES_ON_DARK.len()]),
-            Self::Light => Style::new().fg(QUOTES_ON_LIGHT[level % QUOTES_ON_LIGHT.len()]),
-            Self::Mono if level.is_multiple_of(2) => Style::new().add_modifier(Modifier::ITALIC),
-            Self::Mono => Style::new().add_modifier(Modifier::ITALIC | Modifier::DIM),
+        let style = Style::new();
+        match self.scheme() {
+            Some(scheme) if scheme.quotes.is_empty() => style,
+            Some(scheme) => style.fg(scheme.quotes[level % scheme.quotes.len()]),
+            None if level.is_multiple_of(2) => style.add_modifier(Modifier::ITALIC),
+            None => style.add_modifier(Modifier::ITALIC | Modifier::DIM),
         }
     }
 
     /// A line of a patch, unless it looks like the text around it.
     pub fn patch_style(self, kind: Kind) -> Option<Style> {
         let style = Style::new();
-        let style = match (kind, self) {
+        let style = match (kind, self.scheme()) {
             (Kind::Text | Kind::Signature | Kind::Context, _) => return None,
-            (Kind::FileHeader, Self::Mono) => {
-                style.add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
-            }
-            (Kind::FileHeader, _) => style.add_modifier(Modifier::BOLD),
-            (Kind::HunkHeader, Self::Dark) => style.fg(Color::LightCyan),
-            (Kind::HunkHeader, Self::Light) => style.fg(PAPER.accent),
-            (Kind::HunkHeader, Self::Mono) => style.add_modifier(Modifier::UNDERLINED),
-            (Kind::Added, Self::Dark) => style.fg(Color::LightGreen),
-            (Kind::Added, Self::Light) => style.fg(ADDED_ON_LIGHT),
-            (Kind::Added, Self::Mono) => style.add_modifier(Modifier::BOLD),
-            (Kind::Removed, Self::Dark) => style.fg(Color::LightRed),
-            (Kind::Removed, Self::Light) => style.fg(PAPER.hot),
-            (Kind::Removed, Self::Mono) => style.add_modifier(Modifier::DIM),
+            (Kind::FileHeader, Some(_)) => style.add_modifier(Modifier::BOLD),
+            (Kind::FileHeader, None) => style.add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
+            (Kind::HunkHeader, Some(scheme)) => style.fg(scheme.hunk),
+            (Kind::HunkHeader, None) => style.add_modifier(Modifier::UNDERLINED),
+            (Kind::Added, Some(scheme)) => style.fg(scheme.added),
+            (Kind::Added, None) => style.add_modifier(Modifier::BOLD),
+            (Kind::Removed, Some(scheme)) => style.fg(scheme.removed),
+            (Kind::Removed, None) => style.add_modifier(Modifier::DIM),
         };
         Some(style)
     }
 
     /// A signature in an open message.
     pub fn signature_style(self) -> Style {
-        match self {
-            Self::Dark => Style::new().fg(Color::Gray).add_modifier(Modifier::DIM),
-            // Dimming leaves too little contrast on a light background.
-            Self::Light => Style::new().fg(Color::DarkGray),
-            Self::Mono => Style::new().add_modifier(Modifier::DIM),
+        match self.scheme() {
+            Some(Scheme {
+                signature: Some(color),
+                ..
+            }) => Style::new().fg(*color),
+            Some(_) => Style::new().fg(Color::Gray).add_modifier(Modifier::DIM),
+            None => Style::new().add_modifier(Modifier::DIM),
         }
     }
 
     /// The surface a popup in `focus` is drawn on.
     pub const fn surface(self, focus: Focus) -> Surface {
-        match (self, focus) {
-            (Self::Light, Focus::Focused) => Surface::Colour(INK),
-            (Self::Light, Focus::Covered) => Surface::Colour(PAPER),
-            (Self::Dark, Focus::Focused) => Surface::Colour(PAPER),
-            (Self::Dark, Focus::Covered) => Surface::Colour(SLATE),
-            (Self::Mono, focus) => Surface::Mono(focus),
+        match (self.scheme(), focus) {
+            (Some(scheme), Focus::Focused) => Surface::Colour(scheme.focused),
+            (Some(scheme), Focus::Covered) => Surface::Colour(scheme.covered),
+            (None, focus) => Surface::Mono(focus),
         }
     }
 
@@ -300,19 +516,22 @@ impl Theme {
     /// The surface of a box within the text of a message: near the terminal's
     /// own background, as it is for reading and takes no keys.
     pub const fn card(self) -> Surface {
-        match self {
+        match self.kind {
             // The covered one would be faint.
-            Self::Mono => self.focused(),
-            Self::Dark | Self::Light => self.covered(),
+            ThemeKind::Mono => self.focused(),
+            ThemeKind::Dark | ThemeKind::Light => self.covered(),
         }
     }
 
     /// The surface the headers of a message are drawn on.
     pub const fn header(self) -> Surface {
-        match self {
-            Self::Dark => Surface::Colour(HEADER_ON_DARK),
-            Self::Light => Surface::Colour(HEADER_ON_LIGHT),
-            Self::Mono => self.focused(),
+        match self.scheme() {
+            Some(scheme) => Surface::Colour(Palette {
+                fg: scheme.header_fg,
+                bg: scheme.header_bg,
+                ..scheme.covered
+            }),
+            None => self.focused(),
         }
     }
 
@@ -320,7 +539,7 @@ impl Theme {
     /// `last` one is what sets them apart.
     pub fn header_style(self, last: bool) -> Style {
         let style = self.header().style();
-        if self.is_mono() && last {
+        if self.scheme().is_none() && last {
             style.add_modifier(Modifier::UNDERLINED)
         } else {
             style
@@ -331,16 +550,10 @@ impl Theme {
     /// dark grey, so it is what is behind the text instead.
     pub fn header_alert_style(self) -> Style {
         let style = Style::new().add_modifier(Modifier::BOLD);
-        if self.is_mono() {
-            style
-        } else {
-            style.fg(Color::White).bg(Color::Red)
+        match self.scheme() {
+            Some(scheme) => style.fg(scheme.alert_fg).bg(scheme.alert_bg),
+            None => style,
         }
-    }
-
-    /// Whether the client is drawing without colour.
-    const fn is_mono(self) -> bool {
-        matches!(self, Self::Mono)
     }
 
     /// The bar of keys along the top of the client, and the bar of counts along
@@ -350,20 +563,18 @@ impl Theme {
     /// bar, and it is what these two have always been in mail clients that
     /// predate colour.
     pub fn bar_style(self) -> Style {
-        if self.is_mono() {
-            Style::new().add_modifier(Modifier::REVERSED)
-        } else {
-            Style::new().bg(BAR_BG).fg(BAR_FG)
+        match self.scheme() {
+            Some(scheme) => Style::new().bg(scheme.bar_bg).fg(scheme.bar_fg),
+            None => Style::new().add_modifier(Modifier::REVERSED),
         }
     }
 
     /// Help text drawn on the terminal's own background rather than on a popup:
     /// what the search prompt says about the keys it takes.
     pub fn hint_style(self) -> Style {
-        if self.is_mono() {
-            Style::new().add_modifier(Modifier::DIM)
-        } else {
-            Style::new().fg(MUTED_ON_TERMINAL)
+        match self.scheme() {
+            Some(scheme) => Style::new().fg(scheme.muted),
+            None => Style::new().add_modifier(Modifier::DIM),
         }
     }
 
@@ -371,11 +582,15 @@ impl Theme {
     /// has the keys, so the list shows where the selection is without claiming
     /// to be what the next key moves.
     pub fn selection_style(self, active: bool) -> Style {
-        match (self.is_mono(), active) {
-            (true, true) => Style::new().add_modifier(Modifier::REVERSED),
-            (true, false) => Style::new().add_modifier(Modifier::REVERSED | Modifier::DIM),
-            (false, true) => Style::new().add_modifier(Modifier::REVERSED),
-            (false, false) => Style::new().fg(BAR_FG).bg(BAR_BG),
+        let style = Style::new();
+        match (self.scheme(), active) {
+            (Some(scheme), true) => match (scheme.selection_fg, scheme.selection_bg) {
+                (None, None) => style.add_modifier(Modifier::REVERSED),
+                (fg, bg) => Style { fg, bg, ..style },
+            },
+            (Some(scheme), false) => style.fg(scheme.bar_fg).bg(scheme.bar_bg),
+            (None, true) => style.add_modifier(Modifier::REVERSED),
+            (None, false) => style.add_modifier(Modifier::REVERSED | Modifier::DIM),
         }
     }
 
@@ -385,26 +600,26 @@ impl Theme {
     /// `D`, `!` -- so the row only has to carry how much of the user's
     /// attention it deserves.
     pub fn row_style(self, status: MessageStatus, starred: bool) -> Style {
-        let mono = self.is_mono();
-        let mut style = match status {
-            MessageStatus::New if mono => Style::new().add_modifier(Modifier::BOLD),
-            MessageStatus::New => Style::new().fg(Color::Red),
-            MessageStatus::Moved if mono => {
-                Style::new().add_modifier(Modifier::ITALIC | Modifier::UNDERLINED)
+        let style = Style::new();
+        let mut style = match (status, self.scheme()) {
+            (MessageStatus::New, Some(scheme)) => style.fg(scheme.unread),
+            (MessageStatus::New, None) => style.add_modifier(Modifier::BOLD),
+            (MessageStatus::Archived | MessageStatus::Moved, Some(scheme)) => {
+                style.fg(scheme.archived).add_modifier(Modifier::ITALIC)
             }
-            MessageStatus::Archived if mono => Style::new().add_modifier(Modifier::ITALIC),
-            MessageStatus::Archived | MessageStatus::Moved => {
-                Style::new().fg(ARCHIVED_FG).add_modifier(Modifier::ITALIC)
+            (MessageStatus::Archived, None) => style.add_modifier(Modifier::ITALIC),
+            (MessageStatus::Moved, None) => {
+                style.add_modifier(Modifier::ITALIC | Modifier::UNDERLINED)
             }
-            MessageStatus::Deleted => {
-                Style::new().add_modifier(Modifier::CROSSED_OUT | Modifier::DIM)
+            (MessageStatus::Deleted, _) => {
+                style.add_modifier(Modifier::CROSSED_OUT | Modifier::DIM)
             }
-            MessageStatus::PendingInbox => Style::new().add_modifier(Modifier::DIM),
-            MessageStatus::Spam if mono => {
-                Style::new().add_modifier(Modifier::DIM | Modifier::ITALIC)
+            (MessageStatus::PendingInbox, _) => style.add_modifier(Modifier::DIM),
+            (MessageStatus::Spam, Some(scheme)) => {
+                style.fg(scheme.spam).add_modifier(Modifier::DIM)
             }
-            MessageStatus::Spam => Style::new().fg(Color::Magenta).add_modifier(Modifier::DIM),
-            MessageStatus::Read => Style::new(),
+            (MessageStatus::Spam, None) => style.add_modifier(Modifier::DIM | Modifier::ITALIC),
+            (MessageStatus::Read, _) => style,
         };
 
         if starred {
@@ -424,18 +639,19 @@ impl Theme {
             return Style::new();
         }
 
-        match (self.is_mono(), kind) {
+        let style = Style::new();
+        match (self.scheme(), kind) {
+            (Some(scheme), DisplayLabelKind::Special) => style
+                .fg(scheme.special_label_fg)
+                .bg(scheme.special_label_bg),
+            (Some(scheme), DisplayLabelKind::Normal) => {
+                style.fg(scheme.label_fg).bg(scheme.label_bg)
+            }
             // The brackets already say "label", so the user's own need only
             // stay out of the subject's way; the ones the server names itself
             // are worth a chip.
-            (true, DisplayLabelKind::Special) => Style::new().add_modifier(Modifier::REVERSED),
-            (true, DisplayLabelKind::Normal) => Style::new().add_modifier(Modifier::DIM),
-            (false, DisplayLabelKind::Special) => {
-                Style::new().fg(LABEL_SPECIAL_FG).bg(LABEL_SPECIAL_BG)
-            }
-            (false, DisplayLabelKind::Normal) => {
-                Style::new().fg(LABEL_DEFAULT_FG).bg(LABEL_DEFAULT_BG)
-            }
+            (None, DisplayLabelKind::Special) => style.add_modifier(Modifier::REVERSED),
+            (None, DisplayLabelKind::Normal) => style.add_modifier(Modifier::DIM),
         }
     }
 
@@ -445,10 +661,11 @@ impl Theme {
     /// it for a write in flight.
     pub fn flash_style(self) -> Style {
         let style = Style::new().add_modifier(Modifier::BOLD);
-        if self.is_mono() {
-            style.remove_modifier(Modifier::REVERSED)
-        } else {
-            style.fg(LABEL_SPECIAL_FG).bg(LABEL_SPECIAL_BG)
+        match self.scheme() {
+            Some(scheme) => style
+                .fg(scheme.special_label_fg)
+                .bg(scheme.special_label_bg),
+            None => style.remove_modifier(Modifier::REVERSED),
         }
     }
 
@@ -458,37 +675,29 @@ impl Theme {
     /// the right way round: a hole in the bar, which is harder to miss than
     /// anything that could be added to it.
     pub fn indicator_style(self, mode: ProgressMode) -> Style {
-        match (self.is_mono(), mode) {
-            (true, ProgressMode::Write) => Style::new().add_modifier(Modifier::BOLD),
-            (true, ProgressMode::Read) => Style::new().add_modifier(Modifier::REVERSED),
-            (false, ProgressMode::Write) => Style::new().fg(Color::White).bg(Color::Red),
-            (false, ProgressMode::Read) => Style::new().fg(Color::Red).bg(BAR_BG),
+        let style = Style::new();
+        match (self.scheme(), mode) {
+            (Some(scheme), ProgressMode::Write) => style.fg(scheme.alert_fg).bg(scheme.alert_bg),
+            (Some(scheme), ProgressMode::Read) => style.fg(scheme.alert_bg).bg(scheme.bar_bg),
+            (None, ProgressMode::Write) => style.add_modifier(Modifier::BOLD),
+            (None, ProgressMode::Read) => style.add_modifier(Modifier::REVERSED),
         }
     }
 
     /// What the indicator is drawn on, which is the rest of its corner of the
     /// bar.
     pub fn indicator_fill_style(self, mode: ProgressMode) -> Style {
-        match (self.is_mono(), mode) {
-            (true, ProgressMode::Write) => Style::new(),
-            (true, ProgressMode::Read) => Style::new().add_modifier(Modifier::REVERSED),
-            (false, ProgressMode::Write) => Style::new().bg(Color::Red),
-            (false, ProgressMode::Read) => Style::new().bg(BAR_BG),
+        let style = Style::new();
+        match (self.scheme(), mode) {
+            (Some(scheme), ProgressMode::Write) => style.bg(scheme.alert_bg),
+            (Some(scheme), ProgressMode::Read) => style.bg(scheme.bar_bg),
+            (None, ProgressMode::Write) => style,
+            (None, ProgressMode::Read) => style.add_modifier(Modifier::REVERSED),
         }
     }
 }
 
 impl Surface {
-    /// The theme of a terminal with this background, for colours that are
-    /// picked by that alone.
-    pub fn background(self) -> Theme {
-        match self {
-            Self::Colour(palette) if palette.fg == PAPER.fg => Theme::Light,
-            Self::Colour(_) => Theme::Dark,
-            Self::Mono(_) => Theme::Mono,
-        }
-    }
-
     /// Text on the surface: what every widget inside the popup starts from.
     pub fn style(self) -> Style {
         match self {
@@ -535,7 +744,7 @@ impl Surface {
     /// A field's label.
     pub fn label_style(self) -> Style {
         match self {
-            Self::Colour(palette) => Style::new().fg(palette.accent).add_modifier(Modifier::BOLD),
+            Self::Colour(palette) => Style::new().fg(palette.label).add_modifier(Modifier::BOLD),
             Self::Mono(_) => Style::new().add_modifier(Modifier::BOLD),
         }
     }
@@ -544,7 +753,7 @@ impl Surface {
     /// field with focus, a file large enough to ask about, a save in flight.
     pub fn warning_style(self) -> Style {
         match self {
-            Self::Colour(palette) => Style::new().fg(palette.key),
+            Self::Colour(palette) => Style::new().fg(palette.warning),
             Self::Mono(_) => Style::new().add_modifier(Modifier::BOLD),
         }
     }
@@ -552,7 +761,7 @@ impl Surface {
     /// A key the user can press, or an error.
     pub fn hot_style(self) -> Style {
         match self {
-            Self::Colour(palette) => Style::new().fg(palette.hot).add_modifier(Modifier::BOLD),
+            Self::Colour(palette) => Style::new().fg(palette.key).add_modifier(Modifier::BOLD),
             Self::Mono(_) => Style::new().add_modifier(Modifier::BOLD),
         }
     }
@@ -560,9 +769,9 @@ impl Surface {
     /// The large mark for the answer to an invitation.
     pub fn answer_style(self, answer: Answer) -> Style {
         match (self, answer) {
-            (Self::Colour(palette), Answer::Accepted) => Style::new().fg(palette.good),
-            (Self::Colour(palette), Answer::Declined) => Style::new().fg(palette.hot),
-            (Self::Colour(palette), Answer::Tentative) => Style::new().fg(palette.open),
+            (Self::Colour(palette), Answer::Accepted) => Style::new().fg(palette.accepted),
+            (Self::Colour(palette), Answer::Declined) => Style::new().fg(palette.key),
+            (Self::Colour(palette), Answer::Tentative) => Style::new().fg(palette.tentative),
             (Self::Mono(_), _) => Style::new(),
         }
     }
@@ -579,8 +788,8 @@ impl Surface {
     pub fn select_style(self) -> Style {
         match self {
             Self::Colour(palette) => Style::new()
-                .fg(palette.select_fg)
-                .bg(palette.select_bg)
+                .fg(palette.selection_fg)
+                .bg(palette.selection_bg)
                 .add_modifier(Modifier::BOLD),
             Self::Mono(_) => Style::new().add_modifier(Modifier::REVERSED),
         }
@@ -611,7 +820,7 @@ impl Surface {
     /// would run the depth of the pane and weight is all that is left.
     pub fn body_style(self) -> Style {
         match self {
-            Self::Colour(palette) => self.style().fg(palette.key).bg(palette.field_bg),
+            Self::Colour(palette) => self.style().fg(palette.warning).bg(palette.field_bg),
             Self::Mono(_) => self.style().add_modifier(Modifier::BOLD),
         }
     }
@@ -623,7 +832,7 @@ impl Surface {
     /// always its content.
     pub fn title(self, name: &str) -> Line<'static> {
         let style = match self {
-            Self::Colour(palette) => Style::new().fg(palette.heading),
+            Self::Colour(palette) => Style::new().fg(palette.title),
             Self::Mono(_) => Style::new(),
         };
         Line::styled(format!(" {name} "), style.add_modifier(Modifier::BOLD))
@@ -686,7 +895,7 @@ mod tests {
             ("marked", surface.marked_style()),
             ("field", surface.field_style()),
             ("body", surface.body_style()),
-            ("title", surface.title("Compose").spans[0].style),
+            ("title", surface.title("Compose").style),
             (
                 "hint key",
                 surface.key_hints(&[("Esc", "Cancel")]).spans[0].style,
@@ -733,6 +942,7 @@ mod tests {
             ("flash", theme.flash_style()),
             ("quote", theme.quote_style(1)),
             ("nested quote", theme.quote_style(2)),
+            ("signature", theme.signature_style()),
         ];
         for kind in PATCH {
             styles.push(("patch", theme.patch_style(kind).unwrap()));
@@ -756,7 +966,7 @@ mod tests {
     /// background with the one underneath it, in either terminal.
     #[test]
     fn focus_is_visible_in_both_themes() {
-        for theme in [Theme::Dark, Theme::Light] {
+        for theme in [ThemeKind::Dark, ThemeKind::Light].map(Theme::from) {
             assert_ne!(
                 theme.focused().style().bg,
                 theme.covered().style().bg,
@@ -769,8 +979,14 @@ mod tests {
     /// background: dark on a light terminal, light on a dark one.
     #[test]
     fn the_focused_surface_opposes_the_terminal() {
-        assert_eq!(Theme::Light.focused(), Surface::Colour(INK));
-        assert_eq!(Theme::Dark.focused(), Surface::Colour(PAPER));
+        assert_eq!(
+            Theme::from(ThemeKind::Light).focused(),
+            Surface::Colour(INK)
+        );
+        assert_eq!(
+            Theme::from(ThemeKind::Dark).focused(),
+            Surface::Colour(PAPER)
+        );
     }
 
     /// Nothing on a surface may be drawn in the surface's own background
@@ -781,15 +997,15 @@ mod tests {
             for (role, colour) in [
                 ("fg", palette.fg),
                 ("border", palette.border),
-                ("accent", palette.accent),
-                ("heading", palette.heading),
+                ("title", palette.title),
+                ("label", palette.label),
                 ("key", palette.key),
-                ("hot", palette.hot),
-                ("good", palette.good),
-                ("open", palette.open),
+                ("warning", palette.warning),
+                ("accepted", palette.accepted),
+                ("tentative", palette.tentative),
                 ("muted", palette.muted),
                 ("field_bg", palette.field_bg),
-                ("select_bg", palette.select_bg),
+                ("selection_bg", palette.selection_bg),
             ] {
                 assert_ne!(colour, palette.bg, "{role} vanishes into the background");
             }
@@ -801,14 +1017,15 @@ mod tests {
     /// whose own two are unknown.
     #[test]
     fn the_monochrome_theme_names_no_colour() {
+        let theme = Theme::from(ThemeKind::Mono);
         for focus in [Focus::Focused, Focus::Covered] {
-            for (role, style) in every_style(Theme::Mono.surface(focus)) {
+            for (role, style) in every_style(theme.surface(focus)) {
                 assert_eq!(style.fg, None, "{focus:?} {role} names a foreground");
                 assert_eq!(style.bg, None, "{focus:?} {role} names a background");
             }
         }
 
-        for (role, style) in every_chrome_style(Theme::Mono) {
+        for (role, style) in every_chrome_style(theme) {
             assert_eq!(style.fg, None, "{role} names a foreground");
             assert_eq!(style.bg, None, "{role} names a background");
         }
@@ -818,8 +1035,9 @@ mod tests {
     /// more than one sign: `dim` is the first thing a bare terminal drops.
     #[test]
     fn focus_is_visible_without_colour() {
-        let focused = Theme::Mono.focused();
-        let covered = Theme::Mono.covered();
+        let theme = Theme::from(ThemeKind::Mono);
+        let focused = theme.focused();
+        let covered = theme.covered();
 
         assert_ne!(focused.style(), covered.style());
         assert_ne!(focused.border_type(), covered.border_type());
@@ -829,6 +1047,7 @@ mod tests {
     /// colours are gone, or the list is a wall of identical text.
     #[test]
     fn message_states_stay_apart_without_colour() {
+        let theme = Theme::from(ThemeKind::Mono);
         let states = [
             MessageStatus::New,
             MessageStatus::Read,
@@ -842,8 +1061,8 @@ mod tests {
         for (index, status) in states.iter().enumerate() {
             for other in &states[index + 1..] {
                 assert_ne!(
-                    Theme::Mono.row_style(*status, false),
-                    Theme::Mono.row_style(*other, false),
+                    theme.row_style(*status, false),
+                    theme.row_style(*other, false),
                     "{status:?} and {other:?} are drawn the same way"
                 );
             }
@@ -854,12 +1073,151 @@ mod tests {
     /// the signature they may be next to.
     #[test]
     fn patches_and_quotes_stay_apart() {
-        for theme in [Theme::Dark, Theme::Light, Theme::Mono] {
+        for theme in [ThemeKind::Dark, ThemeKind::Light, ThemeKind::Mono].map(Theme::from) {
             let mut styles = vec![Style::new(), theme.quote_style(1), theme.quote_style(2)];
             styles.extend(PATCH.map(|kind| theme.patch_style(kind).unwrap()));
             for (index, style) in styles.iter().enumerate() {
                 assert!(!styles[..index].contains(style), "{theme:?}: {style:?}");
             }
+        }
+    }
+
+    fn configured(settings: &str) -> Result<Colors> {
+        Colors::from_config(&settings.parse().unwrap())
+    }
+
+    /// Every setting there is, by the tables it is in and its name.
+    fn every_setting() -> Vec<String> {
+        fn collect(table: &Table, path: &str, settings: &mut Vec<String>) {
+            for (name, value) in table {
+                let path = format!("{path}{name}");
+                match value {
+                    Value::Table(table) => collect(table, &format!("{path}."), settings),
+                    _ => settings.push(path),
+                }
+            }
+        }
+
+        let mut settings = Vec::new();
+        collect(
+            &Table::try_from(&DEFAULT_COLORS).unwrap(),
+            "",
+            &mut settings,
+        );
+        // Those without a default.
+        for name in [
+            "dark.selection_fg",
+            "dark.selection_bg",
+            "light.selection_fg",
+            "light.selection_bg",
+            "dark.signature",
+        ] {
+            settings.push(name.to_string());
+        }
+        settings
+    }
+
+    /// Everything that is drawn with a theme.
+    fn every_theme_style(theme: Theme) -> Vec<(&'static str, Style)> {
+        let scheme = theme.scheme().unwrap();
+        let mut styles = every_chrome_style(theme);
+        styles.extend(every_style(theme.focused()));
+        styles.extend(every_style(theme.covered()));
+        styles.push(("link", Style::new().fg(scheme.link)));
+        styles.push(("code", Style::new().fg(scheme.code).bg(scheme.code_bg)));
+        styles
+    }
+
+    /// Nothing can be set that would not change anything, or that would change
+    /// the colours for the other background.
+    #[test]
+    fn every_setting_has_an_effect() {
+        let styles = |kind, colors| {
+            every_theme_style(Theme::new(kind, colors))
+                .into_iter()
+                .map(|(_, style)| style)
+                .collect::<Vec<_>>()
+        };
+        let settings = every_setting();
+        assert!(settings.contains(&"light.covered.field_bg".to_string()));
+        for setting in settings {
+            let value = match setting.ends_with("quotes") {
+                true => "[\"#010203\"]",
+                false => "\"#010203\"",
+            };
+            let colors = configured(&format!("{setting} = {value}")).unwrap();
+            let colors = Box::leak(Box::new(colors));
+            for kind in [ThemeKind::Dark, ThemeKind::Light] {
+                let is_set = setting.starts_with("dark") == (kind == ThemeKind::Dark);
+                let changed = styles(kind, colors) != styles(kind, &DEFAULT_COLORS);
+                assert_eq!(changed, is_set, "{setting} with {kind:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn what_is_not_configured_keeps_its_default() {
+        assert_eq!(configured("").unwrap(), DEFAULT_COLORS);
+
+        let colors = configured(
+            "[dark]\nunread = \"208\"\nquotes = [\"light-green\"]\nfocused.bg = \"#102030\"",
+        )
+        .unwrap();
+        let mut expected = DEFAULT_COLORS.clone();
+        expected.dark.unread = Color::Indexed(208);
+        expected.dark.quotes = vec![Color::LightGreen].into();
+        expected.dark.focused.bg = Color::Rgb(16, 32, 48);
+        assert_eq!(colors, expected);
+    }
+
+    #[test]
+    fn a_mistake_in_the_colors_is_reported() {
+        for (settings, expected) in [
+            ("dark.unread = \"purpel\"", ["dark", "unread", "purpel"]),
+            (
+                "light.quotes = [\"red\", \"#12345\"]",
+                ["light", "quotes", "#12345"],
+            ),
+            ("dark.unraed = \"red\"", ["dark", "unraed", "unknown"]),
+            ("dark.covered.key = 208", ["dark", "covered", "key"]),
+            ("unread = \"red\"", ["unread", "dark", "light"]),
+        ] {
+            let error = format!("{:#}", configured(settings).unwrap_err());
+            for part in expected {
+                assert!(error.contains(part), "{settings}: {error}");
+            }
+        }
+    }
+
+    #[test]
+    fn quotes_can_go_without_a_color() {
+        let colors = configured("dark.quotes = []").unwrap();
+        let theme = Theme::new(ThemeKind::Dark, Box::leak(Box::new(colors)));
+        assert_eq!(theme.quote_style(1), Style::new());
+    }
+
+    /// What is written on a popup goes by the background of that instead of the
+    /// one of the terminal, whichever it has been given.
+    #[test]
+    fn text_on_a_popup_goes_by_its_background() {
+        let theme = Theme::from(ThemeKind::Dark);
+        assert_eq!(theme.on(theme.focused()).kind(), ThemeKind::Light);
+        assert_eq!(theme.on(theme.covered()).kind(), ThemeKind::Dark);
+
+        for (bg, expected) in [
+            ("#002b36", ThemeKind::Dark),
+            ("#fdf6e3", ThemeKind::Light),
+            ("17", ThemeKind::Dark),
+            ("230", ThemeKind::Light),
+            ("235", ThemeKind::Dark),
+            ("254", ThemeKind::Light),
+            ("blue", ThemeKind::Dark),
+            ("white", ThemeKind::Light),
+            ("reset", ThemeKind::Dark),
+        ] {
+            let colors = configured(&format!("dark.focused.bg = \"{bg}\"")).unwrap();
+            let theme = Theme::new(ThemeKind::Dark, Box::leak(Box::new(colors)));
+            assert_eq!(theme.on(theme.focused()).kind(), expected, "{bg}");
         }
     }
 }

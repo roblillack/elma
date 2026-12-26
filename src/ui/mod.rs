@@ -37,10 +37,10 @@ use std::time::Duration;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 mod reading;
-mod theme;
+pub mod theme;
 
 use theme::Surface;
-pub use theme::Theme;
+pub use theme::{Theme, ThemeKind};
 
 /// Visible window of a single-line text field, plus the cursor's column in it.
 ///
@@ -1093,7 +1093,7 @@ fn render_compose(frame: &mut Frame<'_>, app: &mut App, theme: Theme, covered_by
         render_compose_attachments(frame, layout[1], state, surface, &clicks);
     }
 
-    render_compose_body(frame, layout[2], app, surface);
+    render_compose_body(frame, layout[2], app, theme, surface);
     clicks.add(layout[2], Click::ComposeText);
 
     {
@@ -1560,7 +1560,13 @@ fn render_compose_security(
     frame.render_widget(paragraph, area);
 }
 
-fn render_compose_body(frame: &mut Frame<'_>, area: Rect, app: &mut App, surface: Surface) {
+fn render_compose_body(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    app: &mut App,
+    theme: Theme,
+    surface: Surface,
+) {
     if area.height == 0 || area.width == 0 {
         if let Some(state) = app.compose_state_mut() {
             state.set_body_view_height(0);
@@ -1583,10 +1589,10 @@ fn render_compose_body(frame: &mut Frame<'_>, area: Rect, app: &mut App, surface
             // Shown as it goes out: what the formatting comes to without HTML
             // is exactly what is worth seeing before sending.
             let text = state.body_plain().unwrap_or_default();
-            let lines = plaintext::render(text, surface.background(), surface.muted_style());
+            let lines = plaintext::render(text, theme.on(surface), surface.muted_style());
             (focused, lines)
         } else {
-            match viewer::render_document(state.body_text(), area.width, surface.background()) {
+            match viewer::render_document(state.body_text(), area.width, theme.on(surface)) {
                 Ok(lines) if lines.is_empty() => (focused, vec![Line::raw(String::new())]),
                 Ok(mut lines) => {
                     signatures::dim_marked(&mut lines, surface.muted_style());
@@ -3534,8 +3540,8 @@ fn pad_to_width(text: &str, width: u16) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        Clicks, LoadPhase, LoadingState, MailboxKind, Surface, Theme, recipients_line,
-        text_field_view, wrap_words,
+        Clicks, LoadPhase, LoadingState, MailboxKind, Surface, Theme, ThemeKind, recipients_line,
+        text_field_view, theme, wrap_words,
     };
 
     #[test]
@@ -3598,7 +3604,7 @@ mod tests {
     /// What a popup with focus is drawn on for these tests.  Which theme it
     /// comes from does not matter to anything asserted here -- only that every
     /// popup is asked for one and honours it.
-    const SURFACE: Surface = Theme::Light.focused();
+    const SURFACE: Surface = Theme::new(ThemeKind::Light, &theme::DEFAULT_COLORS).focused();
 
     #[test]
     fn text_field_view_shows_the_whole_value_when_it_fits() {

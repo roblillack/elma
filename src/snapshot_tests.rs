@@ -51,7 +51,7 @@ fn assert_svg(name: &str, app: &mut TestApp) {
 /// says, on a background it never has to know.
 fn assert_mono_svg(name: &str, app: &mut TestApp) {
     for theme in TerminalTheme::ALL {
-        let svg = app.svg_in_palette(ui::Theme::Mono, theme);
+        let svg = app.svg_in_palette(ui::ThemeKind::Mono.into(), theme);
         write_svg(name, theme, svg);
     }
 }
@@ -108,7 +108,7 @@ fn welcome_screen() {
     for theme in TerminalTheme::ALL {
         for (name, palette) in [
             ("welcome", theme.ui_theme()),
-            ("mono_welcome", ui::Theme::Mono),
+            ("mono_welcome", ui::ThemeKind::Mono.into()),
         ] {
             let buffer = draw(WIDTH, HEIGHT, palette);
             let svg = buffer_to_svg(&buffer, None, CellMetrics::default(), theme);
@@ -118,7 +118,7 @@ fn welcome_screen() {
 
     // All of it fits the smallest terminal in common use, and the keys along
     // the bottom can be clicked.
-    let buffer = draw(80, 24, ui::Theme::Dark);
+    let buffer = draw(80, 24, ui::ThemeKind::Dark.into());
     let rows: Vec<String> = buffer
         .content
         .chunks(80)
@@ -142,7 +142,7 @@ fn welcome_screen() {
 
     // Too small for anything, but not a reason to panic.
     for (width, height) in [(1, 1), (10, 3), (30, 8)] {
-        draw(width, height, ui::Theme::Dark);
+        draw(width, height, ui::ThemeKind::Dark.into());
     }
 }
 
@@ -1816,7 +1816,7 @@ fn nothing_in_the_monochrome_theme_names_a_colour() {
 fn assert_colourless(app: &mut TestApp, what: &str) {
     use ratatui::style::Color;
 
-    app.draw_in(ui::Theme::Mono);
+    app.draw_in(ui::ThemeKind::Mono.into());
     for cell in app.buffer().content() {
         for (role, colour) in [("foreground", cell.fg), ("background", cell.bg)] {
             assert_eq!(
