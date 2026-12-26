@@ -874,6 +874,7 @@ fn search_input_opened() {
     let mut app = inbox();
     app.char('/');
     assert_on_screen(&app, "Find:");
+    assert_on_screen(&app, "<^F>/<^L> same sender/list)");
     assert_svg("search_input_opened", &mut app);
 }
 
@@ -884,6 +885,16 @@ fn search_filters_while_typing() {
     app.char('/');
     app.type_text("example.org");
     assert_svg("search_filters_while_typing", &mut app);
+}
+
+/// `Ctrl+F` takes the sender of the selected message for the query.
+#[test]
+fn search_for_the_same_sender() {
+    let mut app = inbox();
+    app.char('/');
+    app.key_with(KeyCode::Char('f'), KeyModifiers::CONTROL);
+    assert_on_screen(&app, "Find: from:billing@vendor.example");
+    assert_svg("search_for_the_same_sender", &mut app);
 }
 
 /// An umlaut is one character but two bytes, and the line has to draw with the
@@ -1450,18 +1461,6 @@ fn action_menu() {
     app.char('.');
     assert_on_screen(&app, "Show raw HTML");
     assert_svg("action_menu_message", &mut app);
-}
-
-/// `*` asks what the messages in the list are to have in common.
-#[test]
-fn filter_menu() {
-    let mut app = inbox();
-    app.char('*');
-    assert_on_screen(&app, "Mailing list (none)");
-    assert_svg("filter_menu", &mut app);
-
-    app.char('f');
-    assert_on_screen(&app, "from:");
 }
 
 /// People from the loaded messages are suggested under the field.

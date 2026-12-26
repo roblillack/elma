@@ -11,214 +11,215 @@
 <rect x="0" y="60" width="800" height="20" fill="#555753"/>
 <text x="0" y="75" fill="#eeeeec" textLength="800" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-style="italic">To:      rob@example.com, accounts@example.com                                  </text>
 <rect x="800" y="60" width="200" height="20" fill="#555753"/>
-<rect x="0" y="80" width="300" height="20" fill="#555753"/>
-<text x="0" y="95" fill="#eeeeec" textLength="300" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-style="italic">Subject: Invoice 2026-0342 for</text>
-<rect x="300" y="80" width="10" height="20" fill="#d3d3d3"/>
-<text x="300" y="95" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">┌</text>
-<rect x="310" y="80" width="90" height="20" fill="#d3d3d3"/>
-<text x="310" y="95" fill="#204a87" textLength="90" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold"> Message </text>
-<rect x="400" y="80" width="290" height="20" fill="#d3d3d3"/>
-<text x="400" y="95" fill="#696969" textLength="290" lengthAdjust="spacingAndGlyphs" xml:space="preserve">────────────────────────────┐</text>
-<rect x="690" y="80" width="110" height="20" fill="#555753"/>
+<rect x="0" y="80" width="330" height="20" fill="#555753"/>
+<text x="0" y="95" fill="#eeeeec" textLength="330" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-style="italic">Subject: Invoice 2026-0342 for Fe</text>
+<rect x="330" y="80" width="10" height="20" fill="#d3d3d3"/>
+<text x="330" y="95" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">┌</text>
+<rect x="340" y="80" width="90" height="20" fill="#d3d3d3"/>
+<text x="340" y="95" fill="#204a87" textLength="90" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold"> Message </text>
+<rect x="430" y="80" width="240" height="20" fill="#d3d3d3"/>
+<text x="430" y="95" fill="#696969" textLength="240" lengthAdjust="spacingAndGlyphs" xml:space="preserve">───────────────────────┐</text>
+<rect x="670" y="80" width="130" height="20" fill="#555753"/>
 <rect x="800" y="80" width="200" height="20" fill="#555753"/>
-<rect x="0" y="100" width="300" height="20" fill="#555753"/>
-<text x="0" y="115" fill="#eeeeec" textLength="300" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-style="italic">Mailer:  VendorBilling/2.1    </text>
-<rect x="300" y="100" width="10" height="20" fill="#d3d3d3"/>
-<text x="300" y="115" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<rect x="310" y="100" width="370" height="20" fill="#005c5e"/>
-<text x="310" y="115" fill="#eeeeec" textLength="370" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold"> r  Reply                            </text>
-<rect x="680" y="100" width="10" height="20" fill="#d3d3d3"/>
-<text x="680" y="115" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<rect x="690" y="100" width="110" height="20" fill="#555753"/>
+<rect x="0" y="100" width="330" height="20" fill="#555753"/>
+<text x="0" y="115" fill="#eeeeec" textLength="330" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-style="italic">Mailer:  VendorBilling/2.1       </text>
+<rect x="330" y="100" width="10" height="20" fill="#d3d3d3"/>
+<text x="330" y="115" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<rect x="340" y="100" width="320" height="20" fill="#005c5e"/>
+<text x="340" y="115" fill="#eeeeec" textLength="320" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold"> r  Reply                       </text>
+<rect x="660" y="100" width="10" height="20" fill="#d3d3d3"/>
+<text x="660" y="115" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<rect x="670" y="100" width="130" height="20" fill="#555753"/>
 <rect x="800" y="100" width="200" height="20" fill="#555753"/>
-<rect x="0" y="120" width="300" height="20" fill="#555753"/>
-<text x="0" y="135" fill="#eeeeec" textLength="300" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-style="italic">Labels:  Work, Invoices       </text>
-<rect x="300" y="120" width="10" height="20" fill="#d3d3d3"/>
-<text x="300" y="135" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<rect x="310" y="120" width="40" height="20" fill="#d3d3d3"/>
-<text x="310" y="135" fill="#a40000" textLength="40" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold"> a  </text>
-<rect x="350" y="120" width="330" height="20" fill="#d3d3d3"/>
-<text x="350" y="135" fill="#2e3436" textLength="330" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Reply to all                     </text>
-<rect x="680" y="120" width="10" height="20" fill="#d3d3d3"/>
-<text x="680" y="135" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<rect x="690" y="120" width="110" height="20" fill="#555753"/>
+<rect x="0" y="120" width="330" height="20" fill="#555753"/>
+<text x="0" y="135" fill="#eeeeec" textLength="330" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-style="italic">Labels:  Work, Invoices          </text>
+<rect x="330" y="120" width="10" height="20" fill="#d3d3d3"/>
+<text x="330" y="135" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<rect x="340" y="120" width="40" height="20" fill="#d3d3d3"/>
+<text x="340" y="135" fill="#a40000" textLength="40" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold"> a  </text>
+<rect x="380" y="120" width="280" height="20" fill="#d3d3d3"/>
+<text x="380" y="135" fill="#2e3436" textLength="280" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Reply to all                </text>
+<rect x="660" y="120" width="10" height="20" fill="#d3d3d3"/>
+<text x="660" y="135" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<rect x="670" y="120" width="130" height="20" fill="#555753"/>
 <rect x="800" y="120" width="200" height="20" fill="#555753"/>
-<rect x="300" y="140" width="10" height="20" fill="#d3d3d3"/>
-<text x="300" y="155" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<rect x="310" y="140" width="40" height="20" fill="#d3d3d3"/>
-<text x="310" y="155" fill="#a40000" textLength="40" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold"> f  </text>
-<rect x="350" y="140" width="330" height="20" fill="#d3d3d3"/>
-<text x="350" y="155" fill="#2e3436" textLength="330" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Forward                          </text>
-<rect x="680" y="140" width="10" height="20" fill="#d3d3d3"/>
-<text x="680" y="155" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<rect x="300" y="160" width="10" height="20" fill="#d3d3d3"/>
-<text x="300" y="175" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<rect x="310" y="160" width="40" height="20" fill="#d3d3d3"/>
-<text x="310" y="175" fill="#a40000" textLength="40" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold"> s  </text>
-<rect x="350" y="160" width="330" height="20" fill="#d3d3d3"/>
-<text x="350" y="175" fill="#2e3436" textLength="330" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Unstar                           </text>
-<rect x="680" y="160" width="10" height="20" fill="#d3d3d3"/>
-<text x="680" y="175" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<rect x="300" y="180" width="10" height="20" fill="#d3d3d3"/>
-<text x="300" y="195" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<rect x="310" y="180" width="40" height="20" fill="#d3d3d3"/>
-<text x="310" y="195" fill="#a40000" textLength="40" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold"> -  </text>
-<rect x="350" y="180" width="330" height="20" fill="#d3d3d3"/>
-<text x="350" y="195" fill="#2e3436" textLength="330" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Mark as not important            </text>
-<rect x="680" y="180" width="10" height="20" fill="#d3d3d3"/>
-<text x="680" y="195" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<rect x="300" y="200" width="10" height="20" fill="#d3d3d3"/>
-<text x="300" y="215" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<rect x="310" y="200" width="40" height="20" fill="#d3d3d3"/>
-<text x="310" y="215" fill="#a40000" textLength="40" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold"> y  </text>
-<rect x="350" y="200" width="330" height="20" fill="#d3d3d3"/>
-<text x="350" y="215" fill="#2e3436" textLength="330" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Archive                          </text>
-<rect x="680" y="200" width="10" height="20" fill="#d3d3d3"/>
-<text x="680" y="215" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<rect x="300" y="220" width="10" height="20" fill="#d3d3d3"/>
-<text x="300" y="235" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<rect x="310" y="220" width="40" height="20" fill="#d3d3d3"/>
-<text x="310" y="235" fill="#a40000" textLength="40" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold"> d  </text>
-<rect x="350" y="220" width="330" height="20" fill="#d3d3d3"/>
-<text x="350" y="235" fill="#2e3436" textLength="330" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Delete                           </text>
-<rect x="680" y="220" width="10" height="20" fill="#d3d3d3"/>
-<text x="680" y="235" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<rect x="300" y="240" width="10" height="20" fill="#d3d3d3"/>
-<text x="300" y="255" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<rect x="310" y="240" width="40" height="20" fill="#d3d3d3"/>
-<text x="310" y="255" fill="#a40000" textLength="40" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold"> !  </text>
-<rect x="350" y="240" width="330" height="20" fill="#d3d3d3"/>
-<text x="350" y="255" fill="#2e3436" textLength="330" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Move to Spam                     </text>
-<rect x="680" y="240" width="10" height="20" fill="#d3d3d3"/>
-<text x="680" y="255" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<rect x="300" y="260" width="10" height="20" fill="#d3d3d3"/>
-<text x="300" y="275" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<rect x="310" y="260" width="40" height="20" fill="#d3d3d3"/>
-<text x="310" y="275" fill="#a40000" textLength="40" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold"> m  </text>
-<rect x="350" y="260" width="330" height="20" fill="#d3d3d3"/>
-<text x="350" y="275" fill="#2e3436" textLength="330" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Move to a folder...              </text>
-<rect x="680" y="260" width="10" height="20" fill="#d3d3d3"/>
-<text x="680" y="275" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<rect x="300" y="280" width="10" height="20" fill="#d3d3d3"/>
-<text x="300" y="295" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<rect x="310" y="280" width="40" height="20" fill="#d3d3d3"/>
-<text x="310" y="295" fill="#a40000" textLength="40" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold"> l  </text>
-<rect x="350" y="280" width="330" height="20" fill="#d3d3d3"/>
-<text x="350" y="295" fill="#2e3436" textLength="330" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Add or remove labels...          </text>
-<rect x="680" y="280" width="10" height="20" fill="#d3d3d3"/>
-<text x="680" y="295" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<text x="0" y="315" fill="#d3d7cf" textLength="300" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Dear customer,                </text>
-<rect x="300" y="300" width="10" height="20" fill="#d3d3d3"/>
-<text x="300" y="315" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<rect x="310" y="300" width="40" height="20" fill="#d3d3d3"/>
-<text x="310" y="315" fill="#a40000" textLength="40" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold"> *  </text>
-<rect x="350" y="300" width="330" height="20" fill="#d3d3d3"/>
-<text x="350" y="315" fill="#2e3436" textLength="330" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Show only this sender or list... </text>
-<rect x="680" y="300" width="10" height="20" fill="#d3d3d3"/>
-<text x="680" y="315" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<rect x="300" y="320" width="10" height="20" fill="#d3d3d3"/>
-<text x="300" y="335" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<rect x="310" y="320" width="40" height="20" fill="#d3d3d3"/>
-<text x="310" y="335" fill="#a40000" textLength="40" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold"> o  </text>
-<rect x="350" y="320" width="330" height="20" fill="#d3d3d3"/>
-<text x="350" y="335" fill="#2e3436" textLength="330" lengthAdjust="spacingAndGlyphs" xml:space="preserve">View in the browser              </text>
-<rect x="680" y="320" width="10" height="20" fill="#d3d3d3"/>
-<text x="680" y="335" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<rect x="330" y="140" width="10" height="20" fill="#d3d3d3"/>
+<text x="330" y="155" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<rect x="340" y="140" width="40" height="20" fill="#d3d3d3"/>
+<text x="340" y="155" fill="#a40000" textLength="40" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold"> f  </text>
+<rect x="380" y="140" width="280" height="20" fill="#d3d3d3"/>
+<text x="380" y="155" fill="#2e3436" textLength="280" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Forward                     </text>
+<rect x="660" y="140" width="10" height="20" fill="#d3d3d3"/>
+<text x="660" y="155" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<rect x="330" y="160" width="10" height="20" fill="#d3d3d3"/>
+<text x="330" y="175" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<rect x="340" y="160" width="40" height="20" fill="#d3d3d3"/>
+<text x="340" y="175" fill="#a40000" textLength="40" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold"> s  </text>
+<rect x="380" y="160" width="280" height="20" fill="#d3d3d3"/>
+<text x="380" y="175" fill="#2e3436" textLength="280" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Unstar                      </text>
+<rect x="660" y="160" width="10" height="20" fill="#d3d3d3"/>
+<text x="660" y="175" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<rect x="330" y="180" width="10" height="20" fill="#d3d3d3"/>
+<text x="330" y="195" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<rect x="340" y="180" width="40" height="20" fill="#d3d3d3"/>
+<text x="340" y="195" fill="#a40000" textLength="40" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold"> -  </text>
+<rect x="380" y="180" width="280" height="20" fill="#d3d3d3"/>
+<text x="380" y="195" fill="#2e3436" textLength="280" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Mark as not important       </text>
+<rect x="660" y="180" width="10" height="20" fill="#d3d3d3"/>
+<text x="660" y="195" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<rect x="330" y="200" width="10" height="20" fill="#d3d3d3"/>
+<text x="330" y="215" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<rect x="340" y="200" width="40" height="20" fill="#d3d3d3"/>
+<text x="340" y="215" fill="#a40000" textLength="40" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold"> y  </text>
+<rect x="380" y="200" width="280" height="20" fill="#d3d3d3"/>
+<text x="380" y="215" fill="#2e3436" textLength="280" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Archive                     </text>
+<rect x="660" y="200" width="10" height="20" fill="#d3d3d3"/>
+<text x="660" y="215" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="310" y="235" fill="#d3d7cf" textLength="20" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">In</text>
+<rect x="330" y="220" width="10" height="20" fill="#d3d3d3"/>
+<text x="330" y="235" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<rect x="340" y="220" width="40" height="20" fill="#d3d3d3"/>
+<text x="340" y="235" fill="#a40000" textLength="40" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold"> d  </text>
+<rect x="380" y="220" width="280" height="20" fill="#d3d3d3"/>
+<text x="380" y="235" fill="#2e3436" textLength="280" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Delete                      </text>
+<rect x="660" y="220" width="10" height="20" fill="#d3d3d3"/>
+<text x="660" y="235" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<rect x="330" y="240" width="10" height="20" fill="#d3d3d3"/>
+<text x="330" y="255" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<rect x="340" y="240" width="40" height="20" fill="#d3d3d3"/>
+<text x="340" y="255" fill="#a40000" textLength="40" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold"> !  </text>
+<rect x="380" y="240" width="280" height="20" fill="#d3d3d3"/>
+<text x="380" y="255" fill="#2e3436" textLength="280" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Move to Spam                </text>
+<rect x="660" y="240" width="10" height="20" fill="#d3d3d3"/>
+<text x="660" y="255" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<rect x="330" y="260" width="10" height="20" fill="#d3d3d3"/>
+<text x="330" y="275" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<rect x="340" y="260" width="40" height="20" fill="#d3d3d3"/>
+<text x="340" y="275" fill="#a40000" textLength="40" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold"> m  </text>
+<rect x="380" y="260" width="280" height="20" fill="#d3d3d3"/>
+<text x="380" y="275" fill="#2e3436" textLength="280" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Move to a folder...         </text>
+<rect x="660" y="260" width="10" height="20" fill="#d3d3d3"/>
+<text x="660" y="275" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<rect x="330" y="280" width="10" height="20" fill="#d3d3d3"/>
+<text x="330" y="295" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<rect x="340" y="280" width="40" height="20" fill="#d3d3d3"/>
+<text x="340" y="295" fill="#a40000" textLength="40" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold"> l  </text>
+<rect x="380" y="280" width="280" height="20" fill="#d3d3d3"/>
+<text x="380" y="295" fill="#2e3436" textLength="280" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Add or remove labels...     </text>
+<rect x="660" y="280" width="10" height="20" fill="#d3d3d3"/>
+<text x="660" y="295" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="0" y="315" fill="#d3d7cf" textLength="330" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Dear customer,                   </text>
+<rect x="330" y="300" width="10" height="20" fill="#d3d3d3"/>
+<text x="330" y="315" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<rect x="340" y="300" width="40" height="20" fill="#d3d3d3"/>
+<text x="340" y="315" fill="#a40000" textLength="40" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold"> o  </text>
+<rect x="380" y="300" width="280" height="20" fill="#d3d3d3"/>
+<text x="380" y="315" fill="#2e3436" textLength="280" lengthAdjust="spacingAndGlyphs" xml:space="preserve">View in the browser         </text>
+<rect x="660" y="300" width="10" height="20" fill="#d3d3d3"/>
+<text x="660" y="315" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<rect x="330" y="320" width="10" height="20" fill="#d3d3d3"/>
+<text x="330" y="335" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<rect x="340" y="320" width="40" height="20" fill="#d3d3d3"/>
+<text x="340" y="335" fill="#a40000" textLength="40" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold"> |  </text>
+<rect x="380" y="320" width="280" height="20" fill="#d3d3d3"/>
+<text x="380" y="335" fill="#2e3436" textLength="280" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Pipe to a command...        </text>
+<rect x="660" y="320" width="10" height="20" fill="#d3d3d3"/>
+<text x="660" y="335" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <text x="0" y="355" fill="#d3d7cf" textLength="170" lengthAdjust="spacingAndGlyphs" xml:space="preserve">your invoice for </text>
 <text x="170" y="355" fill="#d3d7cf" textLength="130" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">February 2026</text>
-<rect x="300" y="340" width="10" height="20" fill="#d3d3d3"/>
-<text x="300" y="355" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<rect x="310" y="340" width="40" height="20" fill="#d3d3d3"/>
-<text x="310" y="355" fill="#a40000" textLength="40" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold"> |  </text>
-<rect x="350" y="340" width="330" height="20" fill="#d3d3d3"/>
-<text x="350" y="355" fill="#2e3436" textLength="330" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Pipe to a command...             </text>
-<rect x="680" y="340" width="10" height="20" fill="#d3d3d3"/>
-<text x="680" y="355" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<text x="690" y="355" fill="#d3d7cf" textLength="90" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">48.00 EUR</text>
+<text x="300" y="355" fill="#d3d7cf" textLength="30" lengthAdjust="spacingAndGlyphs" xml:space="preserve"> is</text>
+<rect x="330" y="340" width="10" height="20" fill="#d3d3d3"/>
+<text x="330" y="355" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<rect x="340" y="340" width="40" height="20" fill="#d3d3d3"/>
+<text x="340" y="355" fill="#a40000" textLength="40" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold"> S  </text>
+<rect x="380" y="340" width="280" height="20" fill="#d3d3d3"/>
+<text x="380" y="355" fill="#2e3436" textLength="280" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Save or open attachments... </text>
+<rect x="660" y="340" width="10" height="20" fill="#d3d3d3"/>
+<text x="660" y="355" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="670" y="355" fill="#d3d7cf" textLength="110" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">,248.00 EUR</text>
 <text x="780" y="355" fill="#d3d7cf" textLength="220" lengthAdjust="spacingAndGlyphs" xml:space="preserve">,                     </text>
-<text x="0" y="375" fill="#d3d7cf" textLength="300" lengthAdjust="spacingAndGlyphs" xml:space="preserve">payable within 14 days.       </text>
-<rect x="300" y="360" width="10" height="20" fill="#d3d3d3"/>
-<text x="300" y="375" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<rect x="310" y="360" width="40" height="20" fill="#d3d3d3"/>
-<text x="310" y="375" fill="#a40000" textLength="40" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold"> S  </text>
-<rect x="350" y="360" width="330" height="20" fill="#d3d3d3"/>
-<text x="350" y="375" fill="#2e3436" textLength="330" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Save or open attachments...      </text>
-<rect x="680" y="360" width="10" height="20" fill="#d3d3d3"/>
-<text x="680" y="375" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<rect x="300" y="380" width="10" height="20" fill="#d3d3d3"/>
-<text x="300" y="395" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<rect x="310" y="380" width="40" height="20" fill="#d3d3d3"/>
-<text x="310" y="395" fill="#a40000" textLength="40" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold"> h  </text>
-<rect x="350" y="380" width="330" height="20" fill="#d3d3d3"/>
-<text x="350" y="395" fill="#2e3436" textLength="330" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Show all headers                 </text>
-<rect x="680" y="380" width="10" height="20" fill="#d3d3d3"/>
-<text x="680" y="395" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<text x="0" y="415" fill="#d3d7cf" textLength="300" lengthAdjust="spacingAndGlyphs" xml:space="preserve"> • Hosting, February 2026 — 89</text>
-<rect x="300" y="400" width="10" height="20" fill="#d3d3d3"/>
-<text x="300" y="415" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<rect x="310" y="400" width="40" height="20" fill="#d3d3d3"/>
-<text x="310" y="415" fill="#a40000" textLength="40" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold"> u  </text>
-<rect x="350" y="400" width="330" height="20" fill="#d3d3d3"/>
-<text x="350" y="415" fill="#2e3436" textLength="330" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Show raw HTML                    </text>
-<rect x="680" y="400" width="10" height="20" fill="#d3d3d3"/>
-<text x="680" y="415" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<rect x="300" y="420" width="10" height="20" fill="#d3d3d3"/>
-<text x="300" y="435" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<rect x="310" y="420" width="40" height="20" fill="#d3d3d3"/>
-<text x="310" y="435" fill="#a40000" textLength="40" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold"> k  </text>
-<rect x="350" y="420" width="330" height="20" fill="#d3d3d3"/>
-<text x="350" y="435" fill="#2e3436" textLength="330" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Previous message                 </text>
-<rect x="680" y="420" width="10" height="20" fill="#d3d3d3"/>
-<text x="680" y="435" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<text x="0" y="455" fill="#d3d7cf" textLength="300" lengthAdjust="spacingAndGlyphs" xml:space="preserve"> • Support plan — 349.00 EUR  </text>
-<rect x="300" y="440" width="10" height="20" fill="#d3d3d3"/>
-<text x="300" y="455" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<rect x="310" y="440" width="40" height="20" fill="#d3d3d3"/>
-<text x="310" y="455" fill="#a40000" textLength="40" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold"> q  </text>
-<rect x="350" y="440" width="330" height="20" fill="#d3d3d3"/>
-<text x="350" y="455" fill="#2e3436" textLength="330" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Close                            </text>
-<rect x="680" y="440" width="10" height="20" fill="#d3d3d3"/>
-<text x="680" y="455" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<rect x="300" y="460" width="10" height="20" fill="#d3d3d3"/>
-<text x="300" y="475" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<rect x="310" y="460" width="40" height="20" fill="#d3d3d3"/>
-<rect x="350" y="460" width="330" height="20" fill="#d3d3d3"/>
-<text x="350" y="475" fill="#2e3436" textLength="330" lengthAdjust="spacingAndGlyphs" xml:space="preserve">View with remote content...      </text>
-<rect x="680" y="460" width="10" height="20" fill="#d3d3d3"/>
-<text x="680" y="475" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<text x="0" y="495" fill="#d3d7cf" textLength="300" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Kind regards,                 </text>
-<rect x="300" y="480" width="10" height="20" fill="#d3d3d3"/>
-<text x="300" y="495" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<rect x="310" y="480" width="40" height="20" fill="#d3d3d3"/>
-<rect x="350" y="480" width="330" height="20" fill="#d3d3d3"/>
-<text x="350" y="495" fill="#2e3436" textLength="330" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Copy as Markdown                 </text>
-<rect x="680" y="480" width="10" height="20" fill="#d3d3d3"/>
-<text x="680" y="495" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<text x="0" y="515" fill="#d3d7cf" textLength="300" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Vendor Billing                </text>
-<rect x="300" y="500" width="10" height="20" fill="#d3d3d3"/>
-<text x="300" y="515" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<rect x="310" y="500" width="40" height="20" fill="#d3d3d3"/>
-<rect x="350" y="500" width="330" height="20" fill="#d3d3d3"/>
-<text x="350" y="515" fill="#2e3436" textLength="330" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Save as an .eml file...          </text>
-<rect x="680" y="500" width="10" height="20" fill="#d3d3d3"/>
-<text x="680" y="515" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<rect x="300" y="520" width="10" height="20" fill="#d3d3d3"/>
-<text x="300" y="535" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">└</text>
-<rect x="310" y="520" width="50" height="20" fill="#d3d3d3"/>
-<text x="310" y="535" fill="#a40000" textLength="50" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">Enter</text>
-<rect x="360" y="520" width="10" height="20" fill="#d3d3d3"/>
-<text x="360" y="535" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">:</text>
-<rect x="370" y="520" width="50" height="20" fill="#d3d3d3"/>
-<text x="370" y="535" fill="#2e3436" textLength="50" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Do it</text>
-<rect x="420" y="520" width="20" height="20" fill="#d3d3d3"/>
-<rect x="440" y="520" width="30" height="20" fill="#d3d3d3"/>
-<text x="440" y="535" fill="#a40000" textLength="30" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">Esc</text>
-<rect x="470" y="520" width="10" height="20" fill="#d3d3d3"/>
-<text x="470" y="535" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">:</text>
-<rect x="480" y="520" width="50" height="20" fill="#d3d3d3"/>
-<text x="480" y="535" fill="#2e3436" textLength="50" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Close</text>
-<rect x="530" y="520" width="160" height="20" fill="#d3d3d3"/>
-<text x="530" y="535" fill="#696969" textLength="160" lengthAdjust="spacingAndGlyphs" xml:space="preserve">───────────────┘</text>
+<text x="0" y="375" fill="#d3d7cf" textLength="330" lengthAdjust="spacingAndGlyphs" xml:space="preserve">payable within 14 days.          </text>
+<rect x="330" y="360" width="10" height="20" fill="#d3d3d3"/>
+<text x="330" y="375" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<rect x="340" y="360" width="40" height="20" fill="#d3d3d3"/>
+<text x="340" y="375" fill="#a40000" textLength="40" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold"> h  </text>
+<rect x="380" y="360" width="280" height="20" fill="#d3d3d3"/>
+<text x="380" y="375" fill="#2e3436" textLength="280" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Show all headers            </text>
+<rect x="660" y="360" width="10" height="20" fill="#d3d3d3"/>
+<text x="660" y="375" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<rect x="330" y="380" width="10" height="20" fill="#d3d3d3"/>
+<text x="330" y="395" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<rect x="340" y="380" width="40" height="20" fill="#d3d3d3"/>
+<text x="340" y="395" fill="#a40000" textLength="40" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold"> u  </text>
+<rect x="380" y="380" width="280" height="20" fill="#d3d3d3"/>
+<text x="380" y="395" fill="#2e3436" textLength="280" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Show raw HTML               </text>
+<rect x="660" y="380" width="10" height="20" fill="#d3d3d3"/>
+<text x="660" y="395" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="0" y="415" fill="#d3d7cf" textLength="330" lengthAdjust="spacingAndGlyphs" xml:space="preserve"> • Hosting, February 2026 — 899.0</text>
+<rect x="330" y="400" width="10" height="20" fill="#d3d3d3"/>
+<text x="330" y="415" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<rect x="340" y="400" width="40" height="20" fill="#d3d3d3"/>
+<text x="340" y="415" fill="#a40000" textLength="40" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold"> k  </text>
+<rect x="380" y="400" width="280" height="20" fill="#d3d3d3"/>
+<text x="380" y="415" fill="#2e3436" textLength="280" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Previous message            </text>
+<rect x="660" y="400" width="10" height="20" fill="#d3d3d3"/>
+<text x="660" y="415" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<rect x="330" y="420" width="10" height="20" fill="#d3d3d3"/>
+<text x="330" y="435" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<rect x="340" y="420" width="40" height="20" fill="#d3d3d3"/>
+<text x="340" y="435" fill="#a40000" textLength="40" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold"> q  </text>
+<rect x="380" y="420" width="280" height="20" fill="#d3d3d3"/>
+<text x="380" y="435" fill="#2e3436" textLength="280" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Close                       </text>
+<rect x="660" y="420" width="10" height="20" fill="#d3d3d3"/>
+<text x="660" y="435" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="0" y="455" fill="#d3d7cf" textLength="330" lengthAdjust="spacingAndGlyphs" xml:space="preserve"> • Support plan — 349.00 EUR     </text>
+<rect x="330" y="440" width="10" height="20" fill="#d3d3d3"/>
+<text x="330" y="455" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<rect x="340" y="440" width="40" height="20" fill="#d3d3d3"/>
+<rect x="380" y="440" width="280" height="20" fill="#d3d3d3"/>
+<text x="380" y="455" fill="#2e3436" textLength="280" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Show only this sender       </text>
+<rect x="660" y="440" width="10" height="20" fill="#d3d3d3"/>
+<text x="660" y="455" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<rect x="330" y="460" width="10" height="20" fill="#d3d3d3"/>
+<text x="330" y="475" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<rect x="340" y="460" width="40" height="20" fill="#d3d3d3"/>
+<rect x="380" y="460" width="280" height="20" fill="#d3d3d3"/>
+<text x="380" y="475" fill="#2e3436" textLength="280" lengthAdjust="spacingAndGlyphs" xml:space="preserve">View with remote content... </text>
+<rect x="660" y="460" width="10" height="20" fill="#d3d3d3"/>
+<text x="660" y="475" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="0" y="495" fill="#d3d7cf" textLength="330" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Kind regards,                    </text>
+<rect x="330" y="480" width="10" height="20" fill="#d3d3d3"/>
+<text x="330" y="495" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<rect x="340" y="480" width="40" height="20" fill="#d3d3d3"/>
+<rect x="380" y="480" width="280" height="20" fill="#d3d3d3"/>
+<text x="380" y="495" fill="#2e3436" textLength="280" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Copy as Markdown            </text>
+<rect x="660" y="480" width="10" height="20" fill="#d3d3d3"/>
+<text x="660" y="495" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<text x="0" y="515" fill="#d3d7cf" textLength="330" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Vendor Billing                   </text>
+<rect x="330" y="500" width="10" height="20" fill="#d3d3d3"/>
+<text x="330" y="515" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<rect x="340" y="500" width="40" height="20" fill="#d3d3d3"/>
+<rect x="380" y="500" width="280" height="20" fill="#d3d3d3"/>
+<text x="380" y="515" fill="#2e3436" textLength="280" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Save as an .eml file...     </text>
+<rect x="660" y="500" width="10" height="20" fill="#d3d3d3"/>
+<text x="660" y="515" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
+<rect x="330" y="520" width="10" height="20" fill="#d3d3d3"/>
+<text x="330" y="535" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">└</text>
+<rect x="340" y="520" width="50" height="20" fill="#d3d3d3"/>
+<text x="340" y="535" fill="#a40000" textLength="50" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">Enter</text>
+<rect x="390" y="520" width="10" height="20" fill="#d3d3d3"/>
+<text x="390" y="535" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">:</text>
+<rect x="400" y="520" width="50" height="20" fill="#d3d3d3"/>
+<text x="400" y="535" fill="#2e3436" textLength="50" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Do it</text>
+<rect x="450" y="520" width="20" height="20" fill="#d3d3d3"/>
+<rect x="470" y="520" width="30" height="20" fill="#d3d3d3"/>
+<text x="470" y="535" fill="#a40000" textLength="30" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">Esc</text>
+<rect x="500" y="520" width="10" height="20" fill="#d3d3d3"/>
+<text x="500" y="535" fill="#696969" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">:</text>
+<rect x="510" y="520" width="50" height="20" fill="#d3d3d3"/>
+<text x="510" y="535" fill="#2e3436" textLength="50" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Close</text>
+<rect x="560" y="520" width="110" height="20" fill="#d3d3d3"/>
+<text x="560" y="535" fill="#696969" textLength="110" lengthAdjust="spacingAndGlyphs" xml:space="preserve">──────────┘</text>
 <text x="0" y="575" fill="#d3d7cf" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">---                                                                                                 </text>
 <text x="0" y="595" fill="#d3d7cf" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Message parts:                                                                                      </text>
 <text x="0" y="615" fill="#d3d7cf" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">- text/plain: 61 bytes                                                                              </text>

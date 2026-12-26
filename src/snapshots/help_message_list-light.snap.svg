@@ -82,9 +82,9 @@
 <text x="30" y="195" fill="#d3d3d3" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="40" y="180" width="10" height="20" fill="#2e3436"/>
 <rect x="50" y="180" width="220" height="20" fill="#2e3436"/>
-<text x="50" y="195" fill="#ef2929" textLength="220" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">  * f                 </text>
+<text x="50" y="195" fill="#ef2929" textLength="220" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">  / Ctrl+F            </text>
 <rect x="270" y="180" width="680" height="20" fill="#2e3436"/>
-<text x="270" y="195" fill="#eeeeec" textLength="680" lengthAdjust="spacingAndGlyphs" xml:space="preserve">  Show only messages from the same sender                           </text>
+<text x="270" y="195" fill="#eeeeec" textLength="680" lengthAdjust="spacingAndGlyphs" xml:space="preserve">  Search for messages from the sender of the selected one           </text>
 <rect x="950" y="180" width="10" height="20" fill="#2e3436"/>
 <text x="950" y="195" fill="#d3d3d3" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <text x="0" y="215" fill="#cc0000" textLength="30" lengthAdjust="spacingAndGlyphs" xml:space="preserve">N  </text>
@@ -92,9 +92,9 @@
 <text x="30" y="215" fill="#d3d3d3" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="40" y="200" width="10" height="20" fill="#2e3436"/>
 <rect x="50" y="200" width="220" height="20" fill="#2e3436"/>
-<text x="50" y="215" fill="#ef2929" textLength="220" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">  * l                 </text>
+<text x="50" y="215" fill="#ef2929" textLength="220" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">  / Ctrl+L            </text>
 <rect x="270" y="200" width="680" height="20" fill="#2e3436"/>
-<text x="270" y="215" fill="#eeeeec" textLength="680" lengthAdjust="spacingAndGlyphs" xml:space="preserve">  Show only messages from the same mailing list                     </text>
+<text x="270" y="215" fill="#eeeeec" textLength="680" lengthAdjust="spacingAndGlyphs" xml:space="preserve">  Search for messages from its mailing list                         </text>
 <rect x="950" y="200" width="10" height="20" fill="#2e3436"/>
 <text x="950" y="215" fill="#d3d3d3" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="0" y="220" width="30" height="20" fill="#d3d3d3"/>

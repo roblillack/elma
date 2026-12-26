@@ -528,10 +528,10 @@ Two things can be asked for by name, with any account and in every kind of searc
 - `list:dev.example.org` finds what came through a mailing list, by the id in its
   `List-Id` header.
 
-You do not need to type these for the sender or the list of a message you have at hand:
-`*` and then `f` or `l` does that, in the list and in an open message. It starts with
-the messages that are loaded, `Tab` goes on to the server, and `Esc` shows everything
-again. In a search that is on the server already, it asks the server right away.
+You do not need to type these for a message you have at hand. In the search field,
+`Ctrl+F` adds the sender of the selected message to the query, and `Ctrl+L` adds its
+mailing list. In an open message, the menu (`.`) has _Show only this sender_ and _Show
+only this mailing list_, which take the place of any other search.
 
 What else a query can say is up to the server:
 
@@ -616,7 +616,7 @@ shows everything as it is.
 ### Key bindings
 
 - `?` or `F1` lists the keys of the current view. While composing, `?` is text in a field, and `F1` works everywhere.
-- `.` opens a menu of everything that can be done with the selected or open message, each with its key. Pick with `Up`/`Down` and `Enter`, or press the key. What is rarely needed has no key and is at the end: the menu also [saves the message as an `.eml` file](#saving-a-message), [opens it in the browser with remote content](#viewing-a-message-in-the-browser) and [copies its text as Markdown](#copying-a-message).
+- `.` opens a menu of everything that can be done with the selected or open message, each with its key. Pick with `Up`/`Down` and `Enter`, or press the key. What is rarely needed has no key and is at the end: the menu also [saves the message as an `.eml` file](#saving-a-message), [opens it in the browser with remote content](#viewing-a-message-in-the-browser) and [copies its text as Markdown](#copying-a-message). In an open message, it also [lists only those of the same sender or mailing list](#searching).
 - `Ctrl+Q` quits to the shell.
 - `Enter`/`Right` opens the selected message; `Esc`/`Left` closes the viewer.
 - `d`, `Delete`, or `Backspace` schedule the message for deletion.
@@ -641,7 +641,7 @@ shows everything as it is.
   `d`, `y`, `!`, `m`, `l` and `$` work as in the list: scheduling an action opens the next message.
 - `n` / `p` in an open message go to the next/previous message of its thread, also if the list does not show threads or, in a search, that message.
 - `Ctrl+N` / `Ctrl+P` go to the next/previous thread, in the list and in an open message.
-- `*` narrows the list to what has something in common with the selected or open message, see [Searching](#searching): `* f` to the same sender, and `* l` to the same mailing list.
+- `/` [searches](#searching) the list. `Ctrl+F` in the search field adds the sender of the selected message to the query, and `Ctrl+L` its mailing list.
 - `Ctrl+Y` archives the whole [thread](#threads), `Ctrl+D` deletes it, and `Ctrl+U` takes that back or marks it as read or unread.
 - `t` shows threads or messages as they arrived, `:` folds the selected [thread](#threads), and `;` unfolds it.
 - `h` in an open message shows all of its headers.

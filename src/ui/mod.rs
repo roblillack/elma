@@ -776,7 +776,7 @@ fn render_search_panel(
         SearchScope::Folder => "search on the server",
         SearchScope::Everywhere => "search all folders",
     };
-    let help = format!(" (<Enter> to {enter}, <Tab> to {tab}, <Esc> to cancel)");
+    let help = format!(" (<Enter> {enter}, <Tab> {tab}, <Esc> cancel, <^F>/<^L> same sender/list)");
 
     let spans = vec![
         Span::raw(label),
