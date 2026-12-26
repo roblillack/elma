@@ -223,9 +223,8 @@ fn main() -> Result<()> {
     // Resolved before the working directory moves, below.
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let output = root.join("demo.gif");
-    let screenshots = root.join("screenshots");
     if std::env::args().nth(1).as_deref() == Some("themes") {
-        return themes::record(&root.join("themes"), &screenshots.join("themes"));
+        return themes::record(&root.join("themes"), &root.join("docs/themes"));
     }
 
     // The demo writes a file to disk and reads another one back, and both
@@ -244,7 +243,7 @@ fn main() -> Result<()> {
     // the app, below.
     unsafe { std::env::set_var("XDG_DOWNLOAD_DIR", "Downloads") };
 
-    let mut demo = Demo::start(screenshots);
+    let mut demo = Demo::start(root.join("screenshots"));
     demo.expect("Invoice 2026-0342 for February");
     demo.pause(pace::READ);
 

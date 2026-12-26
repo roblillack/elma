@@ -1,4 +1,4 @@
-//! The pictures in `screenshots/themes/`: the message list, a message, and a
+//! The pictures in `docs/themes/`: the message list, a message, and a
 //! reply, in each of the themes in `themes/`.
 
 use std::path::Path;
