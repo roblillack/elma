@@ -432,8 +432,8 @@ the first one it finds:
 On Windows, that is `%APPDATA%\elma\themes`, and `%PROGRAMDATA%\elma\themes` for all
 users.
 
-A theme may have colors for dark and for light terminals. Which ones are used depends on
-the background of the terminal, as above. To always use the light ones:
+The themes that come with Elma have colors for both dark and light terminals. Which ones
+are used depends on the background of the terminal, as above. To always use the light ones:
 
 ```toml
 theme = "gruvbox"

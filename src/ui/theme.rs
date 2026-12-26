@@ -1193,6 +1193,30 @@ mod tests {
         }
     }
 
+    /// The themes that come with Elma set all there is, for both backgrounds.
+    #[test]
+    fn every_theme_is_complete() {
+        let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/themes");
+        let mut themes = 0;
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|extension| extension != "toml") {
+                continue;
+            }
+            themes += 1;
+            let theme: Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+            let colors = theme["colors"].as_table().unwrap();
+            DEFAULT_COLORS.with(colors).unwrap();
+            for setting in every_setting() {
+                let mut names = setting.split('.');
+                let first = colors.get(names.next().unwrap());
+                let value = names.fold(first, |value, name| value?.get(name));
+                assert!(value.is_some(), "{} has no {setting}", path.display());
+            }
+        }
+        assert!(themes > 0);
+    }
+
     #[test]
     fn what_is_not_configured_keeps_its_default() {
         assert_eq!(configured("").unwrap(), DEFAULT_COLORS);

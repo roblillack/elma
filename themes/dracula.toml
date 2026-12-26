@@ -5,7 +5,8 @@
 #
 # It is made for terminals that use the same theme:
 #
-#   dark:   #f8f8f2 on #282a36
+#   dark:   #f8f8f2 on #282a36 (Dracula)
+#   light:  #1f1f1f on #fffbeb (Alucard)
 
 [colors.dark]
 bar_fg = "#d5d6e0"
@@ -64,3 +65,61 @@ muted = "#9aa5ce"
 field_bg = "#44475a"
 selection_fg = "#282a36"
 selection_bg = "#ff79c6"
+
+[colors.light]
+bar_fg = "#4a4633"
+bar_bg = "#dedccf"
+selection_fg = "#fffbeb"
+selection_bg = "#a3144d"
+unread = "#7a6512"
+archived = "#036a96"
+spam = "#644ac9"
+label_fg = "#1f1f1f"
+label_bg = "#cfcfde"
+special_label_fg = "#fffbeb"
+special_label_bg = "#036a96"
+alert_fg = "#fffbeb"
+alert_bg = "#b83122"
+header_fg = "#1f1f1f"
+header_bg = "#ece9df"
+header_name = "#036a96"
+details = "#036a96"
+muted = "#6c664b"
+signature = "#6c664b"
+quotes = ["#644ac9", "#a34d14", "#a3144d"]
+added = "#14710a"
+removed = "#b83122"
+hunk = "#036a96"
+link = "#036a96"
+code = "#644ac9"
+code_bg = "#ece9df"
+
+[colors.light.focused]
+bg = "#ece9df"
+fg = "#1f1f1f"
+border = "#a3144d"
+title = "#a3144d"
+label = "#036a96"
+key = "#b83122"
+warning = "#7a6512"
+accepted = "#14710a"
+tentative = "#7a6512"
+muted = "#6c664b"
+field_bg = "#dedccf"
+selection_fg = "#fffbeb"
+selection_bg = "#a3144d"
+
+[colors.light.covered]
+bg = "#f5f2e3"
+fg = "#1f1f1f"
+border = "#bcbab3"
+title = "#a3144d"
+label = "#036a96"
+key = "#b83122"
+warning = "#7a6512"
+accepted = "#14710a"
+tentative = "#7a6512"
+muted = "#6c664b"
+field_bg = "#dedccf"
+selection_fg = "#fffbeb"
+selection_bg = "#a3144d"

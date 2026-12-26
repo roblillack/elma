@@ -38,13 +38,15 @@ const fn light(file: &'static str, fg: &'static str, bg: &'static str) -> Varian
     Variant { file, kind, fg, bg }
 }
 
-const VARIANTS: [Variant; 10] = [
+const VARIANTS: [Variant; 12] = [
     dark("catppuccin", "#cdd6f4", "#1e1e2e"),
     light("catppuccin", "#4c4f69", "#eff1f5"),
     dark("dracula", "#f8f8f2", "#282a36"),
+    light("dracula", "#1f1f1f", "#fffbeb"),
     dark("gruvbox", "#ebdbb2", "#282828"),
     light("gruvbox", "#3c3836", "#fbf1c7"),
     dark("nord", "#e5e9f0", "#2e3440"),
+    light("nord", "#2e3440", "#eceff4"),
     dark("solarized", "#93a1a1", "#002b36"),
     light("solarized", "#586e75", "#fdf6e3"),
     dark("tokyo-night", "#c0caf5", "#1a1b26"),
