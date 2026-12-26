@@ -287,6 +287,7 @@ fn render_line(line: &str, kind: Kind, theme: Theme, signature: Style) -> Line<'
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::ThemeKind;
     use ratatui::style::Color;
 
     /// The lines with a letter in front that says what they are.
@@ -464,7 +465,7 @@ t|Thanks!",
 
     #[test]
     fn a_line_has_the_colors_of_its_quotes_and_its_content() {
-        let theme = Theme::Dark;
+        let theme = Theme::from(ThemeKind::Dark);
         let signature = Style::new().fg(Color::Gray);
         let lines = render(
             "a\tb\n> >b\n> @@ -1 +1 @@\n> -\ta\n> +b\n>\n> -- \n> c",

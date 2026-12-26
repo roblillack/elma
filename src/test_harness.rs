@@ -109,8 +109,8 @@ impl TerminalTheme {
     /// as focused depends on what is behind them.
     pub(crate) fn ui_theme(self) -> ui::Theme {
         match self {
-            Self::Dark => ui::Theme::Dark,
-            Self::Light => ui::Theme::Light,
+            Self::Dark => ui::ThemeKind::Dark.into(),
+            Self::Light => ui::ThemeKind::Light.into(),
         }
     }
 
@@ -210,7 +210,7 @@ impl TestApp {
     /// Render one frame.  Every method that feeds the app an event redraws
     /// afterwards, the way the main loop does.
     pub(crate) fn draw(&mut self) {
-        self.draw_in(ui::Theme::Dark);
+        self.draw_in(ui::ThemeKind::Dark.into());
     }
 
     /// Resize the terminal and render a frame in the new size.

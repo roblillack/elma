@@ -48,6 +48,7 @@ use crate::compose_body::Signature;
 use crate::mouse::{Click, Clicks};
 use crate::terminal::{Screen, ThemePreference};
 use crate::threads::{ThreadOrder, ThreadSettings};
+use crate::ui::theme::Colors;
 use crate::welcome::Choice;
 use anyhow::{Context, Result, anyhow};
 use crossterm::event::{self, Event, MouseButton, MouseEventKind};
@@ -121,6 +122,16 @@ fn main() -> Result<()> {
     )
     .with_context(|| format!("invalid theme in {config_file}"))?;
 
+    let colors = match config.as_ref().and_then(|config| config.colors.as_ref()) {
+        Some(settings) => {
+            let colors = Colors::from_config(settings)
+                .with_context(|| format!("invalid colors in {config_file}"))?;
+            // They are drawn with until Elma quits.
+            Box::leak(Box::new(colors))
+        }
+        None => &ui::theme::DEFAULT_COLORS,
+    };
+
     // Like `--login`, before the alternate screen is entered.
     if !demo_mode && let Some(config) = &config {
         sign_in_where_missing(config);
@@ -184,7 +195,7 @@ fn main() -> Result<()> {
         None => {
             if !demo_mode {
                 let (mut terminal, theme) =
-                    terminal::init(theme, mouse).context("failed to set up terminal")?;
+                    terminal::init(theme, colors, mouse).context("failed to set up terminal")?;
                 let config_path = config_file.to_string();
                 if welcome(&mut terminal, theme, &config_path)? == Choice::Quit {
                     drop(terminal);
@@ -232,7 +243,7 @@ fn main() -> Result<()> {
     }
     let screen = match screen {
         Some(screen) => screen,
-        None => terminal::init(theme, mouse).context("failed to set up terminal")?,
+        None => terminal::init(theme, colors, mouse).context("failed to set up terminal")?,
     };
     run(&mut app, screen).context("failed while running application loop")
 }
@@ -1381,6 +1392,8 @@ struct Config {
     /// `dark`, `light`, `mono` for no colour at all, or `auto` to ask the
     /// terminal -- which is the default.
     theme: Option<String>,
+    /// What to draw with instead of the default colors: see [`Colors`].
+    colors: Option<toml::Table>,
     /// Whether to take clicks and the wheel, which keeps the terminal from
     /// selecting text with them.  Yes, unless told otherwise.
     mouse: Option<bool>,
@@ -1604,6 +1617,16 @@ mod tests {
         assert_eq!(config.editor_format, Some(EditorFormat::Html));
         let error = parse_config("editor_format = \"rtf\"").unwrap_err();
         assert!(error.to_string().starts_with("line 1"), "{error}");
+    }
+
+    #[test]
+    fn colors_can_be_configured() {
+        let settings = |source| parse_config(source).unwrap().colors;
+        assert_eq!(settings("theme = \"dark\""), None);
+
+        let source = "[colors.dark]\nunread = \"208\"\n\n[colors.dark.focused]\nbg = \"black\"";
+        let colors = Colors::from_config(&settings(source).unwrap()).unwrap();
+        assert_ne!(colors, ui::theme::DEFAULT_COLORS);
     }
 
     #[test]

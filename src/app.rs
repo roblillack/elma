@@ -12594,7 +12594,7 @@ mod tests {
 
         let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
         terminal
-            .draw(|frame| crate::ui::render(frame, app, crate::ui::Theme::Dark))
+            .draw(|frame| crate::ui::render(frame, app, crate::ui::ThemeKind::Dark.into()))
             .expect("draw");
 
         let buffer = terminal.backend().buffer().clone();
