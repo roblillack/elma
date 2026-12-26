@@ -90,6 +90,14 @@ const FONT_SIZE: usize = 16;
 pub(crate) enum TerminalTheme {
     Dark,
     Light,
+    /// One with other colours, and a client that is configured to match it.
+    /// Only the pictures of the themes are taken with it.
+    #[allow(dead_code)]
+    Custom {
+        fg: &'static str,
+        bg: &'static str,
+        theme: ui::Theme,
+    },
 }
 
 impl TerminalTheme {
@@ -101,6 +109,7 @@ impl TerminalTheme {
         match self {
             Self::Dark => "dark",
             Self::Light => "light",
+            Self::Custom { .. } => "custom",
         }
     }
 
@@ -109,8 +118,9 @@ impl TerminalTheme {
     /// as focused depends on what is behind them.
     pub(crate) fn ui_theme(self) -> ui::Theme {
         match self {
-            Self::Dark => ui::Theme::Dark,
-            Self::Light => ui::Theme::Light,
+            Self::Dark => ui::ThemeKind::Dark.into(),
+            Self::Light => ui::ThemeKind::Light.into(),
+            Self::Custom { theme, .. } => theme,
         }
     }
 
@@ -120,6 +130,7 @@ impl TerminalTheme {
         match self {
             Self::Dark => "#d3d7cf",
             Self::Light => "#2e3436",
+            Self::Custom { fg, .. } => fg,
         }
     }
 
@@ -130,6 +141,7 @@ impl TerminalTheme {
         match self {
             Self::Dark => "#2e3436",
             Self::Light => "#eeeeec",
+            Self::Custom { bg, .. } => bg,
         }
     }
 }
@@ -210,7 +222,7 @@ impl TestApp {
     /// Render one frame.  Every method that feeds the app an event redraws
     /// afterwards, the way the main loop does.
     pub(crate) fn draw(&mut self) {
-        self.draw_in(ui::Theme::Dark);
+        self.draw_in(ui::ThemeKind::Dark.into());
     }
 
     /// Resize the terminal and render a frame in the new size.

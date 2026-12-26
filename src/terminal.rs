@@ -10,8 +10,8 @@
 //! answers that one, which is what makes it safe to stop reading.
 //!
 //! Two fallbacks stand behind the query, and the configuration stands in front
-//! of it: `theme = "dark"` or `"light"` in the configuration skips the handshake
-//! entirely.  So does anything that asks for no colour at all -- `--no-color`,
+//! of it: `background = "dark"` or `"light"` in the configuration, or the same as
+//! the `theme`, skips the handshake entirely.  So does anything that asks for no colour at all -- `--no-color`,
 //! `NO_COLOR`, `theme = "mono"` -- since what the background is does not matter
 //! to a client that is not going to paint anything over it.
 
@@ -24,7 +24,7 @@ use std::sync::{
 use std::time::{Duration, Instant};
 use std::{panic, thread};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use crossterm::{
     cursor::Show,
     event::{DisableBracketedPaste, EnableBracketedPaste},
@@ -32,9 +32,10 @@ use crossterm::{
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
 use ratatui::{Terminal, prelude::CrosstermBackend};
+use serde::Deserialize;
 
 use crate::mouse::{CaptureMouse, ReleaseMouse};
-use crate::ui::Theme;
+use crate::ui::{Theme, ThemeKind, theme::Colors};
 
 /// How long the terminal has to answer the background query.  Long enough for
 /// a round trip over a slow ssh link, short enough not to read as a hang.
@@ -48,7 +49,7 @@ const FENCE_GRACE: Duration = Duration::from_millis(20);
 /// both the more common and the more forgiving of the two: the light popup
 /// surface a dark theme puts on top still reads on a light terminal, while the
 /// black one a light theme uses does not read on a dark one.
-const FALLBACK: Theme = Theme::Dark;
+const FALLBACK: ThemeKind = ThemeKind::Dark;
 
 /// What the configuration asks for, which may be "work it out".
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -56,23 +57,31 @@ pub enum ThemePreference {
     /// Ask the terminal, and fall back if it will not say.
     #[default]
     Auto,
-    Fixed(Theme),
+    Fixed(ThemeKind),
+}
+
+/// What the configuration says about the background of the terminal.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Background {
+    /// Nothing, so ask the terminal.
+    #[default]
+    Auto,
+    Dark,
+    Light,
 }
 
 impl ThemePreference {
     /// Read a `theme = ...` value from the configuration file.
     ///
-    /// Anything else is an error rather than a silent fallback: a typo in the
-    /// key would otherwise show up only as the wrong colours.
-    pub fn parse(value: &str) -> Result<Self> {
+    /// Anything else is the name of a theme, see [`crate::theme_files`].
+    pub fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
-            "auto" | "" => Ok(Self::Auto),
-            "dark" => Ok(Self::Fixed(Theme::Dark)),
-            "light" => Ok(Self::Fixed(Theme::Light)),
-            "mono" | "monochrome" => Ok(Self::Fixed(Theme::Mono)),
-            other => Err(anyhow::anyhow!(
-                "theme: expected \"dark\", \"light\", \"mono\" or \"auto\", found \"{other}\""
-            )),
+            "auto" | "" => Some(Self::Auto),
+            "dark" => Some(Self::Fixed(ThemeKind::Dark)),
+            "light" => Some(Self::Fixed(ThemeKind::Light)),
+            "mono" | "monochrome" => Some(Self::Fixed(ThemeKind::Mono)),
+            _ => None,
         }
     }
 
@@ -86,23 +95,30 @@ impl ThemePreference {
     /// only ask for a dark theme's layout to be drawn with its palette
     /// stripped, which is the one combination that reads worse than either.
     ///
-    /// A misspelt theme is still reported rather than swallowed, so that
-    /// running with `NO_COLOR` set does not quietly hide a typo that will
-    /// surface on some other machine.
+    /// A theme that is picked by its name has colours for either background, so
+    /// which ones to use is up to `background`, and otherwise to the terminal.
     pub fn resolve(
         no_colour_flag: bool,
         configured: Option<&str>,
+        background: Option<Background>,
         no_colour_env: bool,
     ) -> Result<Self> {
-        let preference = match configured {
-            Some(value) => Self::parse(value)?,
-            None => Self::default(),
+        let theme = configured.and_then(Self::parse).unwrap_or_default();
+        let background = match background.unwrap_or_default() {
+            Background::Auto => Self::Auto,
+            Background::Dark => Self::Fixed(ThemeKind::Dark),
+            Background::Light => Self::Fixed(ThemeKind::Light),
+        };
+        let preference = match (theme, background) {
+            (Self::Auto, _) => background,
+            (Self::Fixed(ThemeKind::Mono), _) | (_, Self::Auto) => theme,
+            _ if theme == background => theme,
+            _ => bail!("\"theme\" and \"background\" contradict each other"),
         };
 
         if no_colour_flag || no_colour_env {
-            return Ok(Self::Fixed(Theme::Mono));
+            return Ok(Self::Fixed(ThemeKind::Mono));
         }
-
         Ok(preference)
     }
 }
@@ -126,12 +142,16 @@ pub fn no_colour_in_env() -> bool {
 ///
 /// The terminal is back to normal once the [`Screen`] is gone, however that
 /// comes about, and before a panic is reported.
-pub fn init(preference: ThemePreference, mouse: bool) -> Result<(Screen, Theme)> {
+pub fn init(
+    preference: ThemePreference,
+    colors: &'static Colors,
+    mouse: bool,
+) -> Result<(Screen, Theme)> {
     install_panic_hook();
     let modes = Modes::enter()?;
 
-    let theme = match preference {
-        ThemePreference::Fixed(theme) => theme,
+    let kind = match preference {
+        ThemePreference::Fixed(kind) => kind,
         ThemePreference::Auto => detect_theme(),
     };
 
@@ -148,7 +168,7 @@ pub fn init(preference: ThemePreference, mouse: bool) -> Result<(Screen, Theme)>
             terminal,
             _modes: modes,
         },
-        theme,
+        Theme::new(kind, colors),
     ))
 }
 
@@ -249,29 +269,18 @@ fn install_panic_hook() {
 /// give up and assume a dark one.
 ///
 /// Only called with raw mode already on.
-fn detect_theme() -> Theme {
+fn detect_theme() -> ThemeKind {
     if io::stdin().is_terminal()
         && io::stdout().is_terminal()
         && let Some(background) = query_background(QUERY_TIMEOUT)
     {
-        return theme_for(background);
+        return ThemeKind::for_rgb(background);
     }
 
     std::env::var("COLORFGBG")
         .ok()
         .and_then(|value| theme_from_colorfgbg(&value))
         .unwrap_or(FALLBACK)
-}
-
-/// Whether a background colour is light enough to be a light theme, by
-/// perceived brightness (ITU-R BT.709).
-fn theme_for((r, g, b): (u8, u8, u8)) -> Theme {
-    let luminance = 0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32;
-    if luminance >= 128.0 {
-        Theme::Light
-    } else {
-        Theme::Dark
-    }
 }
 
 /// Ask the terminal for its background colour and wait for the answer.
@@ -392,13 +401,9 @@ fn ends_device_attributes(reply: &[u8]) -> bool {
 ///
 /// Only the 16 base colours are understood.  A terminal that reports something
 /// else is left to the fallback rather than guessed at.
-fn theme_from_colorfgbg(value: &str) -> Option<Theme> {
+fn theme_from_colorfgbg(value: &str) -> Option<ThemeKind> {
     let background: u8 = value.rsplit(';').next()?.trim().parse().ok()?;
-    match background {
-        0..=6 | 8 => Some(Theme::Dark),
-        7 | 9..=15 => Some(Theme::Light),
-        _ => None,
-    }
+    (background < 16).then(|| ThemeKind::for_index(background))
 }
 
 #[cfg(test)]
@@ -418,11 +423,11 @@ mod tests {
     fn a_configured_theme_is_taken_literally() {
         assert_eq!(
             ThemePreference::parse("dark").unwrap(),
-            ThemePreference::Fixed(Theme::Dark)
+            ThemePreference::Fixed(ThemeKind::Dark)
         );
         assert_eq!(
             ThemePreference::parse(" Light ").unwrap(),
-            ThemePreference::Fixed(Theme::Light)
+            ThemePreference::Fixed(ThemeKind::Light)
         );
         assert_eq!(
             ThemePreference::parse("auto").unwrap(),
@@ -430,12 +435,41 @@ mod tests {
         );
     }
 
-    /// A misspelt theme is worth an error: silently drawing in the other one
-    /// looks like a bug in the client rather than a typo in the file.
     #[test]
-    fn an_unknown_theme_is_rejected() {
-        let error = ThemePreference::parse("solarized").expect_err("unknown theme");
-        assert!(error.to_string().contains("solarized"), "{error}");
+    fn the_background_can_be_configured() {
+        let resolve =
+            |theme, background| ThemePreference::resolve(false, theme, Some(background), false);
+        let (dark, light) = (Background::Dark, Background::Light);
+        for theme in [None, Some("auto"), Some("solarized")] {
+            for (background, expected) in [
+                (Background::Auto, ThemePreference::Auto),
+                (dark, ThemePreference::Fixed(ThemeKind::Dark)),
+                (light, ThemePreference::Fixed(ThemeKind::Light)),
+            ] {
+                assert_eq!(resolve(theme, background).unwrap(), expected, "{theme:?}");
+            }
+        }
+
+        // It makes no difference without color, or if the theme says the same.
+        let mono = ThemePreference::Fixed(ThemeKind::Mono);
+        assert_eq!(resolve(Some("mono"), light).unwrap(), mono);
+        let expected = ThemePreference::Fixed(ThemeKind::Light);
+        assert_eq!(resolve(Some("light"), light).unwrap(), expected);
+        assert_eq!(resolve(Some("light"), Background::Auto).unwrap(), expected);
+
+        assert!(resolve(Some("light"), dark).is_err());
+        assert!(resolve(Some("dark"), light).is_err());
+        // That is reported even if the colors are not used this time.
+        assert!(ThemePreference::resolve(true, Some("dark"), Some(light), true).is_err());
+    }
+
+    #[test]
+    fn anything_else_is_the_name_of_a_theme() {
+        assert_eq!(ThemePreference::parse("solarized"), None);
+        assert_eq!(
+            ThemePreference::resolve(false, Some("solarized"), None, false).unwrap(),
+            ThemePreference::Auto
+        );
     }
 
     /// Either way of saying "no colour" says it, whatever else is configured:
@@ -445,14 +479,20 @@ mod tests {
     fn asking_for_no_colour_is_asking_for_the_monochrome_theme() {
         assert_eq!(
             ThemePreference::parse("mono").unwrap(),
-            ThemePreference::Fixed(Theme::Mono)
+            ThemePreference::Fixed(ThemeKind::Mono)
         );
 
-        for configured in [None, Some("dark"), Some("light"), Some("auto")] {
+        for configured in [
+            None,
+            Some("dark"),
+            Some("light"),
+            Some("auto"),
+            Some("nord"),
+        ] {
             for (flag, env) in [(true, false), (false, true), (true, true)] {
                 assert_eq!(
-                    ThemePreference::resolve(flag, configured, env).unwrap(),
-                    ThemePreference::Fixed(Theme::Mono),
+                    ThemePreference::resolve(flag, configured, None, env).unwrap(),
+                    ThemePreference::Fixed(ThemeKind::Mono),
                     "{configured:?} with --no-color={flag} and NO_COLOR={env}"
                 );
             }
@@ -464,24 +504,13 @@ mod tests {
     #[test]
     fn the_configured_theme_decides_when_colour_is_allowed() {
         assert_eq!(
-            ThemePreference::resolve(false, Some("light"), false).unwrap(),
-            ThemePreference::Fixed(Theme::Light)
+            ThemePreference::resolve(false, Some("light"), None, false).unwrap(),
+            ThemePreference::Fixed(ThemeKind::Light)
         );
         assert_eq!(
-            ThemePreference::resolve(false, None, false).unwrap(),
+            ThemePreference::resolve(false, None, None, false).unwrap(),
             ThemePreference::Auto
         );
-    }
-
-    /// A typo is worth reporting however the run was started: hiding it under
-    /// `NO_COLOR` would leave it to surface on some other machine.
-    #[test]
-    fn a_misspelt_theme_survives_resolution() {
-        for (flag, env) in [(false, false), (false, true), (true, true)] {
-            let error =
-                ThemePreference::resolve(flag, Some("greyscale"), env).expect_err("unknown theme");
-            assert!(error.to_string().contains("greyscale"), "{error}");
-        }
     }
 
     #[test]
@@ -524,11 +553,11 @@ mod tests {
     #[test]
     fn brightness_decides_which_theme_a_background_is() {
         // Tango's two: #2e3436 and #eeeeec.
-        assert_eq!(theme_for((46, 52, 54)), Theme::Dark);
-        assert_eq!(theme_for((238, 238, 236)), Theme::Light);
+        assert_eq!(ThemeKind::for_rgb((46, 52, 54)), ThemeKind::Dark);
+        assert_eq!(ThemeKind::for_rgb((238, 238, 236)), ThemeKind::Light);
         // Green weighs the most, blue the least: a saturated blue is still dark.
-        assert_eq!(theme_for((0, 0, 255)), Theme::Dark);
-        assert_eq!(theme_for((0, 200, 0)), Theme::Light);
+        assert_eq!(ThemeKind::for_rgb((0, 0, 255)), ThemeKind::Dark);
+        assert_eq!(ThemeKind::for_rgb((0, 200, 0)), ThemeKind::Light);
     }
 
     #[test]
@@ -542,11 +571,11 @@ mod tests {
 
     #[test]
     fn colorfgbg_says_which_background_it_has() {
-        assert_eq!(theme_from_colorfgbg("15;0"), Some(Theme::Dark));
-        assert_eq!(theme_from_colorfgbg("0;15"), Some(Theme::Light));
+        assert_eq!(theme_from_colorfgbg("15;0"), Some(ThemeKind::Dark));
+        assert_eq!(theme_from_colorfgbg("0;15"), Some(ThemeKind::Light));
         // konsole writes three fields, the background last.
-        assert_eq!(theme_from_colorfgbg("15;default;0"), Some(Theme::Dark));
-        assert_eq!(theme_from_colorfgbg("0;default;7"), Some(Theme::Light));
+        assert_eq!(theme_from_colorfgbg("15;default;0"), Some(ThemeKind::Dark));
+        assert_eq!(theme_from_colorfgbg("0;default;7"), Some(ThemeKind::Light));
         // Nothing usable: the caller falls back rather than guessing.
         assert_eq!(theme_from_colorfgbg("15;default"), None);
         assert_eq!(theme_from_colorfgbg("12;250"), None);

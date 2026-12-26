@@ -308,6 +308,7 @@ Elma follows the [XDG Base Directory Specification][xdg], on macOS as well:
 | What | Where | On Windows |
 | --- | --- | --- |
 | Configuration | `$XDG_CONFIG_HOME/elma/config.toml` | `%APPDATA%\elma` |
+| [Themes](#themes) | `$XDG_CONFIG_HOME/elma/themes` | `%APPDATA%\elma\themes` |
 | People you have written to | `$XDG_STATE_HOME/elma/recipients.toml` | `%LOCALAPPDATA%\elma` |
 | Commands you have piped messages to | `$XDG_STATE_HOME/elma/commands` | `%LOCALAPPDATA%\elma` |
 | Tokens of JMAP accounts | `$XDG_STATE_HOME/elma/oauth.toml` | `%LOCALAPPDATA%\elma` |
@@ -397,9 +398,117 @@ answer fall back to the `COLORFGBG` environment variable, and then to assuming a
 dark background. Say so in the configuration to skip the question:
 
 ```toml
-# "dark", "light", "mono", or "auto" to ask the terminal. Default: auto.
-theme = "light"
+# "dark", "light", or "auto" to ask the terminal. Default: auto.
+background = "light"
 ```
+
+`theme = "dark"` and `theme = "light"` do the same. `theme` can also be `"mono"`, see
+[below](#without-colour), or the name of a theme.
+
+#### Themes
+
+There are ready-made themes in [`themes/`](themes/README.md), with screenshots of each:
+Catppuccin, Dracula, Gruvbox, Nord, Solarized, and Tokyo Night. Try one with the demo
+mailbox:
+
+```bash
+cargo run -- --demo --config themes/gruvbox.toml
+```
+
+To use a theme, put its name in the configuration:
+
+```toml
+theme = "gruvbox"
+```
+
+Elma looks for a file with that name, here `gruvbox.toml`, in these folders, and takes
+the first one it finds:
+
+1. your own themes, in `~/.config/elma/themes/`,
+2. those for all users, in `elma/themes/` within each folder of `$XDG_DATA_DIRS`, which
+   are `/usr/local/share` and `/usr/share` if it is not set,
+3. those that came with Elma, in `share/elma/themes/` next to the `bin` folder it is in.
+
+On Windows, that is `%APPDATA%\elma\themes`, and `%PROGRAMDATA%\elma\themes` for all
+users.
+
+A theme may have colors for dark and for light terminals. Which ones are used depends on
+the background of the terminal, as above. To always use the light ones:
+
+```toml
+theme = "gruvbox"
+background = "light"
+```
+
+#### Your own colors
+
+Every color can be changed, separately for dark and for light terminals, in the
+configuration or in a theme of your own. The configuration comes before the theme, and
+what is in neither keeps its default:
+
+```toml
+[colors.dark]
+unread = "light-yellow"
+selection_fg = "black"
+selection_bg = "#fabd2f"
+quotes = ["#83a598", "#d3869b"]
+
+# The popup that has the keys.
+[colors.dark.focused]
+bg = "#3c3836"
+fg = "#ebdbb2"
+border = "#a89984"
+title = "#83a598"
+label = "#8ec07c"
+key = "#fb4934"
+warning = "#fabd2f"
+muted = "#a89984"
+field_bg = "#504945"
+selection_fg = "#282828"
+selection_bg = "#8ec07c"
+```
+
+A color is one of the 16 of the terminal, like `red`, `light-red`, `gray` or
+`dark-gray`, a number up to `"255"` from its extended palette, `"#rrggbb"` on
+terminals that support it, or `reset` for the terminal's own text or background
+color. Always put it in quotes.
+
+These go in `[colors.dark]` and `[colors.light]`:
+
+| Setting | What it colors |
+| --- | --- |
+| `bar_fg`, `bar_bg` | The bars at the top and the bottom, and the selected message while a popup has the keys |
+| `selection_fg`, `selection_bg` | The selected message; reverse video if neither is set |
+| `unread`, `archived`, `spam` | Messages in the list; `archived` is for moved ones as well |
+| `label_fg`, `label_bg` | Your own labels |
+| `special_label_fg`, `special_label_bg` | Labels like `[Inbox]`, and the entry of the top bar whose key was just pressed |
+| `alert_fg`, `alert_bg` | Problems with a signature or an encrypted message, and changes being saved |
+| `header_fg`, `header_bg` | The headers of an open message |
+| `muted` | The help next to the search prompt |
+| `signature` | Signatures; dimmed on dark terminals if not set |
+| `quotes` | A list with one color per level of quotes, starting over after the last one |
+| `added`, `removed`, `hunk` | Lines of a patch; `hunk` is for the `@@` lines |
+| `link`, `code`, `code_bg` | Links and code in formatted messages |
+
+Popups have a palette of their own: `[colors.dark.focused]` for the one that has
+the keys, and `[colors.dark.covered]` for those behind it, the search popup, the map
+of a thread, and invitations. The same goes for `light`:
+
+| Setting | What it colors |
+| --- | --- |
+| `bg`, `fg`, `border` | The popup itself |
+| `title` | Its name |
+| `label` | The names of fields |
+| `key` | Keys to press, errors, and declined invitations |
+| `warning` | Warnings, and the text being edited |
+| `accepted`, `tentative` | The answer to an invitation |
+| `muted` | Placeholders and help |
+| `field_bg` | The field being edited |
+| `selection_fg`, `selection_bg` | The selected entry or button |
+
+The text of a message being composed is shown in a popup, so its quotes, patches,
+links and code are those of `[colors.light]` if the popup has a light background, and
+those of `[colors.dark]` if it has a dark one.
 
 #### Without colour
 
@@ -976,3 +1085,10 @@ Because it is the real client throughout — real event handling, real rendering
 real backend threads — the recording cannot drift away from what Elma does; a
 changed view simply shows up in the next take. Set `ELMA_DEMO_FRAMES=<dir>` to
 also dump every frame as a PNG while working on the script.
+
+The pictures of the [themes](themes/README.md) are taken the same way, and end up in
+`screenshots/themes/`. A new theme has to be added to `examples/demo/themes.rs` for that:
+
+```bash
+cargo run --release --example demo --features recorder -- themes
+```

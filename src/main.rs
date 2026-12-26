@@ -26,6 +26,7 @@ mod signatures;
 mod terminal;
 #[cfg(test)]
 mod test_harness;
+mod theme_files;
 mod threads;
 mod ui;
 mod unsubscribe;
@@ -46,8 +47,9 @@ use crate::backend::{
 use crate::cache::{Cache, ContentLimit};
 use crate::compose_body::Signature;
 use crate::mouse::{Click, Clicks};
-use crate::terminal::{Screen, ThemePreference};
+use crate::terminal::{Background, Screen, ThemePreference};
 use crate::threads::{ThreadOrder, ThreadSettings};
+use crate::ui::theme::{Colors, DEFAULT_COLORS};
 use crate::welcome::Choice;
 use anyhow::{Context, Result, anyhow};
 use crossterm::event::{self, Event, MouseButton, MouseEventKind};
@@ -117,9 +119,20 @@ fn main() -> Result<()> {
     let theme = ThemePreference::resolve(
         no_colour,
         config.as_ref().and_then(|config| config.theme.as_deref()),
+        config.as_ref().and_then(|config| config.background),
         terminal::no_colour_in_env(),
     )
     .with_context(|| format!("invalid theme in {config_file}"))?;
+
+    let colors = match &config {
+        Some(config) => {
+            let colors = colors_from_config(config, &paths::theme_dirs())
+                .with_context(|| format!("invalid colors in {config_file}"))?;
+            // They are drawn with until Elma quits.
+            Box::leak(Box::new(colors))
+        }
+        None => &DEFAULT_COLORS,
+    };
 
     // Like `--login`, before the alternate screen is entered.
     if !demo_mode && let Some(config) = &config {
@@ -184,7 +197,7 @@ fn main() -> Result<()> {
         None => {
             if !demo_mode {
                 let (mut terminal, theme) =
-                    terminal::init(theme, mouse).context("failed to set up terminal")?;
+                    terminal::init(theme, colors, mouse).context("failed to set up terminal")?;
                 let config_path = config_file.to_string();
                 if welcome(&mut terminal, theme, &config_path)? == Choice::Quit {
                     drop(terminal);
@@ -232,7 +245,7 @@ fn main() -> Result<()> {
     }
     let screen = match screen {
         Some(screen) => screen,
-        None => terminal::init(theme, mouse).context("failed to set up terminal")?,
+        None => terminal::init(theme, colors, mouse).context("failed to set up terminal")?,
     };
     run(&mut app, screen).context("failed while running application loop")
 }
@@ -540,6 +553,24 @@ impl std::fmt::Display for ConfigFile {
             Some(path) => path.display().fmt(f),
             None => f.write_str(paths::CONFIG_FILE),
         }
+    }
+}
+
+/// What to draw with: the default colors, below those of the theme that is picked by
+/// its name, which is in one of the `folders`, below those of the configuration itself.
+fn colors_from_config(config: &Config, folders: &[PathBuf]) -> Result<Colors> {
+    let mut colors = DEFAULT_COLORS.clone();
+    if let Some(name) = &config.theme
+        && ThemePreference::parse(name).is_none()
+    {
+        let theme = theme_files::load(name.trim(), folders).context("in \"theme\"")?;
+        colors = colors
+            .with(&theme.colors)
+            .with_context(|| format!("invalid theme {}", theme.path.display()))?;
+    }
+    match &config.colors {
+        Some(settings) => colors.with(settings),
+        None => Ok(colors),
     }
 }
 
@@ -1379,8 +1410,14 @@ enum CachedContent {
 #[serde(deny_unknown_fields)]
 struct Config {
     /// `dark`, `light`, `mono` for no colour at all, or `auto` to ask the
-    /// terminal -- which is the default.
+    /// terminal -- which is the default.  Anything else is the name of a theme: see
+    /// [`theme_files`].
     theme: Option<String>,
+    /// Which of its colors a theme is drawn in: `dark`, `light`, or `auto` to ask
+    /// the terminal, which is the default.
+    background: Option<Background>,
+    /// What to draw with instead of the default colors: see [`Colors`].
+    colors: Option<toml::Table>,
     /// Whether to take clicks and the wheel, which keeps the terminal from
     /// selecting text with them.  Yes, unless told otherwise.
     mouse: Option<bool>,
@@ -1604,6 +1641,117 @@ mod tests {
         assert_eq!(config.editor_format, Some(EditorFormat::Html));
         let error = parse_config("editor_format = \"rtf\"").unwrap_err();
         assert!(error.to_string().starts_with("line 1"), "{error}");
+    }
+
+    #[test]
+    fn colors_can_be_configured() {
+        let settings = |source| parse_config(source).unwrap().colors;
+        assert_eq!(settings("theme = \"dark\""), None);
+
+        let source = "[colors.dark]\nunread = \"208\"\n\n[colors.dark.focused]\nbg = \"black\"";
+        let colors = DEFAULT_COLORS.with(&settings(source).unwrap()).unwrap();
+        assert_ne!(colors, DEFAULT_COLORS);
+    }
+
+    #[test]
+    fn the_background_is_dark_light_or_auto() {
+        let background = |source| parse_config(source).map(|config| config.background);
+        assert_eq!(background("").unwrap(), None);
+        for (source, expected) in [
+            ("background = \"dark\"", Background::Dark),
+            ("background = \"light\"", Background::Light),
+            ("background = \"auto\"", Background::Auto),
+        ] {
+            assert_eq!(background(source).unwrap(), Some(expected));
+        }
+        let error = background("background = \"black\"").unwrap_err();
+        assert!(error.to_string().contains("black"), "{error}");
+    }
+
+    #[test]
+    fn a_theme_can_be_picked_by_its_name() {
+        let folder = tempfile::tempdir().unwrap();
+        let theme = "[colors.dark]\nunread = \"red\"\nspam = \"blue\"";
+        fs::write(folder.path().join("mine.toml"), theme).unwrap();
+        fs::write(
+            folder.path().join("broken.toml"),
+            "[colors.dark]\nspam = \"blu\"",
+        )
+        .unwrap();
+        let folders = [folder.path().to_path_buf()];
+        let colors = |source| colors_from_config(&parse_config(source).unwrap(), &folders);
+        let expected = |source: &str| DEFAULT_COLORS.with(&source.parse().unwrap()).unwrap();
+
+        for source in ["", "theme = \"light\"", "theme = \"mono\""] {
+            assert_eq!(colors(source).unwrap(), DEFAULT_COLORS);
+        }
+        assert_eq!(
+            colors("theme = \"mine\"").unwrap(),
+            expected("dark = { unread = \"red\", spam = \"blue\" }")
+        );
+        // The configuration has the last word.
+        assert_eq!(
+            colors("theme = \"mine\"\n[colors.dark]\nspam = \"green\"").unwrap(),
+            expected("dark = { unread = \"red\", spam = \"green\" }")
+        );
+
+        for (source, part) in [
+            ("theme = \"yours\"", "yours.toml"),
+            ("theme = \"broken\"", "broken.toml"),
+        ] {
+            let error = format!("{:#}", colors(source).unwrap_err());
+            assert!(error.contains(part), "{error}");
+        }
+    }
+
+    /// Every file in `themes/` works as a theme and as a configuration, and sets all
+    /// there is, so that none of the default colors end up in between.
+    #[test]
+    fn the_themes_are_complete() {
+        fn settings_in(table: &toml::Table) -> Vec<String> {
+            let mut names: Vec<_> = table.keys().cloned().collect();
+            for (name, value) in table {
+                if let Some(table) = value.as_table() {
+                    names.extend(settings_in(table).iter().map(|key| format!("{name}.{key}")));
+                }
+            }
+            names.sort();
+            names
+        }
+
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("themes");
+        let folders = [folder.clone()];
+        let mut expected = settings_in(&toml::Table::try_from(&DEFAULT_COLORS).unwrap());
+        expected.retain_mut(|name| match name.strip_prefix("light.") {
+            Some(rest) => {
+                *name = rest.to_string();
+                true
+            }
+            None => false,
+        });
+        expected.extend(["selection_bg".to_string(), "selection_fg".to_string()]);
+        expected.sort();
+
+        let mut themes = 0;
+        for entry in fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|extension| extension != "toml") {
+                continue;
+            }
+            let config = parse_config(&fs::read_to_string(&path).unwrap()).unwrap();
+            let settings = config.colors.unwrap();
+            DEFAULT_COLORS
+                .with(&settings)
+                .unwrap_or_else(|err| panic!("{path:?}: {err:#}"));
+            let name = path.file_stem().unwrap().to_str().unwrap();
+            assert_eq!(theme_files::load(name, &folders).unwrap().colors, settings);
+            for (kind, scheme) in &settings {
+                let set = settings_in(scheme.as_table().unwrap());
+                assert_eq!(set, expected, "{path:?}, {kind}");
+            }
+            themes += 1;
+        }
+        assert!(themes > 0);
     }
 
     #[test]

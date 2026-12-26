@@ -1,0 +1,121 @@
+# Solarized, https://ethanschoonover.com/solarized/
+#
+# Try it with `elma --demo --config themes/solarized.toml`. To keep it, copy it to
+# `~/.config/elma/themes/`, and put `theme = "solarized"` in your configuration.
+#
+# It is made for terminals that use the same theme:
+#
+#   dark:   #93a1a1 on #002b36
+#   light:  #586e75 on #fdf6e3
+
+[colors.dark]
+bar_fg = "#93a1a1"
+bar_bg = "#073642"
+selection_fg = "#002b36"
+selection_bg = "#268bd2"
+unread = "#c79a1a"
+archived = "#35b5ab"
+spam = "#e06ba3"
+label_fg = "#93a1a1"
+label_bg = "#073642"
+special_label_fg = "#002b36"
+special_label_bg = "#4ba3df"
+alert_fg = "#002b36"
+alert_bg = "#ec6a66"
+header_fg = "#93a1a1"
+header_bg = "#00242d"
+muted = "#839496"
+signature = "#839496"
+quotes = ["#4ba3df", "#e0703f", "#e06ba3"]
+added = "#94a820"
+removed = "#ec6a66"
+hunk = "#35b5ab"
+link = "#4ba3df"
+code = "#e06ba3"
+code_bg = "#073642"
+
+[colors.dark.focused]
+bg = "#073642"
+fg = "#93a1a1"
+border = "#268bd2"
+title = "#268bd2"
+label = "#4ba3df"
+key = "#ec6a66"
+warning = "#c79a1a"
+accepted = "#94a820"
+tentative = "#c79a1a"
+muted = "#839496"
+field_bg = "#0f4552"
+selection_fg = "#002b36"
+selection_bg = "#268bd2"
+
+[colors.dark.covered]
+bg = "#00242d"
+fg = "#93a1a1"
+border = "#586e75"
+title = "#268bd2"
+label = "#4ba3df"
+key = "#ec6a66"
+warning = "#c79a1a"
+accepted = "#94a820"
+tentative = "#c79a1a"
+muted = "#839496"
+field_bg = "#0f4552"
+selection_fg = "#002b36"
+selection_bg = "#268bd2"
+
+[colors.light]
+bar_fg = "#4c6068"
+bar_bg = "#ddd6c1"
+selection_fg = "#fdf6e3"
+selection_bg = "#1a6ea9"
+unread = "#866400"
+archived = "#17756e"
+spam = "#b8286d"
+label_fg = "#586e75"
+label_bg = "#eee8d5"
+special_label_fg = "#fdf6e3"
+special_label_bg = "#1a6ea9"
+alert_fg = "#fdf6e3"
+alert_bg = "#c4211f"
+header_fg = "#586e75"
+header_bg = "#eee8d5"
+muted = "#5f747b"
+signature = "#5f747b"
+quotes = ["#1a6ea9", "#b53f0f", "#b8286d"]
+added = "#5f6e00"
+removed = "#c4211f"
+hunk = "#17756e"
+link = "#1a6ea9"
+code = "#b8286d"
+code_bg = "#eee8d5"
+
+[colors.light.focused]
+bg = "#eee8d5"
+fg = "#586e75"
+border = "#1a6ea9"
+title = "#1a6ea9"
+label = "#1a6ea9"
+key = "#c4211f"
+warning = "#866400"
+accepted = "#5f6e00"
+tentative = "#866400"
+muted = "#5f747b"
+field_bg = "#ddd6c1"
+selection_fg = "#fdf6e3"
+selection_bg = "#1a6ea9"
+
+[colors.light.covered]
+bg = "#f6efdc"
+fg = "#586e75"
+border = "#93a1a1"
+title = "#1a6ea9"
+label = "#1a6ea9"
+key = "#c4211f"
+warning = "#866400"
+accepted = "#5f6e00"
+tentative = "#866400"
+muted = "#5f747b"
+field_bg = "#ddd6c1"
+selection_fg = "#fdf6e3"
+selection_bg = "#1a6ea9"

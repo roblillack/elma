@@ -1,0 +1,64 @@
+# Nord, https://www.nordtheme.com
+#
+# Try it with `elma --demo --config themes/nord.toml`. To keep it, copy it to
+# `~/.config/elma/themes/`, and put `theme = "nord"` in your configuration.
+#
+# It is made for terminals that use the same theme:
+#
+#   dark:   #e5e9f0 on #2e3440
+
+[colors.dark]
+bar_fg = "#d8dee9"
+bar_bg = "#434c5e"
+selection_fg = "#2e3440"
+selection_bg = "#88c0d0"
+unread = "#ebcb8b"
+archived = "#8fbcbb"
+spam = "#c3a3be"
+label_fg = "#e5e9f0"
+label_bg = "#434c5e"
+special_label_fg = "#2e3440"
+special_label_bg = "#81a1c1"
+alert_fg = "#2e3440"
+alert_bg = "#e08a92"
+header_fg = "#e5e9f0"
+header_bg = "#3b4252"
+muted = "#a3adc2"
+signature = "#a3adc2"
+quotes = ["#81a1c1", "#dd9b85", "#c3a3be"]
+added = "#a3be8c"
+removed = "#e08a92"
+hunk = "#8fbcbb"
+link = "#81a1c1"
+code = "#c3a3be"
+code_bg = "#3b4252"
+
+[colors.dark.focused]
+bg = "#3b4252"
+fg = "#e5e9f0"
+border = "#88c0d0"
+title = "#88c0d0"
+label = "#81a1c1"
+key = "#e08a92"
+warning = "#ebcb8b"
+accepted = "#a3be8c"
+tentative = "#ebcb8b"
+muted = "#a3adc2"
+field_bg = "#434c5e"
+selection_fg = "#2e3440"
+selection_bg = "#88c0d0"
+
+[colors.dark.covered]
+bg = "#292e39"
+fg = "#e5e9f0"
+border = "#4c566a"
+title = "#88c0d0"
+label = "#81a1c1"
+key = "#e08a92"
+warning = "#ebcb8b"
+accepted = "#a3be8c"
+tentative = "#ebcb8b"
+muted = "#a3adc2"
+field_bg = "#434c5e"
+selection_fg = "#2e3440"
+selection_bg = "#88c0d0"
