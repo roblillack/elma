@@ -79,11 +79,11 @@ impl Unsubscribe {
         let host = |url: &Url| url.host_str().unwrap_or_default().to_string();
         match self {
             Self::OneClick(url) => {
-                format!("Unsubscribe with a request to {}? (y/n)", host(url))
+                format!("Unsubscribe with a request to {}?", host(url))
             }
-            Self::Mail { to, .. } => format!("Unsubscribe with an email to {to}? (y/n)"),
+            Self::Mail { to, .. } => format!("Unsubscribe with an email to {to}?"),
             Self::Web(url) => {
-                format!("Open the page to unsubscribe at {}? (y/n)", host(url))
+                format!("Open the page to unsubscribe at {}?", host(url))
             }
         }
     }

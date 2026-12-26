@@ -870,9 +870,31 @@ enum Confirmation {
     LoadRemoteContent(MessageId),
 }
 
+impl Confirmation {
+    /// What going ahead and backing out are called.
+    fn answers(&self) -> (&'static str, &'static str) {
+        match self {
+            Self::DiscardCompose => ("Discard", "Keep writing"),
+            Self::Quit => ("Quit", "Stay"),
+            Self::OpenAttachment(_) => ("Open", "Don't open"),
+            Self::Unsubscribe(Unsubscribe::Web(_)) => ("Open the page", "Cancel"),
+            Self::Unsubscribe(_) => ("Unsubscribe", "Stay subscribed"),
+            Self::LoadRemoteContent(_) => ("Load", "Don't load"),
+        }
+    }
+}
+
 struct PendingConfirmation {
     kind: Confirmation,
     question: String,
+}
+
+/// Something the user has to decide before anything else.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Question {
+    pub(crate) text: String,
+    /// The keys that answer it, and what each of them does.
+    pub(crate) answers: Vec<(KeyCode, &'static str)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3653,16 +3675,24 @@ impl App {
 
     /// Entry point for the mouse.
     pub fn handle_mouse(&mut self, event: MouseEvent) -> Result<()> {
-        // A question is answered with a key, not by a click that was meant for
-        // something else, and a message on its way stays as it is.
-        if self.passphrase.is_some()
-            || self.confirmation.is_some()
-            || self.pending_navigation.is_some()
-            || (self.compose.is_some() && self.outgoing.is_some())
-        {
+        if self.passphrase.is_some() {
             return Ok(());
         }
         let click = self.clicks.at((event.column, event.row).into());
+        // A question is only answered by its menu, not by a click that was
+        // meant for something else, and a message on its way stays as it is.
+        let is_asking = self.confirmation.is_some() || self.pending_navigation.is_some();
+        if is_asking {
+            if event.kind == MouseEventKind::Down(MouseButton::Left)
+                && let Some(Click::Answer(key)) = click
+            {
+                return self.handle_key(key.into());
+            }
+            return Ok(());
+        }
+        if self.compose.is_some() && self.outgoing.is_some() {
+            return Ok(());
+        }
         match (event.kind, click) {
             (MouseEventKind::ScrollUp, _) => self.scroll_wheel(-WHEEL_STEP),
             (MouseEventKind::ScrollDown, _) => self.scroll_wheel(WHEEL_STEP),
@@ -3689,7 +3719,8 @@ impl App {
             Click::Dismiss => {
                 return self.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
             }
-            Click::Nothing | Click::MessageText => {}
+            // Answers only count while there is a question.
+            Click::Nothing | Click::MessageText | Click::Answer(_) => {}
             Click::InThread(id) => self.open_thread_message(id),
             Click::Message(index) => {
                 self.leave_search_field()?;
@@ -4448,12 +4479,7 @@ impl App {
                 }
                 Ok(true)
             }
-            _ => {
-                self.mailbox
-                    .status_line
-                    .get_or_insert_with(|| "Press y/n or Esc.".to_string());
-                Ok(true)
-            }
+            _ => Ok(true),
         }
     }
 
@@ -4475,11 +4501,9 @@ impl App {
             return self.execute_navigation(target);
         }
 
-        let count = self.scheduled_actions.len();
         self.pending_navigation = Some(PendingNavigation { target });
-        self.mailbox.status_line = Some(format!(
-            "{count} scheduled actions. Apply now? (y/n, Esc cancels)"
-        ));
+        // It may still say which keys the menu before this one takes.
+        self.mailbox.status_line = None;
         Ok(())
     }
 
@@ -7057,7 +7081,7 @@ impl App {
                         let name = shortened(&file_name_of(&written.path), 35);
                         self.confirmation = Some(PendingConfirmation {
                             kind: Confirmation::OpenAttachment(written.path),
-                            question: format!("'{name}' is a program. Open it anyway? (y/n)"),
+                            question: format!("'{name}' is a program. Open it anyway?"),
                         });
                     }
                     AttachmentUse::Open => self.open_written_attachment(&written.path),
@@ -8185,9 +8209,9 @@ impl App {
             return;
         }
         let question = if compose.is_editing_draft() {
-            "Discard your changes to this draft? (y/n)"
+            "Discard your changes to this draft?"
         } else {
-            "Discard this message? (y/n)"
+            "Discard this message?"
         };
         self.confirmation = Some(PendingConfirmation {
             kind: Confirmation::DiscardCompose,
@@ -8219,24 +8243,24 @@ impl App {
                 OutgoingKind::Send => "The message is still being sent",
                 OutgoingKind::Draft => "The draft is still being saved",
             };
-            return Some(format!("{what}. Quit anyway? (y/n)"));
+            return Some(format!("{what}. Quit anyway?"));
         }
         if self
             .compose
             .as_ref()
             .is_some_and(|compose| compose.has_content())
         {
-            return Some("Quit and discard the message you are writing? (y/n)".to_string());
+            return Some("Quit and discard the message you are writing?".to_string());
         }
         if self.unsubscribing.is_some() {
-            return Some("You are still being unsubscribed. Quit anyway? (y/n)".to_string());
+            return Some("You are still being unsubscribed. Quit anyway?".to_string());
         }
         if self
             .accounts
             .iter()
             .any(|account| !account.commit_batches.is_empty() || account.label_creation.is_some())
         {
-            return Some("Changes are still being applied. Quit anyway? (y/n)".to_string());
+            return Some("Changes are still being applied. Quit anyway?".to_string());
         }
         let scheduled: usize = self
             .accounts
@@ -8245,20 +8269,32 @@ impl App {
             .sum();
         if scheduled > 0 {
             return Some(format!(
-                "Quit without applying {scheduled} scheduled action(s)? (y/n)"
+                "Quit without applying {scheduled} scheduled action(s)?"
             ));
         }
         None
     }
 
-    /// The question waiting for a yes or no, if there is one.
-    ///
-    /// Shown in place of whatever status the current view would otherwise
-    /// carry, since the next key answers it.
-    pub(crate) fn confirmation_prompt(&self) -> Option<&str> {
-        self.confirmation
-            .as_ref()
-            .map(|pending| pending.question.as_str())
+    /// The question that takes the next key, if there is one.
+    pub(crate) fn question(&self) -> Option<Question> {
+        if let Some(pending) = &self.confirmation {
+            let (yes, no) = pending.kind.answers();
+            return Some(Question {
+                text: pending.question.clone(),
+                answers: vec![(KeyCode::Char('y'), yes), (KeyCode::Char('n'), no)],
+            });
+        }
+        self.pending_navigation.map(|_| Question {
+            text: format!(
+                "{} scheduled action(s). Apply now?",
+                self.scheduled_actions.len()
+            ),
+            answers: vec![
+                (KeyCode::Char('y'), "Apply"),
+                (KeyCode::Char('n'), "Discard"),
+                (KeyCode::Esc, "Cancel"),
+            ],
+        })
     }
 
     /// Ask whether to leave the mailing list the open message came over.
@@ -8551,8 +8587,7 @@ impl App {
         if let Some(message) = self.message_at_hand() {
             self.confirmation = Some(PendingConfirmation {
                 kind: Confirmation::LoadRemoteContent(message.id),
-                question: "Load remote content? The sender may see that you read this. (y/n)"
-                    .to_string(),
+                question: "Load remote content? The sender may see that you read this.".to_string(),
             });
         }
     }
@@ -14882,8 +14917,8 @@ mod tests {
             press(&mut app, KeyCode::Char('o'));
             wait_for_attachment(&mut app);
             assert!(
-                app.confirmation_prompt()
-                    .is_some_and(|question| question.contains("is a program")),
+                app.question()
+                    .is_some_and(|question| question.text.contains("is a program")),
                 "{name}"
             );
             press(&mut app, KeyCode::Enter);
@@ -14934,8 +14969,8 @@ mod tests {
             app_reading_list_mail(backend.clone(), "<mailto:leave@example.com?subject=out>");
         press(&mut app, KeyCode::Char('U'));
         assert_eq!(
-            app.confirmation_prompt(),
-            Some("Unsubscribe with an email to leave@example.com? (y/n)")
+            app.question().map(|question| question.text).as_deref(),
+            Some("Unsubscribe with an email to leave@example.com?")
         );
         press(&mut app, KeyCode::Char('n'));
         assert!(app.unsubscribing.is_none());
@@ -14986,8 +15021,8 @@ mod tests {
         }));
         press(&mut app, KeyCode::Char('U'));
         assert_eq!(
-            app.confirmation_prompt(),
-            Some("Open the page to unsubscribe at example.com? (y/n)")
+            app.question().map(|question| question.text).as_deref(),
+            Some("Open the page to unsubscribe at example.com?")
         );
         press(&mut app, KeyCode::Char('y'));
         assert_eq!(*opened.borrow(), ["https://example.com/leave?id=1"]);
@@ -14997,7 +15032,7 @@ mod tests {
     fn a_message_from_no_list_cannot_be_unsubscribed_from() {
         let mut app = app_reading_list_mail(Arc::new(NoopBackend), "NO");
         press(&mut app, KeyCode::Char('U'));
-        assert!(app.confirmation_prompt().is_none());
+        assert!(app.question().is_none());
     }
 
     /// The whole point of the flag: listed for saving, ignored by the marker.
@@ -15515,7 +15550,7 @@ mod tests {
         // The list goes away first, and compose only then.
         press(&mut app, KeyCode::Esc);
         assert!(suggested(&app).is_empty());
-        assert!(app.confirmation_prompt().is_none());
+        assert!(app.question().is_none());
 
         // Without a choice made, Tab goes to the next field.
         press(&mut app, KeyCode::Char('d'));
@@ -16093,13 +16128,13 @@ mod tests {
         press(&mut app, KeyCode::Esc);
         assert!(app.compose.is_some(), "one key must not lose the message");
         assert_eq!(
-            app.confirmation_prompt(),
-            Some("Discard this message? (y/n)")
+            app.question().map(|question| question.text).as_deref(),
+            Some("Discard this message?")
         );
 
         press(&mut app, KeyCode::Char('n'));
         assert!(app.compose.is_some());
-        assert_eq!(app.confirmation_prompt(), None);
+        assert_eq!(app.question(), None);
 
         press(&mut app, KeyCode::Esc);
         press(&mut app, KeyCode::Char('y'));
@@ -16114,7 +16149,7 @@ mod tests {
         press(&mut app, KeyCode::Esc);
 
         assert!(app.compose.is_none());
-        assert_eq!(app.confirmation_prompt(), None);
+        assert_eq!(app.question(), None);
     }
 
     #[test]
@@ -16133,8 +16168,8 @@ mod tests {
         ctrl_q(&mut app);
         assert!(!app.should_quit());
         assert_eq!(
-            app.confirmation_prompt(),
-            Some("The message is still being sent. Quit anyway? (y/n)")
+            app.question().map(|question| question.text).as_deref(),
+            Some("The message is still being sent. Quit anyway?")
         );
 
         press(&mut app, KeyCode::Char('y'));
@@ -16149,8 +16184,8 @@ mod tests {
         ctrl_q(&mut app);
         assert!(!app.should_quit());
         assert_eq!(
-            app.confirmation_prompt(),
-            Some("Quit without applying 1 scheduled action(s)? (y/n)")
+            app.question().map(|question| question.text).as_deref(),
+            Some("Quit without applying 1 scheduled action(s)?")
         );
 
         // Anything but `y` backs out, and is not taken as a command as well.
