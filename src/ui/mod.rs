@@ -9,7 +9,7 @@ use crate::action_menu::{ActionItem, ActionMenu};
 use crate::app::{
     ActiveView, App, AttachmentUse, ComposeButton, ComposeField, ComposeFocus, ComposeState,
     FolderListState, FolderPicker, FolderPurpose, LoadPhase, LoadingState, MessageLayout,
-    MessageViewState, PipeState, ProgressMode, SaveAttachmentDialog, SaveAttachmentFocus,
+    MessageViewState, PipeState, ProgressMode, Question, SaveAttachmentDialog, SaveAttachmentFocus,
     SearchScope, SearchSource, SecurityToggle, ShortcutMenu, byte_index_for, expand_tabs,
 };
 use crate::calendar::{Answer, Invitation};
@@ -105,15 +105,26 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App, theme: Theme) {
     // drawn over steps back.
     let clicks = app.clicks().clone();
     clicks.clear();
-    let menu_open = app.shortcut_menu().is_some() || app.help_screen().is_some();
+    let question = app.question();
+    let menu_open =
+        app.shortcut_menu().is_some() || app.help_screen().is_some() || question.is_some();
+    // For popups that a question may come up over.
+    let surface = if question.is_some() {
+        theme.covered()
+    } else {
+        theme.focused()
+    };
 
     if app.compose_state().is_some() {
         render_inbox(frame, app, theme);
         render_compose(frame, app, theme, menu_open);
         if let Some(menu) = app.shortcut_menu() {
-            render_shortcut_menu(frame, menu, theme.focused(), &clicks);
+            render_shortcut_menu(frame, menu, surface, &clicks);
         }
-        render_help(frame, app, theme.focused());
+        render_help(frame, app, surface);
+        if let Some(question) = &question {
+            render_question(frame, question, theme.focused(), &clicks);
+        }
         render_passphrase_prompt(frame, app, theme);
         return;
     }
@@ -125,32 +136,27 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App, theme: Theme) {
     }
 
     if let Some(menu) = app.shortcut_menu() {
-        render_shortcut_menu(frame, menu, theme.focused(), &clicks);
+        render_shortcut_menu(frame, menu, surface, &clicks);
     }
 
     if let Some(menu) = app.action_menu() {
-        render_action_menu(frame, menu, theme.focused(), &clicks);
+        render_action_menu(frame, menu, surface, &clicks);
     }
 
     if let Some(picker) = app.folder_picker()
         && let Some((x, y)) =
-            render_folder_picker(frame, picker, app.picker_labels(), theme.focused(), &clicks)
+            render_folder_picker(frame, picker, app.picker_labels(), surface, &clicks)
+        && question.is_none()
     {
         frame.set_cursor_position((x, y));
     }
 
     if let Some(dialog) = app.save_attachment_dialog() {
         let attachments = app.save_attachment_attachments();
-        let question = app.confirmation_prompt();
-        let cursor = render_save_attachment_dialog(
-            frame,
-            dialog,
-            attachments,
-            question,
-            theme.focused(),
-            &clicks,
-        );
-        if let Some((x, y)) = cursor {
+        let cursor = render_save_attachment_dialog(frame, dialog, attachments, surface, &clicks);
+        if let Some((x, y)) = cursor
+            && question.is_none()
+        {
             frame.set_cursor_position((x, y));
         }
     }
@@ -164,17 +170,22 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App, theme: Theme) {
             note: prompt.note(),
         };
         let area = frame.area();
-        if let Some(cursor) = render_text_prompt(frame, area, &prompt, theme.focused(), &clicks) {
+        if let Some(cursor) = render_text_prompt(frame, area, &prompt, surface, &clicks)
+            && question.is_none()
+        {
             frame.set_cursor_position(cursor);
         }
     }
 
     if let Some(picker) = app.link_picker() {
-        render_link_picker(frame, picker, theme.focused(), &clicks);
+        render_link_picker(frame, picker, surface, &clicks);
     }
 
-    render_piped_message(frame, app, theme.focused());
-    render_help(frame, app, theme.focused());
+    render_piped_message(frame, app, surface);
+    render_help(frame, app, surface);
+    if let Some(question) = &question {
+        render_question(frame, question, theme.focused(), &clicks);
+    }
     render_passphrase_prompt(frame, app, theme);
 }
 
@@ -605,12 +616,8 @@ fn render_inbox(frame: &mut Frame<'_>, app: &mut App, theme: Theme) {
     }
 
     let mut info_text = app.inbox_info_bar();
-    // A question outranks everything: the next key answers it.  After that, a
-    // load in flight outranks the last status: it is what the user is waiting for.
-    if let Some(question) = app.confirmation_prompt() {
-        info_text.push_str(" — ");
-        info_text.push_str(question);
-    } else if let Some((label, elapsed)) = app.pending_message_load() {
+    // A load in flight outranks the last status: it is what the user is waiting for.
+    if let Some((label, elapsed)) = app.pending_message_load() {
         info_text.push_str(" — ");
         info_text.push_str(&progress_text(label, elapsed));
     } else if let Some(status) = app.inbox_status_line()
@@ -626,7 +633,9 @@ fn render_inbox(frame: &mut Frame<'_>, app: &mut App, theme: Theme) {
 
     if search_focused {
         let cursor_pos = render_search_panel(frame, layout[3], app, theme);
-        if let Some((x, y)) = cursor_pos {
+        if let Some((x, y)) = cursor_pos
+            && app.question().is_none()
+        {
             frame.set_cursor_position((x, y));
         }
     }
@@ -1016,12 +1025,8 @@ fn render_compose(frame: &mut Frame<'_>, app: &mut App, theme: Theme, covered_by
     let busy = pending_outgoing.is_some();
 
     // The frame lists the keys, so the line under the buttons is left with what
-    // no key can tell the user -- or the question the next key answers, which
-    // has to be readable even while a send is in flight.
-    let question = app.confirmation_prompt().map(|text| text.to_string());
-    let asking = question.is_some();
-    let status_text = question
-        .or(pending_outgoing)
+    // no key can tell the user.
+    let status_text = pending_outgoing
         .or_else(|| app.compose_status_line().map(|text| text.to_string()))
         .or_else(|| app.compose_format_note())
         .unwrap_or_else(|| "Drop a file on the terminal to attach it.".to_string());
@@ -1107,7 +1112,7 @@ fn render_compose(frame: &mut Frame<'_>, app: &mut App, theme: Theme, covered_by
     }
 
     let status = Paragraph::new(status_lines.into_iter().map(Line::from).collect::<Vec<_>>())
-        .style(if busy || asking {
+        .style(if busy {
             surface.style().patch(surface.warning_style())
         } else {
             surface.style()
@@ -1115,12 +1120,18 @@ fn render_compose(frame: &mut Frame<'_>, app: &mut App, theme: Theme, covered_by
         .alignment(Alignment::Center);
     frame.render_widget(status, layout[4]);
 
+    // Quitting asks its question over these as well.
+    let prompt_surface = if covered_by_menu {
+        theme.covered()
+    } else {
+        theme.focused()
+    };
     if let Some(prompt) = app
         .compose_state()
         .and_then(|state| state.attachment_prompt().map(|(v, c)| (v.to_string(), c)))
     {
         let prompt_cursor =
-            render_attachment_prompt(frame, modal_area, &prompt, theme.focused(), &clicks);
+            render_attachment_prompt(frame, modal_area, &prompt, prompt_surface, &clicks);
         if let Some(pos) = prompt_cursor {
             cursor_pos = Some(pos);
         }
@@ -1131,14 +1142,14 @@ fn render_compose(frame: &mut Frame<'_>, app: &mut App, theme: Theme, covered_by
         .and_then(|state| state.large_attachment_question())
     {
         let sizes = (size, projected);
-        let surface = theme.focused();
+        let surface = prompt_surface;
         render_large_attachment_prompt(frame, modal_area, &name, sizes, surface, &clicks);
         // The question owns the view until it is answered; nothing underneath
         // it takes typing, so nothing underneath it shows a caret.
         cursor_pos = None;
     }
 
-    if busy {
+    if busy || app.question().is_some() {
         cursor_pos = None;
     }
 
@@ -1734,14 +1745,9 @@ fn render_message(frame: &mut Frame<'_>, app: &mut App, theme: Theme) {
         Some(app.clicks()),
     );
 
-    // Asked in the attachment dialog itself, if that is open.
-    let question = app
-        .confirmation_prompt()
-        .filter(|_| app.save_attachment_dialog().is_none());
-    let info_text = match (question, app.pending_message_load()) {
-        (Some(question), _) => question.to_string(),
-        (None, Some((label, elapsed))) => progress_text(label, elapsed),
-        (None, None) => match app.pending_unsubscribe() {
+    let info_text = match app.pending_message_load() {
+        Some((label, elapsed)) => progress_text(label, elapsed),
+        None => match app.pending_unsubscribe() {
             Some(elapsed) => progress_text("Unsubscribing", elapsed),
             None => view.info_line.clone().unwrap_or_default(),
         },
@@ -2370,6 +2376,62 @@ fn render_shortcut_menu(
     frame.render_widget(paragraph, area);
 }
 
+/// Ask `question` in a menu of its answers, in the corner where the other menus
+/// that take a single key open.
+fn render_question(frame: &mut Frame<'_>, question: &Question, surface: Surface, clicks: &Clicks) {
+    const MAX_TEXT_WIDTH: u16 = 60;
+    // The frame, and a blank on either side.
+    const FRAME_WIDTH: u16 = 4;
+
+    let screen = frame.area();
+    let answers = &question.answers;
+    let keys: Vec<String> = answers.iter().map(|(key, _)| key.to_string()).collect();
+    let key_width = keys.iter().map(|key| key.width()).max().unwrap_or(0);
+
+    let text_width = MAX_TEXT_WIDTH.min(screen.width.saturating_sub(FRAME_WIDTH));
+    // The answers and the bar at the bottom stay in sight, whatever is asked.
+    let text_rows = usize::from(screen.height).saturating_sub(answers.len() + 3);
+    let strong = surface.warning_style().add_modifier(Modifier::BOLD);
+    let mut lines: Vec<Line> = wrap_words(&question.text, text_width.into(), text_rows)
+        .into_iter()
+        .map(|text| Line::styled(text, strong))
+        .collect();
+    let first_answer = lines.len();
+    lines.extend(keys.iter().zip(answers).map(|(key, (_, label))| {
+        Line::from(vec![
+            Span::styled(format!("{key:<key_width$}"), surface.hot_style()),
+            Span::raw(format!("  {label}")),
+        ])
+    }));
+
+    let content_width = lines.iter().map(Line::width).max().unwrap_or(0) as u16;
+    let width = (content_width + FRAME_WIDTH).min(screen.width);
+    let height = (lines.len() as u16 + 2).min(screen.height);
+    let area = Rect::new(
+        screen.x,
+        screen.bottom().saturating_sub(height + 1).max(screen.y),
+        width,
+        height,
+    );
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .style(surface.style())
+        .border_style(surface.warning_style())
+        .border_type(surface.border_type())
+        .padding(Padding::horizontal(1));
+    clicks.add(screen, Click::Nothing);
+    let rows = block.inner(area).rows().skip(first_answer);
+    for ((key, _), row) in answers.iter().zip(rows) {
+        clicks.add(row, Click::Answer(*key));
+    }
+
+    frame.render_widget(Clear, area);
+    frame.render_widget(
+        Paragraph::new(lines).style(surface.style()).block(block),
+        area,
+    );
+}
+
 /// Most folders the picker shows at once; past this the list scrolls.
 const FOLDER_PICKER_ROWS: usize = 12;
 
@@ -2392,12 +2454,7 @@ fn render_action_menu(frame: &mut Frame<'_>, menu: &ActionMenu, surface: Surface
     if width < 10 || height < 3 {
         return;
     }
-    let area = Rect::new(
-        screen.x + (screen.width - width) / 2,
-        screen.y + (screen.height - height) / 2,
-        width,
-        height,
-    );
+    let area = Rect::new(screen.x, screen.bottom() - height - 1, width, height);
     let block = Block::default()
         .borders(Borders::ALL)
         .style(surface.style())
@@ -2729,7 +2786,6 @@ fn render_save_attachment_dialog(
     frame: &mut Frame<'_>,
     dialog: &SaveAttachmentDialog,
     attachments: &[MessageAttachment],
-    question: Option<&str>,
     surface: Surface,
     clicks: &Clicks,
 ) -> Option<(u16, u16)> {
@@ -2894,12 +2950,7 @@ fn render_save_attachment_dialog(
         }
     }
 
-    let status_line = if let Some(question) = question {
-        Line::from(Span::styled(
-            question.to_string(),
-            surface.warning_style().add_modifier(Modifier::BOLD),
-        ))
-    } else if let Some((purpose, filename, elapsed)) = dialog.active_operation() {
+    let status_line = if let Some((purpose, filename, elapsed)) = dialog.active_operation() {
         let doing = match purpose {
             AttachmentUse::Save => "Saving",
             AttachmentUse::Open => "Opening",

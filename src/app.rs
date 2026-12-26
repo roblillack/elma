@@ -801,6 +801,8 @@ pub struct App {
     /// A yes/no question the next key answers, asked before something the
     /// user wrote or asked for would be thrown away.
     confirmation: Option<PendingConfirmation>,
+    /// Oldest first.  They wait until no typing is interrupted.
+    failures: Vec<Failure>,
     /// A worker waiting for the passphrase to an OpenPGP key.
     passphrase: Option<PassphrasePrompt>,
     /// Where those workers' questions arrive.
@@ -870,9 +872,51 @@ enum Confirmation {
     LoadRemoteContent(MessageId),
 }
 
+impl Confirmation {
+    /// What going ahead and backing out are called.
+    fn answers(&self) -> (&'static str, &'static str) {
+        match self {
+            Self::DiscardCompose => ("Discard", "Keep writing"),
+            Self::Quit => ("Quit", "Stay"),
+            Self::OpenAttachment(_) => ("Open", "Don't open"),
+            Self::Unsubscribe(Unsubscribe::Web(_)) => ("Open the page", "Cancel"),
+            Self::Unsubscribe(_) => ("Unsubscribe", "Stay subscribed"),
+            Self::LoadRemoteContent(_) => ("Load", "Don't load"),
+        }
+    }
+}
+
 struct PendingConfirmation {
     kind: Confirmation,
     question: String,
+}
+
+/// Something that went wrong in the background, for the user to know about.
+#[derive(Debug)]
+struct Failure {
+    kind: FailureKind,
+    text: String,
+}
+
+#[derive(Debug)]
+enum FailureKind {
+    /// The message is still open for another try.
+    Outgoing(OutgoingKind),
+    /// The actions on `messages` are scheduled again.
+    Scheduled {
+        account: usize,
+        messages: HashSet<MessageId>,
+    },
+    /// The list that the actions were for is gone, and they are with it.
+    Dropped { account: usize },
+}
+
+/// Something the user has to decide before anything else.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Question {
+    pub(crate) text: String,
+    /// The keys that answer it, and what each of them does.
+    pub(crate) answers: Vec<(KeyCode, &'static str)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3363,6 +3407,7 @@ impl App {
             web_lookup: None,
             needs_full_redraw: false,
             confirmation: None,
+            failures: Vec::new(),
             passphrase: None,
             passphrase_queue: None,
             plain_text_lists: PlainTextLists::default(),
@@ -3526,6 +3571,10 @@ impl App {
             return Ok(());
         }
 
+        if let Some(index) = self.failure_at_hand() {
+            return self.handle_failure_key(index, key);
+        }
+
         if self.help.is_some() {
             self.handle_help_key(key);
             return Ok(());
@@ -3653,16 +3702,23 @@ impl App {
 
     /// Entry point for the mouse.
     pub fn handle_mouse(&mut self, event: MouseEvent) -> Result<()> {
-        // A question is answered with a key, not by a click that was meant for
-        // something else, and a message on its way stays as it is.
-        if self.passphrase.is_some()
-            || self.confirmation.is_some()
-            || self.pending_navigation.is_some()
-            || (self.compose.is_some() && self.outgoing.is_some())
-        {
+        if self.passphrase.is_some() {
             return Ok(());
         }
         let click = self.clicks.at((event.column, event.row).into());
+        // A question is only answered by its menu, not by a click that was
+        // meant for something else, and a message on its way stays as it is.
+        if self.question().is_some() {
+            if event.kind == MouseEventKind::Down(MouseButton::Left)
+                && let Some(Click::Answer(key)) = click
+            {
+                return self.handle_key(key.into());
+            }
+            return Ok(());
+        }
+        if self.compose.is_some() && self.outgoing.is_some() {
+            return Ok(());
+        }
         match (event.kind, click) {
             (MouseEventKind::ScrollUp, _) => self.scroll_wheel(-WHEEL_STEP),
             (MouseEventKind::ScrollDown, _) => self.scroll_wheel(WHEEL_STEP),
@@ -3689,7 +3745,8 @@ impl App {
             Click::Dismiss => {
                 return self.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
             }
-            Click::Nothing | Click::MessageText => {}
+            // Answers only count while there is a question.
+            Click::Nothing | Click::MessageText | Click::Answer(_) => {}
             Click::InThread(id) => self.open_thread_message(id),
             Click::Message(index) => {
                 self.leave_search_field()?;
@@ -4426,8 +4483,10 @@ impl App {
             }
             KeyCode::Char('y' | 'Y') if !is_modified_char(&key) => {
                 let queued = self.scheduled_actions.len();
-                self.commit_actions()?;
                 self.pending_navigation = None;
+                if !self.commit_scheduled(|_| true) {
+                    return Ok(true);
+                }
                 self.execute_navigation(pending.target)?;
                 if queued > 0 {
                     let outcome = self.navigation_outcome(pending.target);
@@ -4448,12 +4507,7 @@ impl App {
                 }
                 Ok(true)
             }
-            _ => {
-                self.mailbox
-                    .status_line
-                    .get_or_insert_with(|| "Press y/n or Esc.".to_string());
-                Ok(true)
-            }
+            _ => Ok(true),
         }
     }
 
@@ -4475,11 +4529,9 @@ impl App {
             return self.execute_navigation(target);
         }
 
-        let count = self.scheduled_actions.len();
         self.pending_navigation = Some(PendingNavigation { target });
-        self.mailbox.status_line = Some(format!(
-            "{count} scheduled actions. Apply now? (y/n, Esc cancels)"
-        ));
+        // It may still say which keys the menu before this one takes.
+        self.mailbox.status_line = None;
         Ok(())
     }
 
@@ -4833,6 +4885,10 @@ impl App {
         for index in 0..self.accounts.len() {
             self.with_account(index, |app| app.drain_backend_events());
         }
+
+        let mut failures = std::mem::take(&mut self.failures);
+        failures.retain(|failure| self.is_current(failure));
+        self.failures = failures;
     }
 
     /// Run `f` with the open folder as the list, in case that shows the results
@@ -5260,12 +5316,21 @@ impl App {
                 // for rows nobody can see.  On the server they are still where
                 // they were, so saying what failed is all there is to do.
                 if !batch.failed.is_empty() {
-                    self.mailbox.status_line = Some(format!(
+                    let text = format!(
                         "Failed to apply {} action(s) in {}: {}",
                         batch.failed.len(),
                         batch.listing,
                         failure_reason(&batch.failed)
-                    ));
+                    );
+                    self.mailbox.status_line = Some(text.clone());
+                    // A star or the like is not worth an interruption.
+                    if !batch.immediate {
+                        let account = self.active_account;
+                        self.failures.push(Failure {
+                            kind: FailureKind::Dropped { account },
+                            text,
+                        });
+                    }
                     // Unless it is the folder that the results of a search
                     // cover, which has to be right when it comes back.
                     self.with_folder(|app| app.undo_failed(batch));
@@ -5290,7 +5355,7 @@ impl App {
                 }
             } else {
                 // Messages were already optimistically removed in
-                // commit_actions().  Those whose action failed go back to
+                // commit_scheduled().  Those whose action failed go back to
                 // where they were, still marked with it: it stays scheduled,
                 // and the next commit tries again.
                 if batch.failed.is_empty() {
@@ -5317,11 +5382,7 @@ impl App {
                         self.select_message_at(index);
                     }
 
-                    self.mailbox.status_line = Some(format!(
-                        "Failed to apply {} action(s), still scheduled: {}",
-                        batch.failed.len(),
-                        failure_reason(&batch.failed)
-                    ));
+                    self.report_still_scheduled(failed_ids, &failure_reason(&batch.failed));
                     self.scheduled_actions
                         .extend(batch.failed.into_iter().map(|(action, _error)| action));
                 }
@@ -6490,7 +6551,9 @@ impl App {
             KeyCode::Char('!') => self.schedule_spam(),
             KeyCode::Char('m' | 'M') => self.open_move_picker(),
             KeyCode::Char('l') => self.open_label_picker(),
-            KeyCode::Char('$') => self.commit_actions()?,
+            KeyCode::Char('$') => {
+                self.commit_scheduled(|_| true);
+            }
             KeyCode::Enter => self.open_selected_entry()?,
             KeyCode::Right => self.open_selected_message()?,
             KeyCode::Char('d') | KeyCode::Char('D') => self.schedule_delete(),
@@ -6547,7 +6610,10 @@ impl App {
                 self.open_label_picker();
                 return Ok(());
             }
-            KeyCode::Char('$') => return self.commit_actions(),
+            KeyCode::Char('$') => {
+                self.commit_scheduled(|_| true);
+                return Ok(());
+            }
             _ => {}
         }
 
@@ -7057,7 +7123,7 @@ impl App {
                         let name = shortened(&file_name_of(&written.path), 35);
                         self.confirmation = Some(PendingConfirmation {
                             kind: Confirmation::OpenAttachment(written.path),
-                            question: format!("'{name}' is a program. Open it anyway? (y/n)"),
+                            question: format!("'{name}' is a program. Open it anyway?"),
                         });
                     }
                     AttachmentUse::Open => self.open_written_attachment(&written.path),
@@ -8185,9 +8251,9 @@ impl App {
             return;
         }
         let question = if compose.is_editing_draft() {
-            "Discard your changes to this draft? (y/n)"
+            "Discard your changes to this draft?"
         } else {
-            "Discard this message? (y/n)"
+            "Discard this message?"
         };
         self.confirmation = Some(PendingConfirmation {
             kind: Confirmation::DiscardCompose,
@@ -8219,24 +8285,24 @@ impl App {
                 OutgoingKind::Send => "The message is still being sent",
                 OutgoingKind::Draft => "The draft is still being saved",
             };
-            return Some(format!("{what}. Quit anyway? (y/n)"));
+            return Some(format!("{what}. Quit anyway?"));
         }
         if self
             .compose
             .as_ref()
             .is_some_and(|compose| compose.has_content())
         {
-            return Some("Quit and discard the message you are writing? (y/n)".to_string());
+            return Some("Quit and discard the message you are writing?".to_string());
         }
         if self.unsubscribing.is_some() {
-            return Some("You are still being unsubscribed. Quit anyway? (y/n)".to_string());
+            return Some("You are still being unsubscribed. Quit anyway?".to_string());
         }
         if self
             .accounts
             .iter()
             .any(|account| !account.commit_batches.is_empty() || account.label_creation.is_some())
         {
-            return Some("Changes are still being applied. Quit anyway? (y/n)".to_string());
+            return Some("Changes are still being applied. Quit anyway?".to_string());
         }
         let scheduled: usize = self
             .accounts
@@ -8245,20 +8311,124 @@ impl App {
             .sum();
         if scheduled > 0 {
             return Some(format!(
-                "Quit without applying {scheduled} scheduled action(s)? (y/n)"
+                "Quit without applying {scheduled} scheduled action(s)?"
             ));
         }
         None
     }
 
-    /// The question waiting for a yes or no, if there is one.
-    ///
-    /// Shown in place of whatever status the current view would otherwise
-    /// carry, since the next key answers it.
-    pub(crate) fn confirmation_prompt(&self) -> Option<&str> {
-        self.confirmation
-            .as_ref()
-            .map(|pending| pending.question.as_str())
+    /// The question that takes the next key, if there is one.
+    pub(crate) fn question(&self) -> Option<Question> {
+        if let Some(pending) = &self.confirmation {
+            let (yes, no) = pending.kind.answers();
+            return Some(Question {
+                text: pending.question.clone(),
+                answers: vec![(KeyCode::Char('y'), yes), (KeyCode::Char('n'), no)],
+            });
+        }
+        if self.pending_navigation.is_some() {
+            return Some(Question {
+                text: format!(
+                    "{} scheduled action(s). Apply now?",
+                    self.scheduled_actions.len()
+                ),
+                answers: vec![
+                    (KeyCode::Char('y'), "Apply"),
+                    (KeyCode::Char('n'), "Discard"),
+                    (KeyCode::Esc, "Cancel"),
+                ],
+            });
+        }
+        let failure = &self.failures[self.failure_at_hand()?];
+        let text = match failure.kind {
+            FailureKind::Scheduled { account, .. } | FailureKind::Dropped { account }
+                if account != self.active_account =>
+            {
+                format!("{}: {}", self.accounts[account].name, failure.text)
+            }
+            _ => failure.text.clone(),
+        };
+        let try_again = (KeyCode::Char('r'), "Try again");
+        let answers = match failure.kind {
+            FailureKind::Outgoing(_) => vec![try_again, (KeyCode::Esc, "Keep editing")],
+            FailureKind::Scheduled { .. } => vec![try_again, (KeyCode::Esc, "Keep scheduled")],
+            FailureKind::Dropped { .. } => vec![(KeyCode::Esc, "Close")],
+        };
+        Some(Question { text, answers })
+    }
+
+    /// Whether there is still something to be done about `failure`.
+    fn is_current(&self, failure: &Failure) -> bool {
+        match &failure.kind {
+            FailureKind::Outgoing(_) => self.compose.is_some() && self.outgoing.is_none(),
+            FailureKind::Scheduled { account, messages } => self.accounts[*account]
+                .scheduled_actions
+                .iter()
+                .any(|action| messages.contains(&action.message_id)),
+            FailureKind::Dropped { .. } => true,
+        }
+    }
+
+    /// The failure to tell the user about now.  The next key must not be one
+    /// that was meant for a text field or another menu.
+    fn failure_at_hand(&self) -> Option<usize> {
+        let is_free = self.compose.is_none()
+            && self.pending_shortcut.is_none()
+            && self.help.is_none()
+            && self.action_menu.is_none()
+            && self.folder_picker.is_none()
+            && self.save_attachment.is_none()
+            && self.message_prompt.is_none()
+            && self.link_picker.is_none()
+            && self.piped_message.is_none()
+            && !self.search.as_ref().is_some_and(|search| search.focused);
+        self.failures.iter().position(|failure| {
+            let is_in_place = is_free || matches!(failure.kind, FailureKind::Outgoing(_));
+            is_in_place && self.is_current(failure)
+        })
+    }
+
+    /// Unlike for a question the user has brought up, other keys do nothing:
+    /// they were most likely pressed before the failure was seen.
+    fn handle_failure_key(&mut self, index: usize, key: KeyEvent) -> Result<()> {
+        match key.code {
+            KeyCode::Char('q') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.request_quit();
+            }
+            KeyCode::Esc => {
+                self.failures.remove(index);
+            }
+            KeyCode::Char('r' | 'R') if !is_modified_char(&key) => {
+                if matches!(self.failures[index].kind, FailureKind::Dropped { .. }) {
+                    return Ok(());
+                }
+                match self.failures.remove(index).kind {
+                    FailureKind::Outgoing(kind) => self.submit_outgoing(kind)?,
+                    FailureKind::Scheduled { account, messages } => {
+                        // Not what was scheduled since: that is yet to be reviewed.
+                        self.with_account(account, |app| {
+                            app.commit_scheduled(|action| messages.contains(&action.message_id))
+                        });
+                    }
+                    FailureKind::Dropped { .. } => {}
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Say that the actions on `messages` have failed, and offer another try.
+    fn report_still_scheduled(&mut self, messages: HashSet<MessageId>, reason: &str) {
+        let count = messages.len();
+        self.mailbox.status_line = Some(format!(
+            "Failed to apply {count} action(s), still scheduled: {reason}"
+        ));
+        let account = self.active_account;
+        self.failures.push(Failure {
+            kind: FailureKind::Scheduled { account, messages },
+            text: format!("Failed to apply {count} action(s): {reason}"),
+        });
     }
 
     /// Ask whether to leave the mailing list the open message came over.
@@ -8551,8 +8721,7 @@ impl App {
         if let Some(message) = self.message_at_hand() {
             self.confirmation = Some(PendingConfirmation {
                 kind: Confirmation::LoadRemoteContent(message.id),
-                question: "Load remote content? The sender may see that you read this. (y/n)"
-                    .to_string(),
+                question: "Load remote content? The sender may see that you read this.".to_string(),
             });
         }
     }
@@ -8961,7 +9130,13 @@ impl App {
                 };
                 // Keep the message: compose is still open for a retry.
                 match self.compose.as_mut() {
-                    Some(compose) => compose.set_status(text),
+                    Some(compose) => {
+                        compose.set_status(text.clone());
+                        self.failures.push(Failure {
+                            kind: FailureKind::Outgoing(op.kind),
+                            text,
+                        });
+                    }
                     None => self.mailbox.status_line = Some(text),
                 }
             }
@@ -9854,15 +10029,22 @@ impl App {
         Ok(())
     }
 
-    fn commit_actions(&mut self) -> Result<()> {
-        if self.scheduled_actions.is_empty() {
-            return Ok(());
+    /// Apply the scheduled actions that are `wanted`, returning whether the
+    /// backend has taken them.  If it has not, they stay scheduled.
+    fn commit_scheduled(&mut self, wanted: impl Fn(&Action) -> bool) -> bool {
+        let (actions, others): (Vec<_>, Vec<_>) = std::mem::take(&mut self.scheduled_actions)
+            .into_iter()
+            .partition(wanted);
+        self.scheduled_actions = others;
+        if actions.is_empty() {
+            return true;
         }
 
-        let actions = std::mem::take(&mut self.scheduled_actions);
         if let Err(err) = self.submit_actions(actions.clone()) {
+            let messages = actions.iter().map(|action| action.message_id).collect();
             self.scheduled_actions.extend(actions);
-            return Err(err.context("failed to queue actions with backend"));
+            self.report_still_scheduled(messages, &format!("{err:#}"));
+            return false;
         }
 
         // Optimistically remove committed messages from the mailbox view.
@@ -9908,7 +10090,7 @@ impl App {
         self.sync_message_view_state();
         self.normalize_scroll();
 
-        Ok(())
+        true
     }
 
     fn open_selected_message(&mut self) -> Result<()> {
@@ -11377,6 +11559,7 @@ mod tests {
             web_lookup: None,
             needs_full_redraw: false,
             confirmation: None,
+            failures: Vec::new(),
             passphrase: None,
             passphrase_queue: None,
             plain_text_lists: PlainTextLists::default(),
@@ -11936,7 +12119,7 @@ mod tests {
         for id in 1..=10 {
             app.schedule_action(ActionType::Delete, id, MessageStatus::Read);
         }
-        app.commit_actions().unwrap();
+        assert!(app.commit_scheduled(|_| true));
         assert_eq!(indicator(&app).as_deref(), Some("[     ] 0/10"));
         app.commit_progress.as_mut().unwrap().completed = 3;
         assert_eq!(indicator(&app).as_deref(), Some("[##   ] 3/10"));
@@ -11965,7 +12148,7 @@ mod tests {
         assert_eq!(app.scheduled_actions.len(), 100);
 
         // Commit ($) — sends the 100 deletions to the backend.
-        app.commit_actions().unwrap();
+        assert!(app.commit_scheduled(|_| true));
         assert!(
             app.scheduled_actions.is_empty(),
             "scheduled_actions should be drained after commit"
@@ -12057,7 +12240,7 @@ mod tests {
         assert_eq!(app.scheduled_actions.len(), 5);
 
         // Commit — messages should be optimistically removed.
-        app.commit_actions().unwrap();
+        assert!(app.commit_scheduled(|_| true));
         assert_eq!(
             app.mailbox.messages.len(),
             5,
@@ -12126,6 +12309,148 @@ mod tests {
         assert_eq!(app.scheduled_actions.len(), 1);
     }
 
+    /// An app in which archiving message 1 has failed.
+    fn app_with_failed_action(backend: &Arc<DeferredBackend>) -> App {
+        let messages = (1..=3)
+            .map(|id| make_message(id, MessageStatus::Read))
+            .collect();
+        let backend_of_app = Arc::clone(backend) as Arc<dyn MailBackend>;
+        let mut app = test_app_with_backend(messages, backend_of_app);
+        app.schedule_action(ActionType::Archive, 1, MessageStatus::Read);
+        assert!(app.commit_scheduled(|_| true));
+        backend.complete_with_failures(&HashSet::from([1]));
+        app
+    }
+
+    #[test]
+    fn only_the_actions_that_failed_are_tried_again() {
+        let backend = Arc::new(DeferredBackend::new());
+        let mut app = app_with_failed_action(&backend);
+        app.schedule_action(ActionType::Delete, 2, MessageStatus::Read);
+        app.poll_backend_events();
+        assert_eq!(
+            app.question().map(|question| question.text).as_deref(),
+            Some("Failed to apply 1 action(s): simulated failure")
+        );
+
+        press(&mut app, KeyCode::Char('r'));
+        assert!(app.question().is_none());
+        let submitted: Vec<_> = (backend.pending.lock().unwrap().iter())
+            .flat_map(|(actions, _)| actions.iter().map(|action| action.message_id))
+            .collect();
+        assert_eq!(submitted, [1]);
+        assert_eq!(app.scheduled_actions.len(), 1);
+        assert_eq!(app.scheduled_actions[0].message_id, 2);
+
+        backend.complete_all();
+        app.poll_backend_events();
+        assert!(app.question().is_none());
+        let ids: Vec<_> = app.mailbox.messages.iter().map(|m| m.id).collect();
+        assert_eq!(ids, [2, 3]);
+    }
+
+    #[test]
+    fn failed_actions_can_be_left_scheduled() {
+        let mut app = app_with_failed_action(&Arc::new(DeferredBackend::new()));
+        app.poll_backend_events();
+        press(&mut app, KeyCode::Char('d'));
+        assert_eq!(app.scheduled_actions.len(), 1, "not taken as a command");
+        assert!(app.question().is_some());
+
+        // Quitting has a question of its own.
+        ctrl_q(&mut app);
+        let text = app.question().map(|question| question.text).unwrap();
+        assert!(text.starts_with("Quit without"), "{text}");
+        press(&mut app, KeyCode::Char('n'));
+
+        press(&mut app, KeyCode::Esc);
+        app.poll_backend_events();
+        assert!(app.question().is_none());
+        assert_eq!(app.scheduled_actions.len(), 1);
+    }
+
+    #[test]
+    fn a_failure_waits_until_no_typing_is_interrupted() {
+        let mut app = app_with_failed_action(&Arc::new(DeferredBackend::new()));
+        app.open_compose();
+        app.poll_backend_events();
+        assert!(app.question().is_none());
+        press(&mut app, KeyCode::Char('r'));
+        let compose = app.compose.as_ref().expect("compose is open");
+        assert_eq!(compose.field_data(ComposeField::To).0, "r");
+
+        app.compose = None;
+        app.open_search();
+        assert!(app.question().is_none());
+        app.search = None;
+        assert!(app.question().is_some());
+
+        // There is nothing to try again once the action is taken back.
+        app.scheduled_actions.clear();
+        app.poll_backend_events();
+        assert!(app.question().is_none());
+        assert!(app.failures.is_empty());
+    }
+
+    #[test]
+    fn a_failure_in_another_account_is_tried_again_there() {
+        let backend = Arc::new(DeferredBackend::new());
+        let mut app = test_app_with_two_accounts(vec![], vec![]);
+        app.accounts[1].backend = Arc::clone(&backend) as Arc<dyn MailBackend>;
+        app.accounts[1].mailbox.messages = vec![make_message(1, MessageStatus::Read)];
+        app.with_account(1, |app| {
+            app.schedule_action(ActionType::Archive, 1, MessageStatus::Read);
+            assert!(app.commit_scheduled(|_| true));
+        });
+        backend.complete_with_failures(&HashSet::from([1]));
+        app.poll_backend_events();
+
+        let text = app.question().map(|question| question.text).unwrap();
+        let name = app.accounts[1].name.clone();
+        assert!(
+            text.starts_with(&format!("{name}: Failed to apply")),
+            "{text}"
+        );
+        press(&mut app, KeyCode::Char('r'));
+        assert_eq!(backend.pending.lock().unwrap().len(), 1);
+        assert_eq!(app.active_account, 0);
+    }
+
+    #[test]
+    fn a_commit_that_is_refused_loses_nothing() {
+        let backend = Arc::new(DeferredBackend::new());
+        let mut app = test_app_with_backend(
+            vec![make_message(1, MessageStatus::Read)],
+            Arc::clone(&backend) as Arc<dyn MailBackend>,
+        );
+        app.schedule_action(ActionType::Archive, 1, MessageStatus::Read);
+        backend
+            .refuse
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        press(&mut app, KeyCode::Char('$'));
+        let expected = "Failed to apply 1 action(s): not connected";
+        let text = |app: &App| app.question().map(|question| question.text);
+        assert_eq!(text(&app).as_deref(), Some(expected));
+        press(&mut app, KeyCode::Esc);
+
+        // Nor does it go elsewhere without them.
+        let archive = NavigationTarget::Mailbox(MailboxKind::Archive);
+        app.begin_navigation(archive).unwrap();
+        press(&mut app, KeyCode::Char('y'));
+        assert_eq!(text(&app).as_deref(), Some(expected));
+        assert_eq!(app.current_mailbox, MailboxKind::Inbox);
+        assert_eq!(app.scheduled_actions.len(), 1);
+        assert_eq!(app.mailbox.messages.len(), 1);
+
+        backend
+            .refuse
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        press(&mut app, KeyCode::Char('r'));
+        assert!(app.question().is_none());
+        assert_eq!(backend.pending.lock().unwrap().len(), 1);
+    }
+
     #[test]
     fn a_message_goes_back_next_to_its_nearest_neighbour() {
         let put_back = |present: &[MessageId], order: &[MessageId], id| {
@@ -12163,7 +12488,7 @@ mod tests {
             1,
             MessageStatus::Read,
         ));
-        app.commit_actions().unwrap();
+        assert!(app.commit_scheduled(|_| true));
 
         app.switch_mailbox(MailboxKind::Archive).unwrap();
         pump_until(&mut app, "the archive to load", |app| {
@@ -12182,6 +12507,12 @@ mod tests {
             app.mailbox.status_line.as_deref(),
             Some("Failed to apply 1 action(s) in Inbox: simulated failure")
         );
+        let question = app.question().expect("the user is told");
+        assert_eq!(question.answers, [(KeyCode::Esc, "Close")]);
+        press(&mut app, KeyCode::Char('r'));
+        assert!(app.question().is_some());
+        press(&mut app, KeyCode::Esc);
+        assert!(app.question().is_none());
     }
 
     #[test]
@@ -12193,7 +12524,7 @@ mod tests {
             1,
             MessageStatus::Read,
         ));
-        app.commit_actions().unwrap();
+        assert!(app.commit_scheduled(|_| true));
         app.active_account = 1;
 
         app.poll_backend_events();
@@ -13195,7 +13526,7 @@ mod tests {
             MessageStatus::Read,
         ));
 
-        app.commit_actions().unwrap();
+        assert!(app.commit_scheduled(|_| true));
 
         assert_eq!(app.selected_message_id(), Some(4));
     }
@@ -13656,6 +13987,8 @@ mod tests {
         assert_eq!(shown_ids(&account.app), [10, 3, 11]);
         assert!(account.app.scheduled_actions.is_empty());
 
+        // The failure, and then the search.
+        press(&mut account.app, KeyCode::Esc);
         press(&mut account.app, KeyCode::Esc);
         assert_eq!(shown_ids(&account.app), [1, 2, 3, 4, 5]);
         assert_eq!(account.app.mailbox.messages[1].status, MessageStatus::Read);
@@ -14882,8 +15215,8 @@ mod tests {
             press(&mut app, KeyCode::Char('o'));
             wait_for_attachment(&mut app);
             assert!(
-                app.confirmation_prompt()
-                    .is_some_and(|question| question.contains("is a program")),
+                app.question()
+                    .is_some_and(|question| question.text.contains("is a program")),
                 "{name}"
             );
             press(&mut app, KeyCode::Enter);
@@ -14934,8 +15267,8 @@ mod tests {
             app_reading_list_mail(backend.clone(), "<mailto:leave@example.com?subject=out>");
         press(&mut app, KeyCode::Char('U'));
         assert_eq!(
-            app.confirmation_prompt(),
-            Some("Unsubscribe with an email to leave@example.com? (y/n)")
+            app.question().map(|question| question.text).as_deref(),
+            Some("Unsubscribe with an email to leave@example.com?")
         );
         press(&mut app, KeyCode::Char('n'));
         assert!(app.unsubscribing.is_none());
@@ -14986,8 +15319,8 @@ mod tests {
         }));
         press(&mut app, KeyCode::Char('U'));
         assert_eq!(
-            app.confirmation_prompt(),
-            Some("Open the page to unsubscribe at example.com? (y/n)")
+            app.question().map(|question| question.text).as_deref(),
+            Some("Open the page to unsubscribe at example.com?")
         );
         press(&mut app, KeyCode::Char('y'));
         assert_eq!(*opened.borrow(), ["https://example.com/leave?id=1"]);
@@ -14997,7 +15330,7 @@ mod tests {
     fn a_message_from_no_list_cannot_be_unsubscribed_from() {
         let mut app = app_reading_list_mail(Arc::new(NoopBackend), "NO");
         press(&mut app, KeyCode::Char('U'));
-        assert!(app.confirmation_prompt().is_none());
+        assert!(app.question().is_none());
     }
 
     /// The whole point of the flag: listed for saving, ignored by the marker.
@@ -15515,7 +15848,7 @@ mod tests {
         // The list goes away first, and compose only then.
         press(&mut app, KeyCode::Esc);
         assert!(suggested(&app).is_empty());
-        assert!(app.confirmation_prompt().is_none());
+        assert!(app.question().is_none());
 
         // Without a choice made, Tab goes to the next field.
         press(&mut app, KeyCode::Char('d'));
@@ -15635,6 +15968,38 @@ mod tests {
             app.compose_status_line()
         );
         assert!(app.pending_outgoing().is_none(), "the operation is over");
+    }
+
+    #[test]
+    fn a_failed_send_or_draft_can_be_tried_again() {
+        for kind in [OutgoingKind::Send, OutgoingKind::Draft] {
+            let (backend, release) = GatedBackend::new(true);
+            let mut app = test_app_with_backend(vec![], backend);
+            compose_with_recipient(&mut app);
+            app.submit_outgoing(kind).expect("submit");
+            release.send(()).expect("release the backend");
+            pump_until(&mut app, "the failure", |app| app.question().is_some());
+            let text = app.question().map(|question| question.text).unwrap();
+            assert!(text.ends_with("Invalid arguments"), "{text}");
+
+            // Whatever was typed before the failure was seen is no answer.
+            press(&mut app, KeyCode::Char('y'));
+            press(&mut app, KeyCode::Enter);
+            assert!(app.question().is_some());
+
+            press(&mut app, KeyCode::Char('r'));
+            assert_eq!(app.outgoing.as_ref().map(|op| op.kind), Some(kind));
+            assert!(app.question().is_none());
+            release.send(()).expect("release the backend");
+            pump_until(&mut app, "the next one", |app| app.question().is_some());
+
+            press(&mut app, KeyCode::Esc);
+            assert!(app.question().is_none());
+            assert!(app.outgoing.is_none());
+            assert!(app.compose.is_some());
+            let status = app.compose_status_line().unwrap_or_default();
+            assert!(status.starts_with("Failed to"), "{status}");
+        }
     }
 
     #[test]
@@ -16093,13 +16458,13 @@ mod tests {
         press(&mut app, KeyCode::Esc);
         assert!(app.compose.is_some(), "one key must not lose the message");
         assert_eq!(
-            app.confirmation_prompt(),
-            Some("Discard this message? (y/n)")
+            app.question().map(|question| question.text).as_deref(),
+            Some("Discard this message?")
         );
 
         press(&mut app, KeyCode::Char('n'));
         assert!(app.compose.is_some());
-        assert_eq!(app.confirmation_prompt(), None);
+        assert_eq!(app.question(), None);
 
         press(&mut app, KeyCode::Esc);
         press(&mut app, KeyCode::Char('y'));
@@ -16114,7 +16479,7 @@ mod tests {
         press(&mut app, KeyCode::Esc);
 
         assert!(app.compose.is_none());
-        assert_eq!(app.confirmation_prompt(), None);
+        assert_eq!(app.question(), None);
     }
 
     #[test]
@@ -16133,8 +16498,8 @@ mod tests {
         ctrl_q(&mut app);
         assert!(!app.should_quit());
         assert_eq!(
-            app.confirmation_prompt(),
-            Some("The message is still being sent. Quit anyway? (y/n)")
+            app.question().map(|question| question.text).as_deref(),
+            Some("The message is still being sent. Quit anyway?")
         );
 
         press(&mut app, KeyCode::Char('y'));
@@ -16149,8 +16514,8 @@ mod tests {
         ctrl_q(&mut app);
         assert!(!app.should_quit());
         assert_eq!(
-            app.confirmation_prompt(),
-            Some("Quit without applying 1 scheduled action(s)? (y/n)")
+            app.question().map(|question| question.text).as_deref(),
+            Some("Quit without applying 1 scheduled action(s)?")
         );
 
         // Anything but `y` backs out, and is not taken as a command as well.

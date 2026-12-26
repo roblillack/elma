@@ -722,7 +722,7 @@ fn an_invitation_fits_a_narrow_window() {
     }
 }
 
-/// What opening a program asks is asked in the dialog, where the eyes are.
+/// Whether to open a program is asked over the dialog.
 #[test]
 fn save_attachment_dialog_asking_about_a_program() {
     let mut content = MessageContent::default();
@@ -738,14 +738,20 @@ fn save_attachment_dialog_asking_about_a_program() {
     let mut app = message_view();
     app.app_mut().show_loaded_message(1, content);
     app.char('S');
+    // Not the folder of whoever runs the tests.
+    app.key(KeyCode::Tab);
+    app.clear_field();
+    app.type_text("~/Downloads");
+    app.key(KeyCode::Tab);
     app.char('o');
     app.settle();
-    let question = "'setup.exe' is a program. Open it anyway? (y/n)";
+    let question = "'setup.exe' is a program. Open it anyway?";
     let lines = app.buffer_lines();
     assert_eq!(
         lines.iter().filter(|line| line.contains(question)).count(),
         1
     );
+    assert_svg("question_over_dialog", &mut app);
     app.char('n');
     assert!(
         !app.buffer_lines()
@@ -764,8 +770,7 @@ fn compose_blank() {
     assert_svg("compose_blank", &mut app);
 }
 
-/// Esc on a message with something in it asks before throwing it away, and the
-/// question sits where compose shows its status.
+/// Esc on a message with something in it asks before throwing it away.
 #[test]
 fn compose_asks_before_discarding() {
     let mut app = inbox();
@@ -773,7 +778,9 @@ fn compose_asks_before_discarding() {
     app.type_text("ada@example.com");
 
     app.key(KeyCode::Esc);
-    assert_on_screen(&app, "Discard this message? (y/n)");
+    assert_on_screen(&app, "Discard this message?");
+    assert_on_screen(&app, "n  Keep writing");
+    assert_svg("question_over_compose", &mut app);
 
     app.char('n');
     assert_on_screen(&app, "ada@example.com");
@@ -1422,7 +1429,7 @@ fn a_click_beside_a_menu_closes_it() {
     app.click("^Q:Quit");
     assert!(app.app.action_menu().is_none());
     assert!(!app.app.should_quit());
-    assert!(app.app.confirmation_prompt().is_none());
+    assert!(app.app.question().is_none());
 
     app.click("g:GoToMailbox");
     app.click("Drafts");
@@ -1469,11 +1476,93 @@ fn a_message_is_written_with_the_mouse() {
     assert!(app.app.compose_state().is_some());
 
     app.click("[Cancel]");
-    let question = app.app.confirmation_prompt().map(str::to_string);
+    let question = app.app.question();
     assert!(question.is_some());
     // Not an answer.
     app.click("[Send]");
-    assert_eq!(app.app.confirmation_prompt().map(str::to_string), question);
+    assert_eq!(app.app.question(), question);
+    app.click("Keep writing");
+    assert!(app.app.question().is_none());
+    assert!(app.app.compose_state().is_some());
+    app.click("[Cancel]");
+    app.click("y  Discard");
+    assert!(app.app.compose_state().is_none());
+}
+
+#[test]
+fn quitting_with_scheduled_actions_asks_in_a_menu() {
+    let mut app = inbox();
+    app.char('d');
+    app.key_with(KeyCode::Char('q'), KeyModifiers::CONTROL);
+    assert_on_screen(&app, "Quit without applying 1 scheduled action(s)?");
+    assert_on_screen(&app, "y  Quit");
+    assert_on_screen(&app, "n  Stay");
+    assert_svg("question", &mut app);
+    assert_mono_svg("mono_question", &mut app);
+
+    app.click("n  Stay");
+    assert!(app.app.question().is_none());
+    assert!(!app.app.should_quit());
+
+    // However small the window is, the answers are there.
+    for (width, height) in [(24, 8), (12, 6), (3, 2), (1, 1)] {
+        app.resize(width, height);
+        app.key_with(KeyCode::Char('q'), KeyModifiers::CONTROL);
+        if width >= 12 {
+            assert_on_screen(&app, "y  Quit");
+            assert_on_screen(&app, "n  Stay");
+        }
+        app.char('n');
+    }
+}
+
+/// Going elsewhere from an open message asks as visibly as from the list.
+#[test]
+fn leaving_scheduled_actions_behind_asks_in_a_menu() {
+    let mut app = inbox();
+    app.char('d');
+    app.key(KeyCode::Enter);
+    app.char('g');
+    app.char('t');
+    assert_on_screen(&app, "1 scheduled action(s). Apply now?");
+    assert_on_screen(&app, "Esc  Cancel");
+    assert_svg("question_before_leaving", &mut app);
+
+    // Neither another key nor a click beside it decides anything.
+    app.char('x');
+    app.click("q:Close");
+    assert!(app.app.question().is_some());
+    app.click("Esc  Cancel");
+    assert!(app.app.question().is_none());
+    assert!(app.app.message_view().is_some());
+}
+
+/// What went wrong is told where questions are asked.
+#[test]
+fn failures_are_told_in_a_menu() {
+    let reason = "Could not connect to smtp.example.com: connection timed out";
+    let backend = FixtureBackend::refusing(reason);
+    let mut app = TestApp::new(WIDTH, HEIGHT, vec![account("Personal", backend)]);
+    app.char('d');
+    app.key(KeyCode::Enter);
+    app.char('$');
+    assert_on_screen(&app, "Failed to apply 1 action(s):");
+    assert_on_screen(&app, "Esc  Keep scheduled");
+    assert_svg("failed_actions", &mut app);
+    app.click("Esc  Keep scheduled");
+    assert!(app.app.question().is_none());
+    app.key(KeyCode::Esc);
+
+    app.char('c');
+    app.type_text("ada@example.com");
+    app.click("[Send]");
+    assert_on_screen(&app, "r    Try again");
+    assert_svg("failed_send", &mut app);
+    app.click("r    Try again");
+    assert_on_screen(&app, "r    Try again");
+    app.click("Esc  Keep editing");
+    assert!(app.app.question().is_none());
+    assert_on_screen(&app, "ada@example.com");
 }
 
 /// `.` shows what there is to do, in the list and in a message.

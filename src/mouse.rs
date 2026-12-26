@@ -50,6 +50,8 @@ pub(crate) enum Click {
     Attachment(usize),
     ComposeText,
     Button(ComposeButton),
+    /// An answer to the question on screen, given with this key.
+    Answer(KeyCode),
     /// Next to a popup that a click there closes.
     Dismiss,
     /// Under a popup, or a part of one that does nothing.
