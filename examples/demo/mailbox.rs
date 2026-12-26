@@ -148,6 +148,7 @@ impl Entry {
             seq,
             has_attachments: self.has_attachments,
             thread: ThreadIds::default(),
+            list_id: None,
         }
     }
 }

@@ -46,6 +46,11 @@ const MESSAGE_LIST: &[HelpSection] = &[
             ("Right", "Open the message"),
             ("/", "Search the list"),
             (
+                "/ Ctrl+F",
+                "Search for messages from the sender of the selected one",
+            ),
+            ("/ Ctrl+L", "Search for messages from its mailing list"),
+            (
                 "Tab",
                 "Have the server search the folder, or all of them, or just filter",
             ),

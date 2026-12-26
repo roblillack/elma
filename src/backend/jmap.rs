@@ -24,6 +24,7 @@ use crate::{
         Action, ActionType, Folder, MailboxKind, Message, MessageAttachment, MessageContent,
         MessageContentPart, MessageId, MessageStatus, ThreadIds,
     },
+    search_query::{self, Term},
 };
 use anyhow::{Context, Result, anyhow};
 use futures::{FutureExt, StreamExt, stream::BoxStream};
@@ -1413,11 +1414,11 @@ impl JmapInner {
 
     /// See [`MailBackend::search`].
     async fn search(&self, mailbox: MailboxKind, query: &str) -> Result<Vec<MessageId>> {
-        let text = email::query::Filter::text(query);
-        let filter = match self.mailboxes.lock().await.filter_for(mailbox)? {
-            Some(filter) => Filter::and([filter, text]),
-            None => text.into(),
-        };
+        let mut conditions = search_conditions(query);
+        if let Some(folder) = self.mailboxes.lock().await.filter_for(mailbox)? {
+            conditions.insert(0, folder);
+        }
+        let filter = Filter::and(conditions);
         let mut found = Vec::new();
         loop {
             let mut page = self
@@ -1443,7 +1444,7 @@ impl JmapInner {
     /// See [`MailBackend::search_everywhere`].
     async fn search_everywhere(&self, query: &str) -> Result<FoundMessages> {
         let mailboxes = self.mailboxes.lock().await.clone();
-        let mut conditions = vec![email::query::Filter::text(query)];
+        let mut conditions = search_conditions(query);
         let hidden = mailboxes.ids_for_kinds(&[MailboxKind::Trash, MailboxKind::Spam]);
         if !hidden.is_empty() {
             conditions.push(email::query::Filter::in_mailbox_other_than(hidden));
@@ -3553,6 +3554,7 @@ struct FetchedEmail {
     size: usize,
     has_attachments: bool,
     thread: ThreadIds,
+    list_id: Option<String>,
     mailbox_ids: Vec<String>,
     keywords: Vec<String>,
 }
@@ -3612,6 +3614,10 @@ impl FetchedEmail {
             email.references().unwrap_or_default().to_vec(),
             email.in_reply_to().unwrap_or_default().to_vec(),
         );
+        let list_id = match email.header(&list_id_header()) {
+            Some(email::HeaderValue::AsText(text)) => search_query::list_id(text),
+            _ => None,
+        };
         Some(Self {
             jmap_id,
             from,
@@ -3624,12 +3630,13 @@ impl FetchedEmail {
             keywords,
             has_attachments,
             thread,
+            list_id,
         })
     }
 }
 
 /// The properties that [`FetchedEmail::from_email`] reads.
-fn listed_properties() -> [EmailProperty; 13] {
+fn listed_properties() -> [EmailProperty; 14] {
     [
         EmailProperty::Id,
         EmailProperty::From,
@@ -3644,6 +3651,7 @@ fn listed_properties() -> [EmailProperty; 13] {
         EmailProperty::MessageId,
         EmailProperty::InReplyTo,
         EmailProperty::References,
+        EmailProperty::Header(list_id_header()),
     ]
 }
 
@@ -3754,6 +3762,7 @@ fn build_message(
         seq,
         has_attachments: data.has_attachments,
         thread: data.thread.clone(),
+        list_id: data.list_id.clone(),
     })
 }
 
@@ -4168,6 +4177,35 @@ fn mail_followup_to_header() -> email::Header {
 /// message unopenable.
 fn list_post_header() -> email::Header {
     email::Header::as_raw("List-Post", false)
+}
+
+/// `List-Id`, raw like [`list_post_header`].
+fn list_id_header() -> email::Header {
+    email::Header::as_raw("List-Id", false)
+}
+
+/// What a message has to meet for `query`.
+///
+/// The words are left to the server, which may support more than that.
+fn search_conditions(query: &str) -> Vec<email::query::Filter> {
+    let mut words = Vec::new();
+    let mut conditions = Vec::new();
+    for term in search_query::parse(query) {
+        match term {
+            Term::Text { text, is_quoted } => words.push(match is_quoted {
+                true => format!("\"{text}\""),
+                false => text.to_string(),
+            }),
+            Term::From(sender) => conditions.push(email::query::Filter::from(sender)),
+            Term::List(id) => conditions.push(email::query::Filter::header("List-Id", Some(id))),
+        }
+    }
+    if conditions.is_empty() {
+        conditions.push(email::query::Filter::text(query));
+    } else if !words.is_empty() {
+        conditions.push(email::query::Filter::text(words.join(" ")));
+    }
+    conditions
 }
 
 /// Recipients as the compose fields take them, quoted where the name needs it
@@ -5616,6 +5654,40 @@ mod tests {
     }
 
     #[test]
+    fn a_query_is_taken_apart_as_far_as_the_server_would_not() {
+        let conditions = |query| serde_json::to_value(search_conditions(query)).unwrap();
+        assert_eq!(
+            conditions("plan  \"to do\""),
+            serde_json::json!([{"text": "plan  \"to do\""}]),
+            "as it was typed"
+        );
+        assert_eq!(
+            conditions("plan list:dev.example.org \"to do\" from:ada"),
+            serde_json::json!([
+                {"header": ["List-Id", "dev.example.org"]},
+                {"from": "ada"},
+                {"text": "plan \"to do\""},
+            ])
+        );
+    }
+
+    #[test]
+    fn a_listed_email_says_which_list_it_came_through() {
+        let header = list_id_header().to_string();
+        assert_eq!(header, "header:List-Id");
+        let list_id = |value: serde_json::Value| {
+            let email = serde_json::json!({"id": "M1", header.as_str(): value});
+            let email = serde_json::from_value(email).expect("an email");
+            FetchedEmail::from_email(email).expect("an id").list_id
+        };
+        assert_eq!(
+            list_id(" The developers <dev.example.org>".into()).as_deref(),
+            Some("dev.example.org")
+        );
+        assert_eq!(list_id(serde_json::Value::Null), None);
+    }
+
+    #[test]
     fn a_search_in_all_folders_says_where_the_messages_are() {
         let (port, server) = fake_jmap_server_with(5, 0, move |_, body| {
             if body.contains("Mailbox/get") {
@@ -6256,6 +6328,7 @@ mod tests {
             keywords: keywords.iter().map(|kw| (*kw).to_string()).collect(),
             has_attachments: false,
             thread: ThreadIds::default(),
+            list_id: None,
         }
     }
 

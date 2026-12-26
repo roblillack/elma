@@ -20,6 +20,7 @@ use crate::{
         Action, ActionType, Folder, MailboxKind, Message, MessageContent, MessageId, MessageStatus,
         ThreadIds,
     },
+    search_query::{self, Term},
 };
 use anyhow::{Context, Result, anyhow};
 use async_imap::{
@@ -40,7 +41,7 @@ use lettre::{
     },
     transport::smtp::authentication::Credentials,
 };
-use mailparse;
+use mailparse::{self, MailHeaderMap};
 use rustls_platform_verifier::ConfigVerifierExt;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -659,7 +660,7 @@ const BACKFILL_BATCH_SIZE: u32 = 100;
 /// connection meanwhile has to wait for that long.
 const REFRESH_BATCH_SIZE: u32 = 500;
 const FETCH_MESSAGE_QUERY: &str = "(FLAGS INTERNALDATE RFC822.SIZE ENVELOPE UID BODYSTRUCTURE \
-     BODY.PEEK[HEADER.FIELDS (REFERENCES)])";
+     BODY.PEEK[HEADER.FIELDS (REFERENCES LIST-ID)])";
 /// The same for messages that are in the cache.  All that is asked for is what
 /// may have changed, which is a tenth of the whole.
 const CONFIRM_BATCH_SIZE: u32 = 1000;
@@ -674,11 +675,11 @@ const FETCH_MESSAGE_QUERY_WITHOUT_STRUCTURE: &str = "(FLAGS INTERNALDATE RFC822.
 /// its BODYSTRUCTURE, as a single one that the parser cannot read would cost
 /// the whole thread.
 const FETCH_THREAD_QUERY: &str = "(FLAGS INTERNALDATE RFC822.SIZE ENVELOPE UID X-GM-LABELS \
-     BODY.PEEK[HEADER.FIELDS (REFERENCES)])";
+     BODY.PEEK[HEADER.FIELDS (REFERENCES LIST-ID)])";
 /// What there is to know about a match of a search, until the backfill gets to
 /// it.  Without its BODYSTRUCTURE, for the same reason.
 const FETCH_AHEAD_QUERY: &str = "(FLAGS INTERNALDATE RFC822.SIZE ENVELOPE UID \
-     BODY.PEEK[HEADER.FIELDS (REFERENCES)])";
+     BODY.PEEK[HEADER.FIELDS (REFERENCES LIST-ID)])";
 /// How many matches of a search are fetched ahead of the backfill.
 const MAX_FETCHED_AHEAD: usize = 500;
 /// Format of the IMAP `INTERNALDATE` attribute (RFC 3501 section 2.3.3).
@@ -1077,6 +1078,7 @@ struct CachedMessage {
     size: usize,
     has_attachments: bool,
     thread: ThreadIds,
+    list_id: Option<String>,
     arrived: Option<i64>,
     flags: Flags,
     /// Only Gmail has any.
@@ -1095,6 +1097,7 @@ impl CachedMessage {
             size: message.size,
             has_attachments: message.has_attachments,
             thread: message.thread.clone(),
+            list_id: message.list_id.clone(),
             arrived: stored.arrived,
             flags: Flags {
                 read: message.status == MessageStatus::Read,
@@ -1153,6 +1156,7 @@ impl CachedMessage {
                 seq,
                 has_attachments: self.has_attachments,
                 thread: self.thread,
+                list_id: self.list_id,
             },
             seq,
             uid,
@@ -5065,22 +5069,21 @@ fn main_folder(message: &Message) -> MailboxKind {
 /// it in: the server has to ask for what comes after each but the last.  None
 /// if there is nothing to search for.
 ///
-/// Gmail understands all that its own search field does.  Any other server
-/// looks for messages with every word and every quoted phrase in them.
+/// Gmail understands all that its own search field does.  For any other server,
+/// this is where the query is taken apart.
 fn search_command(query: &str, gmail: bool) -> Option<Vec<String>> {
     let query = query.replace(char::is_control, " ");
-    let (key, terms) = if gmail {
-        ("X-GM-RAW", vec![query.trim()])
+    let terms = if gmail {
+        vec![("X-GM-RAW", query.trim())]
     } else {
-        let mut terms = Vec::new();
-        for (index, text) in query.split('"').enumerate() {
-            if index % 2 == 1 {
-                terms.push(text.trim());
-            } else {
-                terms.extend(text.split_whitespace());
-            }
-        }
-        ("TEXT", terms)
+        let terms = search_query::parse(&query).into_iter();
+        terms
+            .map(|term| match term {
+                Term::Text { text, .. } => ("TEXT", text),
+                Term::From(sender) => ("FROM", sender),
+                Term::List(id) => ("HEADER \"List-Id\"", id),
+            })
+            .collect()
     };
 
     let mut pieces = Vec::new();
@@ -5089,7 +5092,7 @@ fn search_command(query: &str, gmail: bool) -> Option<Vec<String>> {
         piece.push_str(" CHARSET UTF-8");
     }
     let mut is_empty = true;
-    for term in terms.into_iter().filter(|term| !term.is_empty()) {
+    for (key, term) in terms.into_iter().filter(|(_, term)| !term.is_empty()) {
         is_empty = false;
         if term.is_ascii() {
             let term = term.replace('\\', "\\\\").replace('"', "\\\"");
@@ -5497,7 +5500,7 @@ fn build_message_from_attrs(
     let mut internal_date_str: Option<&str> = None;
     let mut size = 0u32;
     let mut body_structure: Option<&BodyStructure<'_>> = None;
-    let mut references: Option<&[u8]> = None;
+    let mut headers: Option<&[u8]> = None;
 
     for attr in attrs {
         match attr {
@@ -5507,8 +5510,8 @@ fn build_message_from_attrs(
             AttributeValue::InternalDate(d) => internal_date_str = Some(d.as_ref()),
             AttributeValue::Rfc822Size(s) => size = *s,
             AttributeValue::BodyStructure(bs) => body_structure = Some(bs),
-            // The one header that is asked for.
-            AttributeValue::BodySection { data, .. } => references = data.as_deref(),
+            // The headers that are asked for.
+            AttributeValue::BodySection { data, .. } => headers = data.as_deref(),
             _ => {}
         }
     }
@@ -5544,13 +5547,18 @@ fn build_message_from_attrs(
         .map(|id| String::from_utf8_lossy(id))
         .map(|id| id.trim().trim_matches(['<', '>']).to_string())
         .filter(|id| !id.is_empty());
-    let ids_in =
-        |header: Option<&[u8]>| message_ids(&String::from_utf8_lossy(header.unwrap_or_default()));
+    let headers = mailparse::parse_headers(headers.unwrap_or_default());
+    let headers = headers.map_or_else(|_| Vec::new(), |(headers, _)| headers);
+    let references = headers.get_first_value("References").unwrap_or_default();
+    let in_reply_to = envelope.in_reply_to.as_deref().unwrap_or_default();
     let thread = ThreadIds::new(
         header_id,
-        ids_in(references),
-        ids_in(envelope.in_reply_to.as_deref()),
+        message_ids(&references),
+        message_ids(&String::from_utf8_lossy(in_reply_to)),
     );
+    let list_id = headers
+        .get_first_value("List-Id")
+        .and_then(|header| search_query::list_id(&header));
 
     let message = Message {
         id: message_id(mailbox, uid),
@@ -5570,6 +5578,7 @@ fn build_message_from_attrs(
         seq,
         has_attachments,
         thread,
+        list_id,
     };
 
     let arrived = internal_date_str
@@ -6315,7 +6324,7 @@ mod fake_server {
                          ENVELOPE (\"Thu, 1 Jan 2026 10:00:00 +0000\" \"Subject\" \
                          ((\"Ada\" NIL \"ada\" \"example.com\")) NIL NIL NIL NIL NIL NIL \
                          \"<{number}@example.com>\") \
-                         BODY[HEADER.FIELDS (REFERENCES)] {{{}}}\r\n{references})\r\n",
+                         BODY[HEADER.FIELDS (REFERENCES LIST-ID)] {{{}}}\r\n{references})\r\n",
                         references.len()
                     );
                 } else {
@@ -6498,7 +6507,7 @@ mod fake_server {
                     if query.contains("REFERENCES") {
                         let header = format!("References: <root{uid}@example.com>\r\n\r\n");
                         items.push_str(&format!(
-                            " BODY[HEADER.FIELDS (REFERENCES)] {{{}}}\r\n{header}",
+                            " BODY[HEADER.FIELDS (REFERENCES LIST-ID)] {{{}}}\r\n{header}",
                             header.len()
                         ));
                     }
@@ -6525,7 +6534,6 @@ mod tests {
     };
     use crate::cache::ContentLimit;
     use imap_proto::{ContentDisposition, ContentEncoding, ContentType};
-    use mailparse::MailHeaderMap;
     use std::sync::mpsc::Receiver;
 
     /// Nothing else in the suite opens a TLS connection, so a dependency that
@@ -6559,6 +6567,7 @@ mod tests {
             seq,
             has_attachments: false,
             thread: ThreadIds::default(),
+            list_id: None,
         };
 
         StoredMessage {
@@ -6588,6 +6597,7 @@ mod tests {
             seq,
             has_attachments: false,
             thread: ThreadIds::default(),
+            list_id: None,
         };
 
         StoredMessage {
@@ -7682,6 +7692,15 @@ mod tests {
             command("ü \"a b\"", true).as_deref(),
             Some("UID SEARCH CHARSET UTF-8 X-GM-RAW {8}|ü \"a b\"")
         );
+        assert_eq!(
+            command("from:\"a b\" list:a.b\\ c", false).as_deref(),
+            Some(r#"UID SEARCH FROM "a b" HEADER "List-Id" "a.b\\" TEXT "c""#)
+        );
+        assert_eq!(
+            command("list:a.b from:ada", true).as_deref(),
+            Some(r#"UID SEARCH X-GM-RAW "list:a.b from:ada""#)
+        );
+        assert_eq!(command("from:", false), None);
         assert_eq!(command(" \"\" ", false), None);
         assert_eq!(command(" ", true), None);
     }
@@ -8247,6 +8266,7 @@ mod tests {
                 size: 100,
                 has_attachments: false,
                 thread: thread_of(uid),
+                list_id: None,
                 arrived: Some(1_767_261_600),
                 flags: Flags::default(),
                 labels: Vec::new(),
@@ -10006,10 +10026,11 @@ mod tests {
     fn a_fetch_response_says_what_the_message_answers() {
         // Servers write the name of the section with and without quotes.
         for section in [
-            "HEADER.FIELDS (REFERENCES)",
-            "HEADER.FIELDS (\"REFERENCES\")",
+            "HEADER.FIELDS (REFERENCES LIST-ID)",
+            "HEADER.FIELDS (\"REFERENCES\" \"LIST-ID\")",
         ] {
-            let header = "References: <root@example.com>\r\n <a@example.com>\r\n\r\n";
+            let header = "List-ID: The developers\r\n <dev.example.org>\r\n\
+                          References: <root@example.com>\r\n <a@example.com>\r\n\r\n";
             let line = format!(
                 "* 3 FETCH (UID 9 ENVELOPE (NIL \"Re: Hi\" NIL NIL NIL NIL NIL NIL \
                  \"<a@example.com>\" \"<b@example.com>\") BODY[{section}] {{{}}}\r\n{header})\r\n",
@@ -10024,15 +10045,17 @@ mod tests {
                 stored.message.thread.ancestors,
                 ["root@example.com", "a@example.com"]
             );
+            assert_eq!(stored.message.list_id.as_deref(), Some("dev.example.org"));
         }
 
         // Without the header, In-Reply-To has to do.
-        let line = b"* 3 FETCH (UID 9 ENVELOPE (NIL \"Re: Hi\" NIL NIL NIL NIL NIL NIL \"<a@example.com>\" \"<b@example.com>\") BODY[HEADER.FIELDS (REFERENCES)] {2}\r\n\r\n)\r\n";
+        let line = b"* 3 FETCH (UID 9 ENVELOPE (NIL \"Re: Hi\" NIL NIL NIL NIL NIL NIL \"<a@example.com>\" \"<b@example.com>\") BODY[HEADER.FIELDS (REFERENCES LIST-ID)] {2}\r\n\r\n)\r\n";
         let (seq, attrs) = fetch_line(line);
         let stored = build_message_from_attrs(MailboxKind::Inbox, seq, &attrs)
             .expect("building the message")
             .expect("a FETCH with UID and ENVELOPE is a message");
         assert_eq!(stored.message.thread.ancestors, ["a@example.com"]);
+        assert_eq!(stored.message.list_id, None);
     }
 
     #[test]

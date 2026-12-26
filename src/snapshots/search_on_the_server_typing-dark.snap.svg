@@ -5,6 +5,6 @@
 <rect x="0" y="600" width="1000" height="20" fill="#d3d3d3"/>
 <text x="0" y="615" fill="#696969" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Personal • Inbox — 0 matches of 11 messages, message -/0, 0 scheduled — Loaded 11/11 messages in Inb</text>
 <text x="0" y="635" fill="#d3d7cf" textLength="270" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Find on the server: payable</text>
-<text x="270" y="635" fill="#888a85" textLength="660" lengthAdjust="spacingAndGlyphs" xml:space="preserve"> (&lt;Enter&gt; to search, &lt;Tab&gt; to search all folders, &lt;Esc&gt; to cancel)</text>
+<text x="270" y="635" fill="#888a85" textLength="730" lengthAdjust="spacingAndGlyphs" xml:space="preserve"> (&lt;Enter&gt; search, &lt;Tab&gt; search all folders, &lt;Esc&gt; cancel, &lt;^F&gt;/&lt;^L&gt; same </text>
 <rect x="270" y="620" width="10" height="20" fill="#d3d7cf" fill-opacity="0.4"/>
 </svg>
