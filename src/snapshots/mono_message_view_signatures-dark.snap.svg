@@ -24,7 +24,7 @@
 <text x="0" y="475" fill="#d3d7cf" textLength="30" lengthAdjust="spacingAndGlyphs" xml:space="preserve" opacity="0.6">-- </text>
 <text x="0" y="495" fill="#d3d7cf" textLength="50" lengthAdjust="spacingAndGlyphs" xml:space="preserve" opacity="0.6">Grace</text>
 <text x="0" y="535" fill="#d3d7cf" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Ada wrote:                                                                                          </text>
-<text x="0" y="575" fill="#d3d7cf" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">&gt; See you!                                                                                          </text>
+<text x="0" y="575" fill="#d3d7cf" textLength="100" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-style="italic">&gt; See you!</text>
 <text x="0" y="595" fill="#d3d7cf" textLength="50" lengthAdjust="spacingAndGlyphs" xml:space="preserve" opacity="0.6">&gt; -- </text>
 <text x="0" y="615" fill="#d3d7cf" textLength="50" lengthAdjust="spacingAndGlyphs" xml:space="preserve" opacity="0.6">&gt; Ada</text>
 <rect x="0" y="620" width="1000" height="20" fill="#d3d7cf"/>

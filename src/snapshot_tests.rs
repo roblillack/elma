@@ -306,6 +306,46 @@ fn message_view_signatures() {
     assert_mono_svg("mono_message_view_signatures", &mut app);
 }
 
+/// A review of a patch: quotes within quotes, and what the patch changes.
+#[test]
+fn message_view_patch() {
+    let mut app = message_view();
+    let text = "\
+Ada wrote:
+> Grace wrote:
+> > Does it have to be sorted?
+> It does. Here is what I have:
+>
+> diff --git a/engine.c b/engine.c
+> index 1234567..89abcde 100644
+> --- a/engine.c
+> +++ b/engine.c
+> @@ -1,3 +1,4 @@ int main(void)
+>  {
+> -\trun(cards);
+> +\tsort(cards);
+> +\trun(cards);
+
+Looks good:
+- one line less
++ two more
+
+>  }
+> --\x20
+> Ada
+
+--\x20
+Grace
+";
+    let view = app.app_mut().message_view_mut().expect("a message is open");
+    view.content.attachments.clear();
+    view.body[0].source = text.to_string();
+    view.body[0].document = None;
+    assert_on_screen(&app, "Invoice 2026-0342");
+    assert_svg("message_view_patch", &mut app);
+    assert_mono_svg("mono_message_view_patch", &mut app);
+}
+
 /// `.` toggles to the HTML the server actually sent.
 #[test]
 fn message_view_raw_html() {

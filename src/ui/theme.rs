@@ -50,6 +50,7 @@ use super::DisplayLabelKind;
 use crate::app::ProgressMode;
 use crate::calendar::Answer;
 use crate::model::MessageStatus;
+use crate::plaintext::Kind;
 
 /// Which palette the client draws with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -219,7 +220,52 @@ const HEADER_ON_LIGHT: Palette = Palette {
     ..PAPER
 };
 
+/// Quotes in a plain text, one color per level.  Red and green are left to patches.
+const QUOTES_ON_DARK: [Color; 3] = [Color::LightBlue, Color::LightYellow, Color::LightMagenta];
+/// Tango Sky Blue 3, Chocolate 3, and Plum 3.
+const QUOTES_ON_LIGHT: [Color; 3] = [
+    Color::Rgb(32, 74, 135),
+    Color::Rgb(143, 89, 2),
+    Color::Rgb(92, 53, 102),
+];
+
+/// An added line of a patch.  Darker than any green of Tango's, for text.
+const ADDED_ON_LIGHT: Color = Color::Rgb(40, 100, 0);
+
 impl Theme {
+    /// Text that is quoted `depth` times, starting at one.
+    pub fn quote_style(self, depth: usize) -> Style {
+        let level = depth.saturating_sub(1);
+        match self {
+            Self::Dark => Style::new().fg(QUOTES_ON_DARK[level % QUOTES_ON_DARK.len()]),
+            Self::Light => Style::new().fg(QUOTES_ON_LIGHT[level % QUOTES_ON_LIGHT.len()]),
+            Self::Mono if level.is_multiple_of(2) => Style::new().add_modifier(Modifier::ITALIC),
+            Self::Mono => Style::new().add_modifier(Modifier::ITALIC | Modifier::DIM),
+        }
+    }
+
+    /// A line of a patch, unless it looks like the text around it.
+    pub fn patch_style(self, kind: Kind) -> Option<Style> {
+        let style = Style::new();
+        let style = match (kind, self) {
+            (Kind::Text | Kind::Signature | Kind::Context, _) => return None,
+            (Kind::FileHeader, Self::Mono) => {
+                style.add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+            }
+            (Kind::FileHeader, _) => style.add_modifier(Modifier::BOLD),
+            (Kind::HunkHeader, Self::Dark) => style.fg(Color::LightCyan),
+            (Kind::HunkHeader, Self::Light) => style.fg(PAPER.accent),
+            (Kind::HunkHeader, Self::Mono) => style.add_modifier(Modifier::UNDERLINED),
+            (Kind::Added, Self::Dark) => style.fg(Color::LightGreen),
+            (Kind::Added, Self::Light) => style.fg(ADDED_ON_LIGHT),
+            (Kind::Added, Self::Mono) => style.add_modifier(Modifier::BOLD),
+            (Kind::Removed, Self::Dark) => style.fg(Color::LightRed),
+            (Kind::Removed, Self::Light) => style.fg(PAPER.hot),
+            (Kind::Removed, Self::Mono) => style.add_modifier(Modifier::DIM),
+        };
+        Some(style)
+    }
+
     /// A signature in an open message.
     pub fn signature_style(self) -> Style {
         match self {
@@ -615,6 +661,13 @@ impl Surface {
 mod tests {
     use super::*;
 
+    const PATCH: [Kind; 4] = [
+        Kind::FileHeader,
+        Kind::HunkHeader,
+        Kind::Added,
+        Kind::Removed,
+    ];
+
     /// Every style a popup can be drawn with, for the tests that have to hold
     /// them all to one rule.
     fn every_style(surface: Surface) -> Vec<(&'static str, Style)> {
@@ -678,7 +731,12 @@ mod tests {
             ),
             ("label", theme.chip_style(DisplayLabelKind::Normal, false)),
             ("flash", theme.flash_style()),
+            ("quote", theme.quote_style(1)),
+            ("nested quote", theme.quote_style(2)),
         ];
+        for kind in PATCH {
+            styles.push(("patch", theme.patch_style(kind).unwrap()));
+        }
         for status in [
             MessageStatus::New,
             MessageStatus::Read,
@@ -788,6 +846,19 @@ mod tests {
                     Theme::Mono.row_style(*other, false),
                     "{status:?} and {other:?} are drawn the same way"
                 );
+            }
+        }
+    }
+
+    /// The parts of a patch are told apart from each other, and from the quote or
+    /// the signature they may be next to.
+    #[test]
+    fn patches_and_quotes_stay_apart() {
+        for theme in [Theme::Dark, Theme::Light, Theme::Mono] {
+            let mut styles = vec![Style::new(), theme.quote_style(1), theme.quote_style(2)];
+            styles.extend(PATCH.map(|kind| theme.patch_style(kind).unwrap()));
+            for (index, style) in styles.iter().enumerate() {
+                assert!(!styles[..index].contains(style), "{theme:?}: {style:?}");
             }
         }
     }

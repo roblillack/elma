@@ -601,6 +601,14 @@ knows the elements that Gmail, Outlook, Apple Mail, Thunderbird, Proton Mail,
 Zoho, Zimbra, Evolution, and some others put around theirs. The raw view (`u`)
 shows everything as it is.
 
+### Quotes and patches
+
+In plain text messages, every level of quotes has a color of its own. Patches are
+recognized as well, also within quotes and with answers in between: added and
+removed lines, the `@@` lines, and the names of the files stand out. Elma goes by
+the number of lines a patch says it has, so other text that starts with `+` or `-`
+is left alone. Without color, bold, faint, italic, and underlined text take over.
+
 ### Key bindings
 
 - `?` or `F1` lists the keys of the current view. While composing, `?` is text in a field, and `F1` works everywhere.

@@ -1,6 +1,7 @@
-//! Finds the signatures in messages, to show them less prominently.
+//! Finds the signatures in HTML messages, to show them less prominently.  For those
+//! in plain text, see [`crate::plaintext`].
 //!
-//! In HTML there is no standard for them, only what mail programs put around
+//! There is no standard for them, only what mail programs put around
 //! theirs.  Where one starts and ends is marked with invisible characters in the
 //! text, as these make it through the conversion to styled lines.
 
@@ -251,71 +252,6 @@ fn dim(span: &mut Span, style: Style) {
     span.style.fg = color.or(style.fg);
 }
 
-/// The lines of a plain text, with signatures in `style`.
-pub(crate) fn text_lines(text: &str, style: Style) -> Vec<Line<'static>> {
-    let is_signature = find_in_text(text);
-    text.lines()
-        .zip(is_signature)
-        .map(|(line, is_signature)| match is_signature {
-            true => Line::styled(line.to_string(), style),
-            false => Line::raw(line.to_string()),
-        })
-        .collect()
-}
-
-/// How often a line is quoted, and the rest of it.
-fn split_quote_marks(line: &str) -> (usize, &str) {
-    let mut depth = 0;
-    let mut rest = line;
-    while let Some(quoted) = rest.strip_prefix('>') {
-        depth += 1;
-        rest = quoted.strip_prefix(' ').unwrap_or(quoted);
-    }
-    (depth, rest)
-}
-
-/// Which lines belong to a signature.  It starts with a line that consists of two
-/// dashes and a space (RFC 3676, section 4.3), and goes on until the end of the
-/// message or the quote it is in.
-fn find_in_text(text: &str) -> Vec<bool> {
-    let lines: Vec<_> = text.lines().map(split_quote_marks).collect();
-    let mut found = vec![false; lines.len()];
-    let mut start: Option<(usize, usize)> = None;
-    for (idx, &(depth, line)) in lines.iter().enumerate() {
-        if let Some((first, signature_depth)) = start
-            && depth != signature_depth
-        {
-            start = None;
-            if depth > signature_depth {
-                let introduction = introduction(&lines[first + 1..idx]);
-                found[idx - introduction..idx].fill(false);
-            }
-        }
-        if start.is_none() && line == "-- " {
-            start = Some((idx, depth));
-        }
-        found[idx] = start.is_some();
-    }
-    found
-}
-
-/// The number of lines at the end that say where the quote below them is from.
-fn introduction(lines: &[(usize, &str)]) -> usize {
-    let is_blank = |line: &&(usize, &str)| line.1.trim().is_empty();
-    let blank = lines.iter().rev().take_while(is_blank).count();
-    let text = &lines[..lines.len() - blank];
-    if !text
-        .last()
-        .is_some_and(|line| line.1.trim_end().ends_with(':'))
-    {
-        return 0;
-    }
-    let count = text.iter().rev().take_while(|line| !is_blank(line)).count();
-    // Without an empty line above, it can't be told from the signature.
-    let count = if count == text.len() { 1 } else { count };
-    blank + count
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -391,36 +327,5 @@ mod tests {
         let dimmed = dimmed.filter(|span| span.style.fg == Some(Color::Gray));
         let dimmed: Vec<_> = dimmed.map(|span| span.content.trim()).collect();
         assert_eq!(dimmed.concat(), "RobB¹ site", "{lines:?}");
-    }
-
-    #[test]
-    fn a_line_with_two_dashes_and_a_space_starts_a_signature() {
-        let dimmed = |text: &str| -> Vec<String> {
-            let found = find_in_text(text);
-            let lines = text.lines().zip(found).filter(|(_, is_found)| *is_found);
-            lines.map(|(line, _)| line.to_string()).collect()
-        };
-        assert_eq!(
-            dimmed("Hello\r\n-- \r\nRob\r\n\r\nBerlin\r\n"),
-            ["-- ", "Rob", "", "Berlin"]
-        );
-        for text in [
-            "Hello\n--\nRob",
-            "Hello\n--- \nRob",
-            " -- \nRob",
-            "a -- \nb",
-        ] {
-            assert!(dimmed(text).is_empty(), "{text}");
-        }
-        assert_eq!(
-            dimmed("Yes\n> Hi\n> -- \n> Jane\nNo\n>> a\n>> -- \n>> b\n> c"),
-            ["> -- ", "> Jane", ">> -- ", ">> b"]
-        );
-        // The signature may be above the quote.
-        assert_eq!(
-            dimmed("Yes\n\n-- \nRob\n\nOn Monday,\nJane wrote:\n\n> Hi\n\nBye"),
-            ["-- ", "Rob", ""]
-        );
-        assert_eq!(dimmed("-- \nRob\nJane wrote:\n> Hi"), ["-- ", "Rob"]);
     }
 }
