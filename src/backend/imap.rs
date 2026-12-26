@@ -45,7 +45,7 @@ use rustls_platform_verifier::ConfigVerifierExt;
 use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     ops::RangeBounds,
     pin::Pin,
     str,
@@ -681,6 +681,9 @@ const FETCH_AHEAD_QUERY: &str = "(FLAGS INTERNALDATE RFC822.SIZE ENVELOPE UID \
      BODY.PEEK[HEADER.FIELDS (REFERENCES)])";
 /// How many matches of a search are fetched ahead of the backfill.
 const MAX_FETCHED_AHEAD: usize = 500;
+/// How many messages are moved with one command.  Whoever wants to use the
+/// connection meanwhile has to wait for that long, and so does the progress bar.
+const MAX_MOVED_AT_ONCE: usize = 100;
 /// Format of the IMAP `INTERNALDATE` attribute (RFC 3501 section 2.3.3).
 const INTERNAL_DATE_FORMAT: &str = "%d-%b-%Y %H:%M:%S %z";
 /// How many times [`ImapInner::drain_exists`] re-enters
@@ -920,7 +923,7 @@ struct ImapInner {
     /// replacement holding its own idea of what had been reported would connect
     /// happily and leave the warning standing on screen for good.
     sync_trouble_reported: AtomicBool,
-    /// Serialises action processing so that only one [`process_action`] call
+    /// Serialises action processing so that only one [`process_actions`] step
     /// runs at a time.  Without this, concurrent batches (e.g. an immediate
     /// flag-change batch and a regular move batch) can race: one task's
     /// [`start_idle_loop`] may re-take the IMAP session before the other
@@ -1633,26 +1636,12 @@ impl MailBackend for ImapBackend {
 
     /// Schedule a batch of actions on the internal runtime.
     ///
-    /// Each action is processed sequentially so we can interleave the IMAP commands
-    /// with pauses in the IDLE loop.  The returned channel yields an [`ActionStatus`]
-    /// per action, mirroring the contract defined in [`MailBackend`].
+    /// The returned channel yields an [`ActionStatus`] per action,
+    /// mirroring the contract defined in [`MailBackend`].
     fn apply_actions(&self, actions: Vec<Action>) -> Result<mpsc::Receiver<ActionStatus>> {
         let (tx, rx) = mpsc::channel();
-        let runtime = Arc::clone(&self.inner.runtime);
         let inner = Arc::clone(&self.inner);
-
-        runtime.spawn(async move {
-            for action in actions {
-                let result = Arc::clone(&inner)
-                    .process_action(action.clone())
-                    .await
-                    .map_err(|err| format!("{err:#}"));
-                if tx.send(ActionStatus { action, result }).is_err() {
-                    break;
-                }
-            }
-        });
-
+        self.inner.runtime.spawn(inner.process_actions(actions, tx));
         Ok(rx)
     }
 
@@ -3838,22 +3827,135 @@ impl ImapInner {
         Ok(())
     }
 
-    /// Pause the IDLE worker, apply `action`, then restart listening for updates.
-    async fn process_action(self: Arc<Self>, action: Action) -> Result<()> {
-        let _guard = self.action_lock.lock().await;
-        self.pause_idle().await?;
-        // A backfill that lost its connection retires the session and dials
-        // again on its own schedule.  An action landing in between finds no
-        // session at all, so it dials itself rather than failing.
-        let result = async {
-            self.ensure_connected().await?;
-            self.apply_action_internal(&action).await
+    /// Apply `actions` in order, those that amount to the same move with a
+    /// single command.
+    ///
+    /// IDLE stays off until all of them are through: starting and stopping it
+    /// takes as long as a move does.  Others who need the connection get their
+    /// turn between two commands.
+    async fn process_actions(
+        self: Arc<Self>,
+        actions: Vec<Action>,
+        statuses: mpsc::Sender<ActionStatus>,
+    ) {
+        let mut pending = VecDeque::from(actions);
+        // How many of those at the front have been refused as a group.
+        let mut refused = 0usize;
+
+        while !pending.is_empty() {
+            let _guard = self.action_lock.lock().await;
+            // A backfill that lost its connection retires the session and dials
+            // again on its own schedule.  An action landing in between finds no
+            // session at all, so it dials itself rather than failing.
+            let ready = async {
+                self.pause_idle().await?;
+                self.ensure_connected().await
+            }
+            .await;
+            let count = if ready.is_err() || refused > 0 {
+                1
+            } else {
+                self.count_movable_together(pending.make_contiguous()).await
+            };
+            refused = refused.saturating_sub(1);
+            let group: Vec<Action> = pending.drain(..count).collect();
+            let listed = self.listed_among(&group).await;
+
+            let result = async {
+                ready?;
+                match group.as_slice() {
+                    [action] => self.apply_action_internal(action).await,
+                    _ => self.move_together(&group).await,
+                }
+            }
+            .await
+            .with_context(|| format!("applying action {:?}", group[0].action_type));
+
+            // Part of a group may have moved all the same.
+            let left = match &result {
+                Err(_) if group.len() > 1 => self.listed_among(&group).await,
+                _ => HashSet::new(),
+            };
+            let has_moved = |action: &Action| {
+                listed.contains(&action.message_id) && !left.contains(&action.message_id)
+            };
+            let (done, failed): (Vec<_>, Vec<_>) = match &result {
+                Err(_) if group.len() > 1 => group.into_iter().partition(has_moved),
+                Err(_) => (Vec::new(), group),
+                Ok(()) => (group, Vec::new()),
+            };
+
+            let mut reports: Vec<_> = done.into_iter().map(|action| (action, Ok(()))).collect();
+            if let Err(err) = result {
+                if count > 1 && !is_connection_lost(&err) {
+                    // One message is enough for all of them to be refused.  On
+                    // their own, the others go through.
+                    log_backend_event("BACKEND", &format!("moving one by one: {err:?}"));
+                    refused = failed.len();
+                    for action in failed.into_iter().rev() {
+                        pending.push_front(action);
+                    }
+                } else {
+                    let reason = format!("{err:#}");
+                    reports.extend(failed.into_iter().map(|it| (it, Err(reason.clone()))));
+                }
+            }
+            for (action, result) in reports {
+                if statuses.send(ActionStatus { action, result }).is_err() {
+                    pending.clear();
+                    break;
+                }
+            }
+
+            if pending.is_empty()
+                && let Err(err) = self.start_idle_loop().await
+            {
+                log_backend_event("BACKEND", &format!("idle not restarted: {err:?}"));
+            }
         }
-        .await
-        .with_context(|| format!("applying action {:?}", action.action_type));
-        let restart = self.start_idle_loop().await;
-        restart?;
-        result
+    }
+
+    /// Those of the messages behind `actions` that are known in the open folder.
+    async fn listed_among(&self, actions: &[Action]) -> HashSet<MessageId> {
+        let state = self.state.lock().await;
+        let ids = actions.iter().map(|action| action.message_id);
+        ids.filter(|id| state.messages.contains_key(id)).collect()
+    }
+
+    /// How many of `actions`, from the first one on, a single `UID MOVE` can
+    /// take care of.  At least one, which need not be a move at all.
+    async fn count_movable_together(&self, actions: &[Action]) -> usize {
+        let folder_of = |action: &Action| message_location(action.message_id).map(|(it, _)| it);
+        let Some((first, folder)) = actions
+            .first()
+            .and_then(|first| Some((first, folder_of(first)?)))
+        else {
+            return 1;
+        };
+        // Without MOVE, it takes several commands that can fail halfway.
+        let is_move = self.features().moves
+            && matches!(
+                self.commands_for(first.action_type, folder)
+                    .await
+                    .as_deref(),
+                Ok([ActionCommand::Move(_)])
+            );
+        if !is_move {
+            return 1;
+        }
+
+        let state = self.state.lock().await;
+        // The others are moved without touching the list.
+        let is_listed = |action: &Action| state.messages.contains_key(&action.message_id);
+        actions
+            .iter()
+            .take(MAX_MOVED_AT_ONCE)
+            .take_while(|action| {
+                action.action_type == first.action_type
+                    && folder_of(action) == Some(folder)
+                    && is_listed(action) == is_listed(first)
+            })
+            .count()
     }
 
     /// Long-lived task that keeps notifications flowing via the IDLE extension,
@@ -4384,15 +4486,12 @@ impl ImapInner {
         let id = action.message_id;
         let (folder, uid) =
             message_location(id).ok_or_else(|| anyhow!("message {id} names no folder"))?;
-        let commands = {
-            let labels = self.labels.lock().await;
-            ActionCommand::for_action(action.action_type, folder, &labels, self.features().gmail)?
-        };
+        let commands = self.commands_for(action.action_type, folder).await?;
 
         let open = *self.current_mailbox.lock().await;
         // A search can be ahead of the backfill.
         if folder != open || !self.is_listed(id).await {
-            return self.apply_in_folder(folder, open, uid, &commands).await;
+            return self.apply_in_folder(folder, open, &[uid], &commands).await;
         }
 
         for command in commands {
@@ -4405,7 +4504,37 @@ impl ImapInner {
         Ok(())
     }
 
-    /// Run `commands` on `uid` in `folder`, which is not the folder the session
+    async fn commands_for(
+        &self,
+        action_type: ActionType,
+        folder: MailboxKind,
+    ) -> Result<Vec<ActionCommand>> {
+        let labels = self.labels.lock().await;
+        ActionCommand::for_action(action_type, folder, &labels, self.features().gmail)
+    }
+
+    /// Apply `actions`, which [`Self::count_movable_together`] has found to be
+    /// one and the same move.
+    async fn move_together(&self, actions: &[Action]) -> Result<()> {
+        let ids: Vec<MessageId> = actions.iter().map(|action| action.message_id).collect();
+        let first = &actions[0];
+        let (folder, _) = message_location(first.message_id)
+            .ok_or_else(|| anyhow!("message {} names no folder", first.message_id))?;
+        let commands = self.commands_for(first.action_type, folder).await?;
+
+        let open = *self.current_mailbox.lock().await;
+        if folder == open
+            && let [ActionCommand::Move(target)] = commands.as_slice()
+            && self.is_listed(first.message_id).await
+        {
+            return self.move_messages(&ids, target).await;
+        }
+        let locations = ids.iter().filter_map(|id| message_location(*id));
+        let uids: Vec<u32> = locations.map(|(_, uid)| uid).collect();
+        self.apply_in_folder(folder, open, &uids, &commands).await
+    }
+
+    /// Run `commands` on `uids` in `folder`, which is not the folder the session
     /// has open.
     ///
     /// The UI goes on committing a batch after the user has moved to another
@@ -4418,7 +4547,7 @@ impl ImapInner {
         &self,
         folder: MailboxKind,
         open: MailboxKind,
-        uid: u32,
+        uids: &[u32],
         commands: &[ActionCommand],
     ) -> Result<()> {
         let folder_name = self.mailbox_name(folder).await?;
@@ -4430,15 +4559,16 @@ impl ImapInner {
 
         let result = async {
             self.select(session, &folder_name).await?;
+            let set = uid_set(uids);
             for command in commands {
                 match command {
-                    ActionCommand::Move(target) => self.move_uid(session, uid, target).await,
+                    ActionCommand::Move(target) => self.move_uids(session, uids, target).await,
                     ActionCommand::Flags(query) => {
-                        let command = format!("UID STORE {uid} {query}");
+                        let command = format!("UID STORE {set} {query}");
                         bounded(session.run_command_and_check_ok(command)).await
                     }
                     ActionCommand::Labels(query) => {
-                        let command = format!("UID STORE {uid} {query}");
+                        let command = format!("UID STORE {set} {query}");
                         bounded(session.run_command_and_check_ok(command)).await
                     }
                 }
@@ -4493,19 +4623,25 @@ impl ImapInner {
         result
     }
 
-    /// Move the message with `uid` out of the open mailbox to `target`.
-    async fn move_uid(&self, session: &mut AsyncSession, uid: u32, target: &str) -> Result<()> {
+    /// Move the messages with `uids` out of the open mailbox to `target`.
+    async fn move_uids(
+        &self,
+        session: &mut AsyncSession,
+        uids: &[u32],
+        target: &str,
+    ) -> Result<()> {
         let features = self.features();
+        let set = uid_set(uids);
         if features.moves {
-            return bounded(session.uid_mv(uid.to_string(), target)).await;
+            return bounded(session.uid_mv(&set, target)).await;
         }
 
-        bounded(session.uid_copy(uid.to_string(), target)).await?;
+        bounded(session.uid_copy(&set, target)).await?;
         let mark =
             |uids: &str, sign: char| format!("UID STORE {uids} {sign}FLAGS.SILENT (\\Deleted)");
-        bounded(session.run_command_and_check_ok(mark(&uid.to_string(), '+'))).await?;
+        bounded(session.run_command_and_check_ok(mark(&set, '+'))).await?;
         if features.uid_expunge {
-            return bounded(session.run_command_and_check_ok(format!("UID EXPUNGE {uid}"))).await;
+            return bounded(session.run_command_and_check_ok(format!("UID EXPUNGE {set}"))).await;
         }
 
         // EXPUNGE takes everything that is marked, and what another program
@@ -4514,7 +4650,7 @@ impl ImapInner {
         let others = bounded(session.uid_search("DELETED"))
             .await?
             .into_iter()
-            .filter(|other| *other != uid)
+            .filter(|other| !uids.contains(other))
             .map(|other| other.to_string())
             .collect::<Vec<_>>()
             .join(",");
@@ -4541,7 +4677,7 @@ impl ImapInner {
         let session = guard
             .as_mut()
             .ok_or_else(|| anyhow!("IMAP session is not available"))?;
-        let moved = self.move_uid(session, uid, target).await;
+        let moved = self.move_uids(session, &[uid], target).await;
         retire_if_lost(&mut guard, moved)
             .with_context(|| format!("moving message {message_id} to {target}"))?;
 
@@ -4569,6 +4705,57 @@ impl ImapInner {
             );
         }
         Ok(())
+    }
+
+    /// Move all of `ids`, which are in the open folder, with a single command.
+    ///
+    /// If that fails, those that have moved anyway are off the list.
+    async fn move_messages(&self, ids: &[MessageId], target: &str) -> Result<()> {
+        let mut guard = self.session.lock().await;
+        let session = guard
+            .as_mut()
+            .ok_or_else(|| anyhow!("IMAP session is not available"))?;
+        let uids: Vec<u32> = {
+            let state = self.state.lock().await;
+            let listed = ids.iter().filter_map(|id| state.messages.get(id));
+            listed.map(|stored| stored.uid).collect()
+        };
+        // Someone else has removed them in the meantime.
+        if uids.is_empty() {
+            return Ok(());
+        }
+
+        // Every EXPUNGE counts from where the one before it left off, so they
+        // are applied as they come in.
+        let command = format!("UID MOVE {} {}", uid_set(&uids), quoted(target)?);
+        let answered = self.run_for_outcome(session, &command).await;
+        let (exists, outcome) = retire_if_lost(&mut guard, answered)
+            .with_context(|| format!("moving {} messages to {target}", uids.len()))?;
+
+        if outcome.is_ok() {
+            // Those the server has not said a word about.
+            for id in ids {
+                let seq = {
+                    let state = self.state.lock().await;
+                    state.messages.get(id).map(|stored| stored.seq)
+                };
+                if let Some(seq) = seq {
+                    self.handle_expunge(seq).await;
+                }
+            }
+        }
+
+        // The move is over either way, so trouble here is only logged.
+        if let Some(session) = guard.as_mut() {
+            let drained = self.drain_exists(session, exists).await;
+            if let Err(err) = retire_if_lost(&mut guard, drained) {
+                log_backend_event(
+                    "BACKEND",
+                    &format!("EXISTS handling after a move failed: {err:?}"),
+                );
+            }
+        }
+        outcome.with_context(|| format!("moving {} messages to {target}", uids.len()))
     }
 
     async fn update_flags(&self, message_id: MessageId, query: &str) -> Result<()> {
@@ -5748,6 +5935,12 @@ fn check_outcome(status: &Status, information: Option<&str>) -> Result<()> {
     }
 }
 
+/// `uids` the way a command takes them.
+fn uid_set(uids: &[u32]) -> String {
+    let uids: Vec<String> = uids.iter().map(u32::to_string).collect();
+    uids.join(",")
+}
+
 /// `name` the way a command takes it.
 fn quoted(name: &str) -> Result<String> {
     if name.contains(['\r', '\n', '\0']) {
@@ -6050,6 +6243,8 @@ mod fake_server {
         pub(super) labels: HashMap<u32, &'static str>,
         /// Commands that begin like this are refused.
         pub(super) refuse: Option<&'static str>,
+        /// `UID MOVE` gets no further than this message.
+        pub(super) immovable: Option<u32>,
         /// Messages to remove while their UIDs are being listed.
         pub(super) removed_while_listing: Vec<u32>,
         /// Messages that arrive right after their UIDs have been listed, the
@@ -6384,6 +6579,21 @@ mod fake_server {
                     let seq = seq.expect("a message");
                     account.uids.remove(seq);
                     out.push_str(&format!("* {} EXPUNGE\r\n", seq + 1));
+                }
+                return out + &ok;
+            }
+            if let Some(rest) = command.strip_prefix("UID MOVE ") {
+                let (uids, _) = rest.split_once(' ').expect("a mailbox");
+                let mut out = String::new();
+                for uid in uids.split(',').map(|uid| uid.parse().expect("a UID")) {
+                    if account.immovable == Some(uid) {
+                        return format!("{out}{tag} NO not this one\r\n");
+                    }
+                    if let Some(seq) = account.uids.iter().position(|known| *known == uid) {
+                        account.uids.remove(seq);
+                        let count = account.uids.len();
+                        out.push_str(&format!("* {} EXPUNGE\r\n* {count} EXISTS\r\n", seq + 1));
+                    }
                 }
                 return out + &ok;
             }
@@ -7798,6 +8008,159 @@ mod tests {
         // Over the one that is only called like it.
         assert!(command("UID COPY 5 \"Receipts\""));
         assert!(command("UID EXPUNGE 5"));
+    }
+
+    /// The outcome of each of `actions`, by UID.
+    fn apply_all(backend: &ImapBackend, actions: Vec<Action>) -> Vec<(u32, bool)> {
+        let count = actions.len();
+        let statuses = backend.apply_actions(actions).expect("taken");
+        let status = |_| statuses.recv_timeout(Duration::from_secs(10));
+        let statuses = (0..count).map(status).map(|it| it.expect("a status"));
+        statuses
+            .map(|it| (it.action.message_id as u32, it.result.is_ok()))
+            .collect()
+    }
+
+    /// What has been sent since the last time, except for the listing of
+    /// messages.
+    fn take_changes(server: &FakeServer) -> Vec<String> {
+        let mut commands = std::mem::take(&mut server.account().commands);
+        commands.retain(|it| !it.contains("FETCH") && !it.contains("SEARCH"));
+        commands
+    }
+
+    fn server_that_moves(uids: impl IntoIterator<Item = u32>) -> FakeServer {
+        let server = FakeServer::start(uids);
+        server.account().capabilities = "IDLE MOVE";
+        server.account().folders = PLAIN_FOLDERS;
+        server
+    }
+
+    #[test]
+    fn messages_are_moved_together() {
+        let server = server_that_moves(1..=9);
+        let backend = plain_account(&server, server.address());
+        let (_snapshot, events) = backend.load_mailbox(MailboxKind::Inbox).expect("the inbox");
+        server.wait_for_idle();
+        server.account().commands.clear();
+
+        let action = |kind, uid| Action::new(kind, message_id(MailboxKind::Inbox, uid));
+        let file = ActionType::MoveToFolder {
+            from: MailboxKind::Inbox,
+            to: MailboxKind::Sent,
+        };
+        let actions = vec![
+            action(ActionType::Delete, 7),
+            action(ActionType::Delete, 2),
+            action(ActionType::Delete, 5),
+            action(file, 1),
+            action(file, 9),
+            action(ActionType::MarkAsRead, 3),
+        ];
+        let expected = [7, 2, 5, 1, 9, 3].map(|uid| (uid, true));
+        assert_eq!(apply_all(&backend, actions), expected);
+        server.wait_for_idle();
+        assert_eq!(
+            take_changes(&server),
+            [
+                "UID MOVE 7,2,5 \"INBOX.Trash\"",
+                "UID MOVE 1,9 \"INBOX.Sent\"",
+                "UID STORE 3 +FLAGS.SILENT (\\Seen)",
+                "IDLE",
+            ]
+        );
+
+        let removed: Vec<_> = events
+            .try_iter()
+            .filter_map(|event| match event {
+                BackendEvent::MessageDeleted(id) => Some(id as u32),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(removed, [7, 2, 5, 1, 9]);
+        let state = backend.inner.runtime.block_on(backend.inner.state.lock());
+        let uids: Vec<_> = state
+            .seq_to_id
+            .iter()
+            .map(|(seq, id)| (*seq, *id as u32))
+            .collect();
+        assert_eq!(uids, [(1, 3), (2, 4), (3, 6), (4, 8)]);
+        assert_eq!(state.expected_exists(), 4);
+    }
+
+    #[test]
+    fn a_message_that_cannot_be_moved_does_not_hold_up_the_others() {
+        let server = server_that_moves(1..=6);
+        server.account().immovable = Some(3);
+        let backend = plain_account(&server, server.address());
+        let (_snapshot, _events) = backend.load_mailbox(MailboxKind::Inbox).expect("the inbox");
+        server.wait_for_idle();
+        server.account().commands.clear();
+
+        let delete = |uid| Action::new(ActionType::Delete, message_id(MailboxKind::Inbox, uid));
+        let outcome = apply_all(&backend, (2..=5).map(delete).collect());
+        assert_eq!(outcome, [(2, true), (3, false), (4, true), (5, true)]);
+        server.wait_for_idle();
+        // What has moved before the refusal is not moved again.
+        assert_eq!(
+            take_changes(&server),
+            [
+                "UID MOVE 2,3,4,5 \"INBOX.Trash\"",
+                "UID MOVE 3 \"INBOX.Trash\"",
+                "UID MOVE 4 \"INBOX.Trash\"",
+                "UID MOVE 5 \"INBOX.Trash\"",
+                "IDLE",
+            ]
+        );
+        assert_eq!(server.account().uids, [1, 3, 6]);
+    }
+
+    #[test]
+    fn messages_are_moved_together_out_of_a_folder_that_is_not_open() {
+        let server = server_that_moves(1..=4);
+        let backend = plain_account(&server, server.address());
+        let (_snapshot, _events) = backend.load_mailbox(MailboxKind::Inbox).expect("the inbox");
+        let (_snapshot, _events) = backend.load_mailbox(MailboxKind::Sent).expect("the folder");
+        server.wait_for_idle();
+        server.account().commands.clear();
+
+        let delete = |uid| Action::new(ActionType::Delete, message_id(MailboxKind::Inbox, uid));
+        let outcome = apply_all(&backend, (1..=3).map(delete).collect());
+        assert_eq!(outcome, [(1, true), (2, true), (3, true)]);
+        server.wait_for_idle();
+        assert_eq!(
+            take_changes(&server),
+            [
+                "SELECT \"INBOX\"",
+                "UID MOVE 1,2,3 \"INBOX.Trash\"",
+                "SELECT \"INBOX.Sent\"",
+                "IDLE",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_large_batch_is_moved_in_parts() {
+        let count = MAX_MOVED_AT_ONCE as u32 + 50;
+        let server = server_that_moves(1..=count);
+        let backend = plain_account(&server, server.address());
+        let (snapshot, events) = backend.load_mailbox(MailboxKind::Inbox).expect("the inbox");
+        for _ in snapshot.messages.len()..count as usize {
+            wait_for(&events, new_uid);
+        }
+        server.wait_for_idle();
+        server.account().commands.clear();
+
+        let delete = |uid| Action::new(ActionType::Delete, message_id(MailboxKind::Inbox, uid));
+        let outcome = apply_all(&backend, (1..=count).map(delete).collect());
+        assert!(outcome.iter().all(|(_, is_done)| *is_done));
+        assert!(server.account().uids.is_empty());
+        let moved = take_changes(&server).into_iter();
+        let moved: Vec<_> = moved
+            .filter(|command| command.starts_with("UID MOVE"))
+            .map(|command| command.split(',').count())
+            .collect();
+        assert_eq!(moved, [MAX_MOVED_AT_ONCE, 50]);
     }
 
     #[test]

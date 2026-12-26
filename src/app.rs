@@ -5924,11 +5924,14 @@ impl App {
     /// Write operations (committing actions) take precedence over read operations
     /// (loading mailbox data) when both are active simultaneously.
     pub(crate) fn commit_indicator(&self) -> Option<(String, ProgressMode)> {
-        let write = self
-            .commit_progress
-            .as_ref()
-            .and_then(Self::format_progress);
-        if let Some(text) = write {
+        if let Some(progress) = &self.commit_progress
+            && let Some(mut text) = Self::format_progress(progress)
+        {
+            // With as few segments as there are, a large batch would look stuck.
+            if progress.total > 1 {
+                let completed = progress.completed.min(progress.total);
+                text.push_str(&format!(" {completed}/{}", progress.total));
+            }
             return Some((text, ProgressMode::Write));
         }
 
@@ -11913,6 +11916,30 @@ mod tests {
             assert_eq!(app.mailbox.messages.len(), 1, "the message stays listed");
             assert_eq!(app.mailbox.messages[0].status, before);
         }
+    }
+
+    #[test]
+    fn the_commit_indicator_counts_the_actions_of_a_batch() {
+        let backend = Arc::new(DeferredBackend::new());
+        let messages = (1..=12)
+            .map(|id| make_message(id, MessageStatus::Read))
+            .collect();
+        let mut app = test_app_with_backend(messages, Arc::clone(&backend) as Arc<dyn MailBackend>);
+        let indicator = |app: &App| app.commit_indicator().map(|(text, _)| text);
+
+        app.toggle_unread();
+        assert_eq!(indicator(&app).as_deref(), Some("[     ]"));
+        backend.complete_all();
+        app.poll_commit_updates();
+        assert_eq!(indicator(&app), None);
+
+        for id in 1..=10 {
+            app.schedule_action(ActionType::Delete, id, MessageStatus::Read);
+        }
+        app.commit_actions().unwrap();
+        assert_eq!(indicator(&app).as_deref(), Some("[     ] 0/10"));
+        app.commit_progress.as_mut().unwrap().completed = 3;
+        assert_eq!(indicator(&app).as_deref(), Some("[##   ] 3/10"));
     }
 
     // -- Concurrent staging while committing ----------------------------------
