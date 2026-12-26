@@ -521,13 +521,25 @@ On `imap` accounts, `Tab` goes back to the filter right after the folder. IMAP c
 search one folder at a time, and going through all of them would take most servers too
 long. To find a message there, open the folder it could be in and search that.
 
-What a query can say is up to the server:
+Two things can be asked for by name, with any account and in every kind of search:
+
+- `from:ada` finds what is in the name or address of the sender, `from:"Ada Lovelace"`
+  if there are blanks in it.
+- `list:dev.example.org` finds what came through a mailing list, by the id in its
+  `List-Id` header.
+
+You do not need to type these for the sender or the list of a message you have at hand:
+`*` and then `f` or `l` does that, in the list and in an open message. It starts with
+the messages that are loaded, `Tab` goes on to the server, and `Esc` shows everything
+again. In a search that is on the server already, it asks the server right away.
+
+What else a query can say is up to the server:
 
 - `gmail` accounts take everything Gmail's own search field does, such as
   `from:ada has:attachment older_than:1y`.
-- `jmap` accounts look for all of the words, and for `"quoted phrases"`. Servers may
+- `jmap` accounts look for all of the other words, and for `"quoted phrases"`. Servers may
   support more than that.
-- `imap` accounts look for all of the words and `"quoted phrases"`. A server without
+- `imap` accounts look for all of the other words and `"quoted phrases"`. A server without
   an index has to read the whole folder for that, which can take a while.
 
 On Gmail, a search in all folders goes through _All Mail_. If you have hidden that from
@@ -629,6 +641,7 @@ shows everything as it is.
   `d`, `y`, `!`, `m`, `l` and `$` work as in the list: scheduling an action opens the next message.
 - `n` / `p` in an open message go to the next/previous message of its thread, also if the list does not show threads or, in a search, that message.
 - `Ctrl+N` / `Ctrl+P` go to the next/previous thread, in the list and in an open message.
+- `*` narrows the list to what has something in common with the selected or open message, see [Searching](#searching): `* f` to the same sender, and `* l` to the same mailing list.
 - `Ctrl+Y` archives the whole [thread](#threads), `Ctrl+D` deletes it, and `Ctrl+U` takes that back or marks it as read or unread.
 - `t` shows threads or messages as they arrived, `:` folds the selected [thread](#threads), and `;` unfolds it.
 - `h` in an open message shows all of its headers.

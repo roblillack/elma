@@ -1452,6 +1452,18 @@ fn action_menu() {
     assert_svg("action_menu_message", &mut app);
 }
 
+/// `*` asks what the messages in the list are to have in common.
+#[test]
+fn filter_menu() {
+    let mut app = inbox();
+    app.char('*');
+    assert_on_screen(&app, "Mailing list (none)");
+    assert_svg("filter_menu", &mut app);
+
+    app.char('f');
+    assert_on_screen(&app, "from:");
+}
+
 /// People from the loaded messages are suggested under the field.
 #[test]
 fn compose_with_suggested_recipients() {

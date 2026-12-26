@@ -45,6 +45,8 @@ const MESSAGE_LIST: &[HelpSection] = &[
             ("Enter", "Open the message, or edit the draft"),
             ("Right", "Open the message"),
             ("/", "Search the list"),
+            ("* f", "Show only messages from the same sender"),
+            ("* l", "Show only messages from the same mailing list"),
             (
                 "Tab",
                 "Have the server search the folder, or all of them, or just filter",
@@ -126,6 +128,8 @@ const MESSAGE_VIEW: &[HelpSection] = &[
             ("S", "Save or open an attachment"),
             ("L", "List the links, and open one"),
             ("U", "Unsubscribe from the mailing list"),
+            ("* f", "List only messages from the same sender"),
+            ("* l", "List only messages from the same mailing list"),
             ("Esc, q, Left", "Close the message"),
         ],
     },

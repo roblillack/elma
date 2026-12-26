@@ -29,6 +29,7 @@ use crate::model::{
 use crate::mouse::{CaptureMouse, Click, Clicks, ReleaseMouse, WHEEL_STEP};
 use crate::openpgp::prompt::{PassphraseQueue, PassphraseRequest, PendingPassphrase};
 use crate::scroll::Scroll;
+use crate::search_query;
 use crate::shell::{self, Outcome};
 use crate::signatures;
 use crate::threads::{self, ListRow, MapRow, ThreadMap, ThreadSettings, WholeThread};
@@ -124,6 +125,7 @@ fn placeholder_message(seq: u32) -> Message {
         seq,
         has_attachments: false,
         thread: ThreadIds::default(),
+        list_id: None,
     }
 }
 
@@ -605,10 +607,7 @@ pub(crate) enum SearchSource<'a> {
 const THREADS_ARE_OFF: &str = "Threads are not shown. t shows them.";
 
 fn compute_filtered_indices(messages: &[Message], query: &str) -> Vec<usize> {
-    let terms: Vec<String> = query
-        .split_whitespace()
-        .map(|t| t.to_ascii_lowercase())
-        .collect();
+    let terms = search_query::parse(query);
     if terms.is_empty() {
         return (0..messages.len()).collect();
     }
@@ -619,19 +618,15 @@ fn compute_filtered_indices(messages: &[Message], query: &str) -> Vec<usize> {
             if msg.is_placeholder() {
                 return false;
             }
-            let sender_lower = msg.sender.to_ascii_lowercase();
-            let subject_lower = msg.subject.to_ascii_lowercase();
-            let recipients_lower: String = msg
-                .recipients
-                .iter()
-                .map(|r| r.to_ascii_lowercase())
-                .collect::<Vec<_>>()
-                .join(" ");
-            terms.iter().all(|term| {
-                sender_lower.contains(term.as_str())
-                    || subject_lower.contains(term.as_str())
-                    || recipients_lower.contains(term.as_str())
-            })
+            // Nothing that is typed goes across lines.
+            let text = format!(
+                "{}\n{}\n{}",
+                msg.sender,
+                msg.subject,
+                msg.recipients.join("\n")
+            );
+            let text = text.to_lowercase();
+            terms.iter().all(|term| term.matches(msg, &text))
         })
         .map(|(idx, _)| idx)
         .collect()
@@ -2956,6 +2951,16 @@ enum ShortcutAction {
     SwitchAccount(usize),
     /// Open the [`FolderPicker`], for a mailbox that has no key of its own.
     PickFolder,
+    /// Have the list show nothing but what the selected message has in common
+    /// with others.
+    FilterBy(InCommon),
+}
+
+/// What messages can have in common.
+#[derive(Clone, Copy)]
+enum InCommon {
+    Sender,
+    List,
 }
 
 pub(crate) struct ShortcutEntry<'a> {
@@ -2985,6 +2990,30 @@ impl ShortcutMenuState {
             menu: ShortcutMenu {
                 title: "Go to",
                 items,
+            },
+        }
+    }
+
+    fn filter_menu(message: &Message) -> Self {
+        // Has to fit on a narrow terminal.
+        const MAX_WIDTH: usize = 50;
+        let sender = shortened(&message.sender, MAX_WIDTH);
+        let list = match &message.list_id {
+            Some(id) => shortened(id, MAX_WIDTH),
+            None => "(none)".to_string(),
+        };
+        let item = |key, description, by| ShortcutItem {
+            key,
+            description,
+            action: ShortcutAction::FilterBy(by),
+        };
+        Self {
+            menu: ShortcutMenu {
+                title: "Show only",
+                items: vec![
+                    item('f', format!("From {sender}"), InCommon::Sender),
+                    item('l', format!("Mailing list {list}"), InCommon::List),
+                ],
             },
         }
     }
@@ -3588,6 +3617,10 @@ impl App {
                     self.open_account_menu();
                     return Ok(());
                 }
+                KeyCode::Char('*') => {
+                    self.open_filter_menu();
+                    return Ok(());
+                }
                 KeyCode::Char('?') | KeyCode::F(1) => {
                     self.open_help();
                     return Ok(());
@@ -3908,9 +3941,10 @@ impl App {
                     Some(ShortcutAction::PickFolder) => {
                         self.open_folder_picker(FolderPurpose::Open)
                     }
+                    Some(ShortcutAction::FilterBy(what)) => self.filter_by(what)?,
                     None => {
                         self.current_account_mut().mailbox.status_line =
-                            Some(format!("Unknown go to target: {ch}"));
+                            Some(format!("Unknown shortcut: {ch}"));
                     }
                 }
                 Ok(true)
@@ -3926,6 +3960,48 @@ impl App {
         self.pending_shortcut = Some(ShortcutMenuState::mailbox_menu());
         self.current_account_mut().mailbox.status_line =
             Some("Go to: press the highlighted key.".to_string());
+    }
+
+    /// Ask what the listed messages are to have in common with the open or
+    /// selected one.
+    fn open_filter_menu(&mut self) {
+        if let Some(message) = self.message_at_hand() {
+            self.pending_shortcut = Some(ShortcutMenuState::filter_menu(&message));
+        }
+    }
+
+    /// Search for what has the same sender or list as the open or selected
+    /// message, in place of any other search but in the same scope.
+    fn filter_by(&mut self, what: InCommon) -> Result<()> {
+        let Some(message) = self.message_at_hand() else {
+            return Ok(());
+        };
+        let query = match what {
+            InCommon::Sender => search_query::same_sender(&message),
+            InCommon::List => match search_query::same_list(&message) {
+                Some(query) => query,
+                None => {
+                    self.report("This message did not come through a mailing list.".to_string());
+                    return Ok(());
+                }
+            },
+        };
+
+        self.open_search();
+        if let Some(search) = self.search.as_mut() {
+            search.input = TextFieldState::default();
+            search.input.insert_str(&query);
+        }
+        self.message_view = None;
+        self.mailbox.status_line = None;
+        // The results of a search in all folders are replaced, unless the user
+        // decides against it.  The field keeps the focus then, as what is in it
+        // is not what they are for.
+        self.submit_search()?;
+        if self.results.is_none() {
+            self.rearrange_keeping(Some(message.id));
+        }
+        Ok(())
     }
 
     /// Pick the folder to move the open or selected message to.
@@ -4199,6 +4275,7 @@ impl App {
                 add(KeyCode::Char('l'), "Add or remove labels...");
             }
         }
+        add(KeyCode::Char('*'), "Show only this sender or list...");
         let may_have_html =
             view.is_none_or(|view| view.body.iter().any(|section| section.document.is_some()));
         if may_have_html {
@@ -11202,6 +11279,7 @@ mod tests {
             seq: id as u32,
             has_attachments: false,
             thread: ThreadIds::default(),
+            list_id: None,
         }
     }
 
@@ -13491,6 +13569,111 @@ mod tests {
         press(&mut account.app, KeyCode::Tab);
         assert_eq!(account.app.search_scope(), SearchScope::Loaded);
         assert_eq!(shown_ids(&account.app), [3]);
+    }
+
+    /// Messages 1 to 5, the odd ones from Ada and the first two through a list,
+    /// with the third selected.
+    fn mail_from_ada() -> Vec<Message> {
+        let mail = (1..=5).map(|id| {
+            let mut message = make_message(id, MessageStatus::Read);
+            message.sender = match id % 2 {
+                1 => "Ada <ada@example.com>".to_string(),
+                _ => "Hada <hada@example.com>".to_string(),
+            };
+            message.list_id = (id <= 2).then(|| "dev.example.org".to_string());
+            message
+        });
+        mail.collect()
+    }
+
+    #[test]
+    fn the_list_is_narrowed_to_the_sender_or_the_list() {
+        let mut app = test_app(mail_from_ada());
+        app.mailbox.selected = Some(2);
+        press(&mut app, KeyCode::Char('*'));
+        let menu = app.shortcut_menu().unwrap();
+        let entries: Vec<_> = menu.entries().map(|it| it.description).collect();
+        assert_eq!(
+            entries,
+            ["From Ada <ada@example.com>", "Mailing list (none)"]
+        );
+        press(&mut app, KeyCode::Char('l'));
+        assert!(app.search.is_none(), "there is no list");
+        let status = app.inbox_status_line().unwrap();
+        assert!(status.contains("mailing list"), "{status}");
+
+        press(&mut app, KeyCode::Char('*'));
+        press(&mut app, KeyCode::Char('f'));
+        assert_eq!(app.search_state().unwrap().0, "from:ada@example.com");
+        assert_eq!(shown_ids(&app), [1, 3, 5]);
+        assert_eq!(app.selected_message_id(), Some(3));
+
+        // One takes the place of the other, and the keys are those of the list.
+        press(&mut app, KeyCode::Up);
+        press(&mut app, KeyCode::Char('*'));
+        press(&mut app, KeyCode::Char('l'));
+        assert_eq!(app.search_state().unwrap().0, "list:dev.example.org");
+        assert_eq!(shown_ids(&app), [1, 2]);
+        assert_eq!(app.selected_message_id(), Some(1));
+
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(shown_ids(&app), [1, 2, 3, 4, 5]);
+        assert_eq!(app.selected_message_id(), Some(3), "where it was");
+    }
+
+    #[test]
+    fn an_open_message_is_closed_to_list_those_of_its_sender() {
+        let mut app = test_app(mail_from_ada());
+        app.mailbox.selected = Some(2);
+        press(&mut app, KeyCode::Enter);
+        pump_until(&mut app, "the message", |app| app.message_view.is_some());
+        press(&mut app, KeyCode::Char('*'));
+        press(&mut app, KeyCode::Char('l'));
+        assert!(app.message_view.is_some(), "it has no list");
+        press(&mut app, KeyCode::Char('*'));
+        press(&mut app, KeyCode::Char('f'));
+        assert!(app.message_view.is_none());
+        assert_eq!(shown_ids(&app), [1, 3, 5]);
+        assert_eq!(app.selected_message_id(), Some(3));
+    }
+
+    #[test]
+    fn a_search_on_the_server_is_narrowed_there() {
+        let (mut app, answers) = app_searching_the_server();
+        answers.send(Ok(vec![5])).unwrap();
+        settle_search(&mut app);
+        press(&mut app, KeyCode::Char('*'));
+        press(&mut app, KeyCode::Char('f'));
+        assert!(matches!(app.search_source(), SearchSource::Waiting(_)));
+        answers.send(Ok(vec![2, 5])).unwrap();
+        settle_search(&mut app);
+        assert_eq!(shown_ids(&app), [2, 5]);
+        assert_eq!(app.selected_message_id(), Some(5));
+    }
+
+    #[test]
+    fn the_results_of_all_folders_are_narrowed_in_all_folders() {
+        let mut account = WholeAccount::new();
+        account.search();
+        let app = &mut account.app;
+        app.mailbox.selected = Some(0);
+        press(app, KeyCode::Char('y'));
+        app.mailbox.selected = Some(0);
+
+        // What is scheduled comes first, and the user may think again.
+        press(app, KeyCode::Char('*'));
+        press(app, KeyCode::Char('f'));
+        press(app, KeyCode::Esc);
+        assert_eq!(shown_ids(app), [10, 3, 11]);
+        assert_eq!(app.search_state().unwrap(), ("from:sender-10", 14, true));
+
+        press(app, KeyCode::Enter);
+        press(app, KeyCode::Char('n'));
+        let found = make_message(10, MessageStatus::Read);
+        account.answer(vec![(found, MailboxKind::Archive)]);
+        let app = &account.app;
+        assert_eq!(shown_ids(app), [10]);
+        assert!(app.inbox_info_bar().contains("Search: from:sender-10"));
     }
 
     #[test]
