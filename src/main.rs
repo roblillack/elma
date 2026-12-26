@@ -18,6 +18,7 @@ mod model;
 mod mouse;
 mod openpgp;
 mod paths;
+mod plaintext;
 mod private_file;
 mod scroll;
 mod shell;

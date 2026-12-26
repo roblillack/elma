@@ -62,6 +62,8 @@ mod mouse;
 mod openpgp;
 #[path = "../../src/paths.rs"]
 mod paths;
+#[path = "../../src/plaintext.rs"]
+mod plaintext;
 #[path = "../../src/private_file.rs"]
 mod private_file;
 #[path = "../../src/scroll.rs"]

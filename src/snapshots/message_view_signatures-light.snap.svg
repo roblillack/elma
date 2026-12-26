@@ -35,7 +35,7 @@
 <text x="0" y="475" fill="#555753" textLength="30" lengthAdjust="spacingAndGlyphs" xml:space="preserve">-- </text>
 <text x="0" y="495" fill="#555753" textLength="50" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Grace</text>
 <text x="0" y="535" fill="#2e3436" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Ada wrote:                                                                                          </text>
-<text x="0" y="575" fill="#2e3436" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">&gt; See you!                                                                                          </text>
+<text x="0" y="575" fill="#204a87" textLength="100" lengthAdjust="spacingAndGlyphs" xml:space="preserve">&gt; See you!</text>
 <text x="0" y="595" fill="#555753" textLength="50" lengthAdjust="spacingAndGlyphs" xml:space="preserve">&gt; -- </text>
 <text x="0" y="615" fill="#555753" textLength="50" lengthAdjust="spacingAndGlyphs" xml:space="preserve">&gt; Ada</text>
 <rect x="0" y="620" width="1000" height="20" fill="#d3d3d3"/>

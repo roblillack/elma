@@ -21,6 +21,7 @@ use crate::model::{
     format_size, short_sender,
 };
 use crate::mouse::{Click, Clicks};
+use crate::plaintext;
 use crate::signatures;
 use crate::threads::MapRow;
 use crate::viewer;
@@ -1582,7 +1583,7 @@ fn render_compose_body(frame: &mut Frame<'_>, area: Rect, app: &mut App, surface
             // Shown as it goes out: what the formatting comes to without HTML
             // is exactly what is worth seeing before sending.
             let text = state.body_plain().unwrap_or_default();
-            let lines = signatures::text_lines(text, surface.muted_style());
+            let lines = plaintext::render(text, surface.background(), surface.muted_style());
             (focused, lines)
         } else {
             match viewer::render_document(state.body_text(), area.width, surface.background()) {
@@ -3331,8 +3332,9 @@ fn message_lines(
                     Err(err) => lines.push(Line::raw(format!("Failed to render FTML: {err}"))),
                 }
             }
-            None if !view.unformatted => lines.extend(signatures::text_lines(
+            None if !view.unformatted => lines.extend(plaintext::render(
                 &section.source,
+                theme,
                 theme.signature_style(),
             )),
             _ => lines.extend(
