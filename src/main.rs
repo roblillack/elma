@@ -54,7 +54,7 @@ use mailto::Mailto;
 use serde::Deserialize;
 use std::{
     fs,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     process::Stdio,
     sync::Arc,
     time::Duration,
@@ -483,8 +483,9 @@ impl ConfigFile {
 
         let raw = fs::read_to_string(path)
             .with_context(|| format!("unable to read configuration file {self}"))?;
-        let config = parse_config(&raw)
+        let mut config = parse_config(&raw)
             .with_context(|| format!("unable to parse configuration file {self}"))?;
+        config.folder = path.parent().map(Path::to_path_buf).unwrap_or_default();
         Ok(Some(config))
     }
 
@@ -567,6 +568,7 @@ fn accounts_from_config(config: Option<Config>, cache: Option<&Cache>) -> Result
     let mut first_usable = None;
     let mut errors = Vec::new();
     let mut problems = Vec::new();
+    let folder = config.folder;
     for (idx, entry) in config.accounts.into_iter().flatten().enumerate() {
         let label = account_label(&entry, idx);
         let signature_files = (entry.signature.clone(), entry.signature_text.clone());
@@ -575,7 +577,7 @@ fn accounts_from_config(config: Option<Config>, cache: Option<&Cache>) -> Result
                 let (signature, text) = signature_files;
                 // Mail can be sent without one.
                 let mut read = |path: Option<String>| {
-                    let content = read_signature(&path?);
+                    let content = read_signature(&path?, &folder);
                     content
                         .map_err(|err| {
                             problems.push(format!(
@@ -622,8 +624,17 @@ fn accounts_from_config(config: Option<Config>, cache: Option<&Cache>) -> Result
     }))
 }
 
-fn read_signature(path: &str) -> Result<String> {
+/// The content of a signature file.  A relative path starts at `folder`, the one
+/// with the configuration, and cannot lead out of it.
+fn read_signature(path: &str, folder: &Path) -> Result<String> {
     let path = expand_home(path);
+    if path.is_relative() && path.components().any(|part| part == Component::ParentDir) {
+        return Err(anyhow!(
+            "{} is a relative path with \"..\" in it",
+            path.display()
+        ));
+    }
+    let path = folder.join(path);
     fs::read_to_string(&path).with_context(|| format!("unable to read {}", path.display()))
 }
 
@@ -1406,6 +1417,9 @@ struct Config {
     plain_text_lists: Option<Vec<String>>,
     #[serde(alias = "accounts")]
     accounts: Option<Vec<AccountConfig>>,
+    /// The folder the file is in, where relative paths of signatures start.
+    #[serde(skip)]
+    folder: PathBuf,
 }
 
 impl Config {
@@ -1725,6 +1739,37 @@ mod tests {
             Signature::from_html("<b>Rob</b>")
         );
         assert!(accounts.problems.is_empty());
+    }
+
+    #[test]
+    fn a_relative_signature_is_looked_up_next_to_the_configuration() {
+        let folder = tempfile::tempdir().unwrap();
+        let configs = folder.path().join("elma");
+        fs::create_dir_all(configs.join("sigs")).unwrap();
+        for file in ["rob.txt", "elma/rob.txt", "elma/sigs/rob.txt"] {
+            fs::write(folder.path().join(file), file).unwrap();
+        }
+        let load = |signature: &str| {
+            let path = configs.join("config.toml");
+            let source = format!("[[accounts]]\nbackend = \"demo\"\nsignature = {signature:?}");
+            fs::write(&path, source).unwrap();
+            let config = ConfigFile::new(Some(path)).load().unwrap();
+            let mut accounts = accounts_from_config(config, None).unwrap().unwrap();
+            (accounts.accounts.remove(0).signature, accounts.problems)
+        };
+        for (path, content) in [
+            ("rob.txt", "elma/rob.txt"),
+            ("./sigs/rob.txt", "elma/sigs/rob.txt"),
+        ] {
+            let (signature, problems) = load(path);
+            assert_eq!(signature, Signature::from_text(content), "{path}");
+            assert!(problems.is_empty(), "{problems:?}");
+        }
+        for path in ["../rob.txt", "sigs/../rob.txt"] {
+            let (signature, problems) = load(path);
+            assert!(signature.is_none(), "{path}");
+            assert!(problems[0].contains("relative path"), "{problems:?}");
+        }
     }
 
     #[test]

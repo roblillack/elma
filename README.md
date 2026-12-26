@@ -673,9 +673,12 @@ description.
 **Signature.** An account can have a signature in HTML, in plain text, or both:
 
 ```toml
-signature = "~/.config/elma/signature.html"
-signature_text = "~/.config/elma/signature.txt"
+signature = "signature.html"
+signature_text = "signatures/private.txt"
 ```
+
+Relative paths start at the folder the configuration file is in, and cannot
+contain `..`. Absolute paths and those starting with `~/` work as well.
 
 In plain text, Elma puts the usual separator, a line with `-- `, above the
 signature, so the files don't need one.
