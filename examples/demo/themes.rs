@@ -1,5 +1,6 @@
 //! The pictures in `docs/themes/`: the message list, a message, and a
-//! reply, in each of the themes in `themes/`.
+//! reply, in the default theme, without color, and in each of the themes in
+//! `themes/`.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -22,26 +23,40 @@ const ROWS: u16 = 26;
 /// A theme for one of the two backgrounds, and the text and background color of
 /// the terminal it is made for.
 struct Variant {
-    file: &'static str,
-    kind: ThemeKind,
+    /// `default`, `mono`, or the name of a file.
+    name: &'static str,
+    background: ThemeKind,
     fg: &'static str,
     bg: &'static str,
 }
 
-const fn dark(file: &'static str, fg: &'static str, bg: &'static str) -> Variant {
-    let kind = ThemeKind::Dark;
-    Variant { file, kind, fg, bg }
+const fn dark(name: &'static str, fg: &'static str, bg: &'static str) -> Variant {
+    Variant {
+        name,
+        background: ThemeKind::Dark,
+        fg,
+        bg,
+    }
 }
 
-const fn light(file: &'static str, fg: &'static str, bg: &'static str) -> Variant {
-    let kind = ThemeKind::Light;
-    Variant { file, kind, fg, bg }
+const fn light(name: &'static str, fg: &'static str, bg: &'static str) -> Variant {
+    Variant {
+        name,
+        background: ThemeKind::Light,
+        fg,
+        bg,
+    }
 }
 
 /// What the demo is recorded in.
 const DEMO: Variant = light("tokyo-night", "#3354a8", "#e1e2e7");
 
-const VARIANTS: [Variant; 12] = [
+const VARIANTS: [Variant; 16] = [
+    // Tango, which is where the 16 colors of the terminal are from.
+    dark("default", "#d3d7cf", "#2e3436"),
+    light("default", "#2e3436", "#eeeeec"),
+    dark("mono", "#d3d7cf", "#2e3436"),
+    light("mono", "#2e3436", "#eeeeec"),
     dark("catppuccin", "#cdd6f4", "#1e1e2e"),
     light("catppuccin", "#4c4f69", "#eff1f5"),
     dark("dracula", "#f8f8f2", "#282a36"),
@@ -107,26 +122,33 @@ impl Variant {
 
     /// The terminal, with a client that is configured to use the theme.
     fn terminal(&self, themes: &Path) -> Result<TerminalTheme> {
-        let path = themes.join(self.file).with_extension("toml");
-        let config: Table = fs::read_to_string(&path)
-            .with_context(|| format!("failed to read {}", path.display()))?
-            .parse()?;
-        let settings = config["colors"].as_table().context("no colors")?;
-        let colors = Box::leak(Box::new(DEFAULT_COLORS.with(settings)?));
+        let theme = match self.name {
+            "default" => self.background.into(),
+            "mono" => ThemeKind::Mono.into(),
+            name => {
+                let path = themes.join(name).with_extension("toml");
+                let config: Table = fs::read_to_string(&path)
+                    .with_context(|| format!("failed to read {}", path.display()))?
+                    .parse()?;
+                let settings = config["colors"].as_table().context("no colors")?;
+                let colors = Box::leak(Box::new(DEFAULT_COLORS.with(settings)?));
+                Theme::new(self.background, colors)
+            }
+        };
         Ok(TerminalTheme::Custom {
             fg: self.fg,
             bg: self.bg,
-            theme: Theme::new(self.kind, colors),
+            theme,
         })
     }
 
     fn save(&self, recorder: &mut Recorder, pictures: &Path, view: &str) -> Result<()> {
-        let kind = match self.kind {
+        let background = match self.background {
             ThemeKind::Light => "light",
             _ => "dark",
         };
         recorder.still(
-            &pictures.join(format!("{}-{kind}-{view}.png", self.file)),
+            &pictures.join(format!("{}-{background}-{view}.png", self.name)),
             1.0,
         )
     }

@@ -1,5 +1,7 @@
 # Themes
 
+Without any configuration, Elma uses the [default](#default) theme, or [mono](#mono) if
+`NO_COLOR` is set. Both are built in. The others are files in [`themes/`](../themes).
 Try one of them with the demo mailbox:
 
 ```bash
@@ -16,11 +18,51 @@ theme = "gruvbox"
 What the settings in the files mean is in the [README](../README.md#your-own-colors).
 
 The text and the background of the message list and of messages are those of your
-terminal, so use the same theme there. Every theme has colors for both dark and light
-terminals, and Elma picks the right ones, or those for the `background` you configure.
+terminal, so use the same theme there. Every theme works on both dark and light
+terminals, and Elma picks the right colors, or those for the `background` you configure.
 
-Some colors differ a little from the original, where text would be hard to read
+Some colors differ a little from the original theme, where text would be hard to read
 otherwise. All pictures show the message list, a message, and a reply.
+
+## Default
+
+`theme = "default"`, which is what Elma uses if nothing else is configured.
+
+It only uses the 16 colors of the terminal, so it follows the palette you have set up
+there. The pictures show it with that of Tango. Which of the 16 are used for what depends
+on whether the background is dark or light.
+
+### Default on a dark terminal
+
+| | | |
+| --- | --- | --- |
+| ![The message list in the default theme on a dark terminal](themes/default-dark-list.png) | ![A message with quotes and a patch in the default theme on a dark terminal](themes/default-dark-message.png) | ![A reply in the default theme on a dark terminal](themes/default-dark-reply.png) |
+
+### Default on a light terminal
+
+| | | |
+| --- | --- | --- |
+| ![The message list in the default theme on a light terminal](themes/default-light-list.png) | ![A message with quotes and a patch in the default theme on a light terminal](themes/default-light-message.png) | ![A reply in the default theme on a light terminal](themes/default-light-reply.png) |
+
+## Mono
+
+`theme = "mono"`, which uses no color at all, just bold, faint, italic, underlined and
+reversed text.
+
+It is always used if the [`NO_COLOR`](https://no-color.org) environment variable is set,
+or with `--no-color`, whatever `theme` is configured.
+
+### Mono on a dark terminal
+
+| | | |
+| --- | --- | --- |
+| ![The message list in the mono theme on a dark terminal](themes/mono-dark-list.png) | ![A message with quotes and a patch in the mono theme on a dark terminal](themes/mono-dark-message.png) | ![A reply in the mono theme on a dark terminal](themes/mono-dark-reply.png) |
+
+### Mono on a light terminal
+
+| | | |
+| --- | --- | --- |
+| ![The message list in the mono theme on a light terminal](themes/mono-light-list.png) | ![A message with quotes and a patch in the mono theme on a light terminal](themes/mono-light-message.png) | ![A reply in the mono theme on a light terminal](themes/mono-light-reply.png) |
 
 ## Catppuccin
 

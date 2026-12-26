@@ -11,8 +11,8 @@
 //! the change.  Set `ELMA_DEMO_FRAMES=<dir>` to dump each frame as a PNG while
 //! working on the script.
 //!
-//! With `-- themes` behind it, the command takes the pictures of the themes in
-//! `themes/` instead, see [`themes`].
+//! With `-- themes` behind it, the command takes the pictures of all themes
+//! instead, see [`themes`].
 //!
 //! The story: a morning's mail is triaged -- two messages archived, two
 //! deleted, one reported as spam -- and the scheduled actions are committed in

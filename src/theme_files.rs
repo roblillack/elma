@@ -44,8 +44,8 @@ pub(crate) fn load(name: &str, folders: &[PathBuf]) -> Result<NamedTheme> {
             .map(|folder| folder.display().to_string())
             .collect();
         bail!(
-            "expected \"dark\", \"light\", \"mono\", \"auto\", or the name of a theme, \
-             but there is no {file} in {}",
+            "expected \"default\", \"mono\", or the name of a theme, but there is no {file} \
+             in {}",
             folders.join(", ")
         );
     };

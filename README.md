@@ -402,14 +402,16 @@ dark background. Say so in the configuration to skip the question:
 background = "light"
 ```
 
-`theme = "dark"` and `theme = "light"` do the same. `theme` can also be `"mono"`, see
-[below](#without-colour), or the name of a theme.
-
 #### Themes
 
-There are ready-made themes in [`themes/`](themes): Catppuccin, Dracula, Gruvbox, Nord,
-Solarized, and Tokyo Night. See [what they look like](docs/themes.md), or try one with
-the demo mailbox:
+| `theme` | |
+| --- | --- |
+| `"default"` | Used if nothing else is configured. Only uses the 16 colors of the terminal, so it follows the palette you have set up there. |
+| `"mono"` | No color at all. Always used if `NO_COLOR` is set or with `--no-color`, see [below](#without-colour). |
+| `"catppuccin"`, `"dracula"`, `"gruvbox"`, `"nord"`, `"solarized"`, `"tokyo-night"` | The ready-made themes in [`themes/`](themes), for terminals that use the same theme. |
+
+All of them work on dark and on light terminals. See [what they look
+like](docs/themes.md), or try one with the demo mailbox:
 
 ```bash
 cargo run -- --demo --config themes/gruvbox.toml
@@ -421,7 +423,10 @@ To use a theme, put its name in the configuration:
 theme = "gruvbox"
 ```
 
-Elma looks for a file with that name, here `gruvbox.toml`, in these folders, and takes
+`"dark"` and `"light"`, from before there was a `background` setting, still work and
+stand for the default theme on that background.
+
+For all but `"default"` and `"mono"`, Elma looks for a file with that name, here `gruvbox.toml`, in these folders, and takes
 the first one it finds:
 
 1. your own themes, in `~/.config/elma/themes/`,
@@ -432,8 +437,8 @@ the first one it finds:
 On Windows, that is `%APPDATA%\elma\themes`, and `%PROGRAMDATA%\elma\themes` for all
 users.
 
-The themes that come with Elma have colors for both dark and light terminals. Which ones
-are used depends on the background of the terminal, as above. To always use the light ones:
+Which colors of a theme are used, the dark or the light ones, depends on the background
+of the terminal, as above. To always use the light ones:
 
 ```toml
 theme = "gruvbox"

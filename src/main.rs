@@ -1420,9 +1420,8 @@ enum CachedContent {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
-    /// `dark`, `light`, `mono` for no colour at all, or `auto` to ask the
-    /// terminal -- which is the default.  Anything else is the name of a theme: see
-    /// [`theme_files`].
+    /// `default`, which is what it is without this, or `mono` for no colour at all.
+    /// Anything else is the name of a theme: see [`theme_files`].
     theme: Option<String>,
     /// Which of its colors a theme is drawn in: `dark`, `light`, or `auto` to ask
     /// the terminal, which is the default.
@@ -1696,7 +1695,12 @@ mod tests {
         let colors = |source| colors_from_config(&parse_config(source).unwrap(), &folders);
         let expected = |source: &str| DEFAULT_COLORS.with(&source.parse().unwrap()).unwrap();
 
-        for source in ["", "theme = \"light\"", "theme = \"mono\""] {
+        for source in [
+            "",
+            "theme = \"default\"",
+            "theme = \"light\"",
+            "theme = \"mono\"",
+        ] {
             assert_eq!(colors(source).unwrap(), DEFAULT_COLORS);
         }
         assert_eq!(

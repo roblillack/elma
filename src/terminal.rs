@@ -10,10 +10,10 @@
 //! answers that one, which is what makes it safe to stop reading.
 //!
 //! Two fallbacks stand behind the query, and the configuration stands in front
-//! of it: `background = "dark"` or `"light"` in the configuration, or the same as
-//! the `theme`, skips the handshake entirely.  So does anything that asks for no colour at all -- `--no-color`,
-//! `NO_COLOR`, `theme = "mono"` -- since what the background is does not matter
-//! to a client that is not going to paint anything over it.
+//! of it: `background = "dark"` or `"light"` in the configuration skips the
+//! handshake entirely.  So does anything that asks for no colour at all --
+//! `--no-color`, `NO_COLOR`, `theme = "mono"` -- since what the background is does
+//! not matter to a client that is not going to paint anything over it.
 
 use std::io::{self, IsTerminal, Read, Stdout, Write};
 use std::ops::{Deref, DerefMut};
@@ -74,10 +74,14 @@ pub enum Background {
 impl ThemePreference {
     /// Read a `theme = ...` value from the configuration file.
     ///
+    /// The default theme has colours for either background.  `auto`, `dark` and
+    /// `light` are from before there was a `background` to configure, and mean the
+    /// default theme on that one.
+    ///
     /// Anything else is the name of a theme, see [`crate::theme_files`].
     pub fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
-            "auto" | "" => Some(Self::Auto),
+            "default" | "auto" | "" => Some(Self::Auto),
             "dark" => Some(Self::Fixed(ThemeKind::Dark)),
             "light" => Some(Self::Fixed(ThemeKind::Light)),
             "mono" | "monochrome" => Some(Self::Fixed(ThemeKind::Mono)),
@@ -429,10 +433,9 @@ mod tests {
             ThemePreference::parse(" Light ").unwrap(),
             ThemePreference::Fixed(ThemeKind::Light)
         );
-        assert_eq!(
-            ThemePreference::parse("auto").unwrap(),
-            ThemePreference::Auto
-        );
+        for name in ["default", "auto"] {
+            assert_eq!(ThemePreference::parse(name), Some(ThemePreference::Auto));
+        }
     }
 
     #[test]
@@ -440,7 +443,7 @@ mod tests {
         let resolve =
             |theme, background| ThemePreference::resolve(false, theme, Some(background), false);
         let (dark, light) = (Background::Dark, Background::Light);
-        for theme in [None, Some("auto"), Some("solarized")] {
+        for theme in [None, Some("default"), Some("auto"), Some("solarized")] {
             for (background, expected) in [
                 (Background::Auto, ThemePreference::Auto),
                 (dark, ThemePreference::Fixed(ThemeKind::Dark)),
@@ -484,6 +487,7 @@ mod tests {
 
         for configured in [
             None,
+            Some("default"),
             Some("dark"),
             Some("light"),
             Some("auto"),
