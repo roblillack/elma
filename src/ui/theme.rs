@@ -6,22 +6,21 @@
 //! popup needs a surface of its own -- and which surface reads as "this window
 //! has focus" depends on what the terminal puts behind it.  On a light terminal
 //! the focused popup is the dark one; on a dark terminal it is the light one.
-//! Whatever the popup covers takes the tone closest to the terminal's own, so it
-//! recedes without disappearing:
+//! Whatever the popup covers takes the other one, which is closer to the terminal's
+//! own background, so it recedes without disappearing:
 //!
 //! ```text
 //!            focused              covered
 //!   light    INK (black)          PAPER (light grey)
-//!   dark     PAPER (light grey)   SLATE (dark grey)
+//!   dark     PAPER (light grey)   INK (black)
 //!   mono     heavy frame          faint, in a light frame
 //! ```
 //!
 //! Every colour a popup uses comes out of its [`Surface`] rather than being
 //! named at the call site, because a palette that reads on black -- bright
 //! yellow key hints, cyan labels -- washes out on light grey, and the other way
-//! round.  The accents are Tango's, the same palette the snapshot terminals are
-//! built from (see [`crate::test_harness::TerminalTheme`]): its bright variants
-//! on the dark surfaces, its dark ones on the light surface.
+//! round.  The accents are the terminal's own: the bright ones of its sixteen
+//! colours on the dark surface, the normal ones on the light surface.
 //!
 //! [`Theme::Mono`] is the same interface with the colour taken out.  It says
 //! everything the other two say in weight instead -- bold, faint, italics,
@@ -32,13 +31,13 @@
 //!   role                 coloured                     monochrome
 //!   ordinary text        the surface's own            the terminal's own
 //!   a dialog's name      blue, bold                   bold
-//!   a field's label      cyan or teal, bold           bold
+//!   a field's label      cyan or blue, bold           bold
 //!   a key, an error      red, bold                    bold
 //!   help, a placeholder  grey                         faint
 //!   a selected row       the accent, behind the text  reverse video
-//!   a focused field      a darker background          underlined
-//!   a header's name      cyan or teal                 italics
-//!   parts, attachments   cyan or teal                 faint
+//!   a focused field      a lighter background         underlined
+//!   a header's name      cyan or blue                 italics
+//!   parts, attachments   cyan or blue                 faint
 //!   the action bar       grey, along the top          reverse video
 //!   a covered popup      a background nearer the      faint, and framed in
 //!                        terminal's own               light rather than heavy
@@ -238,22 +237,23 @@ pub enum Surface {
     Mono(Focus),
 }
 
-/// Focused on a light terminal: white on black, framed in light grey.
+/// Focused on a light terminal, covered on a dark one: white on black.
+///
+/// This and [`PAPER`] are in the terminal's sixteen colours, like everything that
+/// is drawn by default, so what they look like is up to the user.  They are picked
+/// to read in the palettes terminals commonly come with: next to nothing does on
+/// the dark grey, which is why it is only behind text that is white or yellow.
 const INK: Palette = Palette {
     bg: Color::Black,
     fg: Color::White,
-    border: Color::Rgb(211, 211, 211),
-    label: Color::Cyan,
+    border: Color::Gray,
+    label: Color::LightCyan,
     title: Color::LightBlue,
-    warning: Color::Yellow,
-    // Tango's bright scarlet.  The normal one is dark enough against black that
-    // a lit key reads as a smudge.
+    warning: Color::LightYellow,
     key: Color::LightRed,
     accepted: Color::LightGreen,
-    tentative: Color::Yellow,
-    // Tango Aluminium 4.  Brighter than the DarkGray placeholders used to be,
-    // which on black were barely there.
-    muted: Color::Rgb(136, 138, 133),
+    tentative: Color::LightYellow,
+    muted: Color::Gray,
     field_bg: Color::DarkGray,
     selection_bg: Color::Cyan,
     selection_fg: Color::Black,
@@ -261,74 +261,47 @@ const INK: Palette = Palette {
 
 /// Covered on a light terminal, focused on a dark one: black on light grey.
 ///
-/// The background is the action bar's, so the search popup -- which is drawn on
-/// this surface in both themes -- goes on matching the bar it belongs to.
+/// The background is the action bar's, so the search popup goes on matching the bar
+/// it belongs to where it is drawn on this surface.
 const PAPER: Palette = Palette {
-    bg: Color::Rgb(211, 211, 211),
+    bg: Color::Gray,
     fg: Color::Black,
-    border: Color::Rgb(105, 105, 105),
-    label: Color::Rgb(0, 92, 94),
-    // Tango Sky Blue 3 and Chocolate 3: the dark ends of the palette, which are
-    // the only ones that hold up against a light grey.
-    title: Color::Rgb(32, 74, 135),
-    warning: Color::Rgb(143, 89, 2),
-    key: Color::Rgb(164, 0, 0),
-    // Tango Chameleon 3.
-    accepted: Color::Rgb(78, 154, 6),
-    // Tango Butter 3.
-    tentative: Color::Rgb(196, 160, 0),
-    muted: Color::Rgb(85, 87, 83),
-    field_bg: Color::Rgb(186, 189, 182),
-    selection_bg: Color::Rgb(0, 92, 94),
-    selection_fg: Color::Rgb(238, 238, 236),
-};
-
-/// Covered on a dark terminal: light grey on dark grey.
-///
-/// Lighter than any Tango dark background, so the box still reads as a box
-/// against the terminal it is drawn on.
-const SLATE: Palette = Palette {
-    bg: Color::Rgb(72, 72, 72),
-    fg: Color::Rgb(238, 238, 236),
-    border: Color::Rgb(136, 138, 133),
-    label: Color::LightCyan,
-    title: Color::LightBlue,
-    warning: Color::LightYellow,
-    key: Color::LightRed,
-    accepted: Color::LightGreen,
-    tentative: Color::LightYellow,
-    muted: Color::Rgb(186, 189, 182),
-    field_bg: Color::Rgb(95, 95, 95),
-    selection_bg: Color::Cyan,
-    selection_fg: Color::Black,
+    border: Color::DarkGray,
+    label: Color::Blue,
+    title: Color::Blue,
+    // Yellow is too pale for the light grey, and for white.
+    warning: Color::Magenta,
+    key: Color::Red,
+    accepted: Color::Green,
+    tentative: Color::Magenta,
+    muted: Color::DarkGray,
+    field_bg: Color::White,
+    selection_bg: Color::Blue,
+    selection_fg: Color::White,
 };
 
 /// What the client draws with unless the configuration says otherwise.
 pub static DEFAULT_COLORS: Colors = Colors {
     dark: Scheme {
-        bar_fg: Color::Rgb(105, 105, 105),
-        bar_bg: Color::Rgb(211, 211, 211),
+        bar_fg: Color::Black,
+        bar_bg: Color::Gray,
         selection_fg: None,
         selection_bg: None,
-        unread: Color::Red,
-        // Dark enough to read on either terminal.
-        archived: Color::Rgb(0, 139, 139),
+        unread: Color::LightRed,
+        archived: Color::Cyan,
         spam: Color::Magenta,
         label_fg: Color::Black,
-        label_bg: Color::Rgb(224, 224, 224),
+        label_bg: Color::Gray,
         special_label_fg: Color::White,
-        special_label_bg: Color::Rgb(64, 64, 64),
+        special_label_bg: Color::Blue,
         alert_fg: Color::White,
         alert_bg: Color::Red,
-        // The grey next to the terminal's own background.  From its sixteen
-        // colours, so that it follows the user's palette.
+        // The grey next to the terminal's own background.
         header_fg: Color::White,
         header_bg: Color::DarkGray,
         header_name: Color::LightCyan,
         details: Color::LightCyan,
-        // Tango Aluminium 4, the one grey that keeps its distance from both of
-        // the terminal's backgrounds.
-        muted: Color::Rgb(136, 138, 133),
+        muted: Color::Gray,
         signature: None,
         // Red and green are left to patches.
         quotes: Cow::Borrowed(&[Color::LightBlue, Color::LightYellow, Color::LightMagenta]),
@@ -337,47 +310,41 @@ pub static DEFAULT_COLORS: Colors = Colors {
         hunk: Color::LightCyan,
         link: Color::LightBlue,
         code: Color::LightMagenta,
-        code_bg: Color::Indexed(236),
+        code_bg: Color::DarkGray,
         focused: PAPER,
-        covered: SLATE,
+        covered: INK,
     },
     light: Scheme {
-        bar_fg: Color::Rgb(105, 105, 105),
-        bar_bg: Color::Rgb(211, 211, 211),
+        bar_fg: Color::Black,
+        bar_bg: Color::Gray,
         selection_fg: None,
         selection_bg: None,
         unread: Color::Red,
-        // Dark enough to read on either terminal.
-        archived: Color::Rgb(0, 139, 139),
+        // Cyan is too pale.
+        archived: Color::Blue,
         spam: Color::Magenta,
-        label_fg: Color::Black,
-        label_bg: Color::Rgb(224, 224, 224),
+        // The light grey is behind the headers already.
+        label_fg: Color::White,
+        label_bg: Color::DarkGray,
         special_label_fg: Color::White,
-        special_label_bg: Color::Rgb(64, 64, 64),
+        special_label_bg: Color::Blue,
         alert_fg: Color::White,
         alert_bg: Color::Red,
         header_fg: Color::Black,
         header_bg: Color::Gray,
-        header_name: PAPER.label,
-        details: PAPER.label,
-        // Tango Aluminium 4, the one grey that keeps its distance from both of
-        // the terminal's backgrounds.
-        muted: Color::Rgb(136, 138, 133),
+        header_name: Color::Blue,
+        details: Color::Blue,
+        muted: Color::DarkGray,
         // Dimming leaves too little contrast on a light background.
         signature: Some(Color::DarkGray),
-        // Tango Sky Blue 3, Chocolate 3, and Plum 3.
-        quotes: Cow::Borrowed(&[
-            Color::Rgb(32, 74, 135),
-            Color::Rgb(143, 89, 2),
-            Color::Rgb(92, 53, 102),
-        ]),
-        // Darker than any green of Tango's, for text.
-        added: Color::Rgb(40, 100, 0),
-        removed: PAPER.key,
-        hunk: PAPER.label,
+        // All that is dark enough and not left to patches.
+        quotes: Cow::Borrowed(&[Color::Blue, Color::Magenta]),
+        added: Color::Green,
+        removed: Color::Red,
+        hunk: Color::Cyan,
         link: Color::Blue,
         code: Color::Magenta,
-        code_bg: Color::Indexed(255),
+        code_bg: Color::Gray,
         focused: INK,
         covered: PAPER,
     },
@@ -1000,6 +967,26 @@ mod tests {
         styles
     }
 
+    /// The default theme is for every palette a terminal may have, so it names no
+    /// colour that is not part of it.
+    #[test]
+    fn the_default_colours_are_the_sixteen_of_the_terminal() {
+        fn check(name: &str, value: &Value) {
+            match value {
+                Value::Table(table) => table.iter().for_each(|(name, value)| check(name, value)),
+                Value::Array(colors) => colors.iter().for_each(|color| check(name, color)),
+                _ => {
+                    let color: Color = value.as_str().unwrap().parse().unwrap();
+                    assert!(
+                        !matches!(color, Color::Rgb(..) | Color::Indexed(_)),
+                        "{name} is {color}"
+                    );
+                }
+            }
+        }
+        check("", &Value::try_from(&DEFAULT_COLORS).unwrap());
+    }
+
     /// The point of the whole module: the popup taking keys never shares a
     /// background with the one underneath it, in either terminal.
     #[test]
@@ -1031,7 +1018,7 @@ mod tests {
     /// colour, which would make it invisible.
     #[test]
     fn no_colour_disappears_into_its_surface() {
-        for palette in [INK, PAPER, SLATE] {
+        for palette in [INK, PAPER] {
             for (role, colour) in [
                 ("fg", palette.fg),
                 ("border", palette.border),

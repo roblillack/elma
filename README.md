@@ -389,7 +389,7 @@ Elma draws its popups — compose, the dialogs, the shortcut menus — on a surf
 of their own, and which surface reads as “this window has the keys” depends on
 what the terminal puts behind it. On a light terminal the focused popup is dark
 and whatever it covers is light grey; on a dark terminal the focused popup is
-light grey and what it covers is dark grey. Either way the box taking your
+light grey and what it covers is black. Either way the box taking your
 keystrokes is the one that stands out.
 
 Which of the two the terminal is showing is worked out at startup, by asking the
