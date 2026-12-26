@@ -8,6 +8,10 @@ pub(crate) enum MenuCommand {
     CopyAsMarkdown,
     LoadRemoteContent,
     SaveMessage,
+    /// List nothing but messages from the same sender.
+    ShowSender,
+    /// The same for the mailing list.
+    ShowList,
 }
 
 /// How an item is done.

@@ -5,6 +5,7 @@
 
 use crate::model::Message;
 use lettre::message::Mailbox;
+use std::ops::Range;
 
 /// Something that a message has to have.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,12 +21,38 @@ pub(crate) enum Term<'a> {
 const FROM: &str = "from:";
 const LIST: &str = "list:";
 
+/// A [`Term`] as it was typed.
+struct Token<'a> {
+    /// Where it is in the query.
+    range: Range<usize>,
+    operator: Option<&'static str>,
+    /// Empty if it has yet to be typed.
+    value: &'a str,
+    is_quoted: bool,
+}
+
 /// Take `query` apart.  An operator without a value is left out, as it has yet
 /// to be typed.
 pub(crate) fn parse(query: &str) -> Vec<Term<'_>> {
-    let mut terms = Vec::new();
+    let tokens = tokens(query).into_iter();
+    tokens
+        .filter(|token| !token.value.is_empty())
+        .map(|token| match token.operator {
+            Some(FROM) => Term::From(token.value),
+            Some(_) => Term::List(token.value),
+            None => Term::Text {
+                text: token.value,
+                is_quoted: token.is_quoted,
+            },
+        })
+        .collect()
+}
+
+fn tokens(query: &str) -> Vec<Token<'_>> {
+    let mut tokens = Vec::new();
     let mut rest = query.trim_start();
     while !rest.is_empty() {
+        let start = query.len() - rest.len();
         let end = rest.find(|ch: char| ch.is_whitespace() || ch == '"');
         let (word, after) = rest.split_at(end.unwrap_or(rest.len()));
         let (operator, mut value) = split_operator(word);
@@ -37,20 +64,39 @@ pub(crate) fn parse(query: &str) -> Vec<Term<'_>> {
             (value, rest) = quoted.split_once('"').unwrap_or((quoted, ""));
             value = value.trim();
         }
-        rest = rest.trim_start();
-        if value.is_empty() {
-            continue;
-        }
-        terms.push(match operator {
-            Some(FROM) => Term::From(value),
-            Some(_) => Term::List(value),
-            None => Term::Text {
-                text: value,
-                is_quoted,
-            },
+        tokens.push(Token {
+            range: start..query.len() - rest.len(),
+            operator,
+            value,
+            is_quoted,
         });
+        rest = rest.trim_start();
     }
-    terms
+    tokens
+}
+
+/// `query` with `term` added, which is from [`same_sender`] or [`same_list`].
+/// It takes the place of any other with the same operator.
+pub(crate) fn narrowed(query: &str, term: &str) -> String {
+    let (operator, _) = split_operator(term);
+    let mut narrowed = String::new();
+    let mut end = 0;
+    for token in tokens(query) {
+        if token.operator.is_some() && token.operator == operator {
+            narrowed.push_str(&query[end..token.range.start]);
+            end = query.len() - query[token.range.end..].trim_start().len();
+        }
+    }
+    narrowed.push_str(&query[end..]);
+    let mut narrowed = narrowed.trim().to_string();
+    // Or else the term would become a part of the phrase.
+    if narrowed.matches('"').count() % 2 == 1 {
+        narrowed.push('"');
+    }
+    if !narrowed.is_empty() {
+        narrowed.push(' ');
+    }
+    narrowed + term
 }
 
 fn split_operator(word: &str) -> (Option<&'static str>, &str) {
@@ -195,6 +241,26 @@ mod tests {
                 text("b c", true),
             ]
         );
+    }
+
+    #[test]
+    fn a_term_is_added_to_what_was_typed() {
+        for (query, expected) in [
+            ("", "from:ada"),
+            ("plan ", "plan from:ada"),
+            ("from:", "from:ada"),
+            ("from:bob", "from:ada"),
+            ("a FROM:\"Bob B\" b from:bob list:x", "a b list:x from:ada"),
+            // What only some servers understand stays as it is.
+            (
+                "subject:\"to do\" -from:bob",
+                "subject:\"to do\" -from:bob from:ada",
+            ),
+            ("\"to do", "\"to do\" from:ada"),
+            ("from:\"Bob", "from:ada"),
+        ] {
+            assert_eq!(narrowed(query, "from:ada"), expected, "{query}");
+        }
     }
 
     #[test]
