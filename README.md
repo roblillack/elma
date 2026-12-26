@@ -398,10 +398,12 @@ answer fall back to the `COLORFGBG` environment variable, and then to assuming a
 dark background. Say so in the configuration to skip the question:
 
 ```toml
-# "dark", "light", "mono", "auto" to ask the terminal, or the name of a theme, see
-# below. Default: auto.
-theme = "light"
+# "dark", "light", or "auto" to ask the terminal. Default: auto.
+background = "light"
 ```
+
+`theme = "dark"` and `theme = "light"` do the same. `theme` can also be `"mono"`, see
+[below](#without-colour), or the name of a theme.
 
 #### Themes
 
@@ -431,7 +433,12 @@ On Windows, that is `%APPDATA%\elma\themes`, and `%PROGRAMDATA%\elma\themes` for
 users.
 
 A theme may have colors for dark and for light terminals. Which ones are used depends on
-the background of the terminal, as above.
+the background of the terminal, as above. To always use the light ones:
+
+```toml
+theme = "gruvbox"
+background = "light"
+```
 
 #### Your own colors
 
