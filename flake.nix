@@ -30,10 +30,15 @@
               ./Cargo.lock
               ./src
               ./examples
+              ./themes
             ];
           };
 
           cargoLock.lockFile = ./Cargo.lock;
+
+          postInstall = ''
+            install -Dm644 themes/*.toml -t $out/share/elma/themes
+          '';
 
           meta = {
             inherit (cargoToml.package) description;

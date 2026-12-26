@@ -1,7 +1,9 @@
 # Dracula, https://draculatheme.com
 #
-# Try it with `elma --demo --config themes/dracula.toml`, and copy it to your own
-# configuration to keep it. It is made for terminals that use the same theme:
+# Try it with `elma --demo --config themes/dracula.toml`. To keep it, copy it to
+# `~/.config/elma/themes/`, and put `theme = "dracula"` in your configuration.
+#
+# It is made for terminals that use the same theme:
 #
 #   dark:   #f8f8f2 on #282a36
 

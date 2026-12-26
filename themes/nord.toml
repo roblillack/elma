@@ -1,7 +1,9 @@
 # Nord, https://www.nordtheme.com
 #
-# Try it with `elma --demo --config themes/nord.toml`, and copy it to your own
-# configuration to keep it. It is made for terminals that use the same theme:
+# Try it with `elma --demo --config themes/nord.toml`. To keep it, copy it to
+# `~/.config/elma/themes/`, and put `theme = "nord"` in your configuration.
+#
+# It is made for terminals that use the same theme:
 #
 #   dark:   #e5e9f0 on #2e3440
 

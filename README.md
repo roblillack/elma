@@ -308,6 +308,7 @@ Elma follows the [XDG Base Directory Specification][xdg], on macOS as well:
 | What | Where | On Windows |
 | --- | --- | --- |
 | Configuration | `$XDG_CONFIG_HOME/elma/config.toml` | `%APPDATA%\elma` |
+| [Themes](#themes) | `$XDG_CONFIG_HOME/elma/themes` | `%APPDATA%\elma\themes` |
 | People you have written to | `$XDG_STATE_HOME/elma/recipients.toml` | `%LOCALAPPDATA%\elma` |
 | Commands you have piped messages to | `$XDG_STATE_HOME/elma/commands` | `%LOCALAPPDATA%\elma` |
 | Tokens of JMAP accounts | `$XDG_STATE_HOME/elma/oauth.toml` | `%LOCALAPPDATA%\elma` |
@@ -397,7 +398,8 @@ answer fall back to the `COLORFGBG` environment variable, and then to assuming a
 dark background. Say so in the configuration to skip the question:
 
 ```toml
-# "dark", "light", "mono", or "auto" to ask the terminal. Default: auto.
+# "dark", "light", "mono", "auto" to ask the terminal, or the name of a theme, see
+# below. Default: auto.
 theme = "light"
 ```
 
@@ -405,16 +407,37 @@ theme = "light"
 
 There are ready-made themes in [`themes/`](themes/README.md), with screenshots of each:
 Catppuccin, Dracula, Gruvbox, Nord, Solarized, and Tokyo Night. Try one with the demo
-mailbox, and copy the content of the file to your configuration to keep it:
+mailbox:
 
 ```bash
 cargo run -- --demo --config themes/gruvbox.toml
 ```
 
+To use a theme, put its name in the configuration:
+
+```toml
+theme = "gruvbox"
+```
+
+Elma looks for a file with that name, here `gruvbox.toml`, in these folders, and takes
+the first one it finds:
+
+1. your own themes, in `~/.config/elma/themes/`,
+2. those for all users, in `elma/themes/` within each folder of `$XDG_DATA_DIRS`, which
+   are `/usr/local/share` and `/usr/share` if it is not set,
+3. those that came with Elma, in `share/elma/themes/` next to the `bin` folder it is in.
+
+On Windows, that is `%APPDATA%\elma\themes`, and `%PROGRAMDATA%\elma\themes` for all
+users.
+
+A theme may have colors for dark and for light terminals. Which ones are used depends on
+the background of the terminal, as above.
+
 #### Your own colors
 
-Every color can be changed, separately for dark and for light terminals. What is
-left out keeps its default:
+Every color can be changed, separately for dark and for light terminals, in the
+configuration or in a theme of your own. The configuration comes before the theme, and
+what is in neither keeps its default:
 
 ```toml
 [colors.dark]

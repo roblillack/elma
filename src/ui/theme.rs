@@ -374,9 +374,9 @@ pub static DEFAULT_COLORS: Colors = Colors {
 };
 
 impl Colors {
-    /// The default ones with what the `[colors]` section changes about them.
-    pub fn from_config(settings: &Table) -> Result<Self> {
-        let mut colors = Table::try_from(&DEFAULT_COLORS)?;
+    /// These ones with what a `[colors]` section changes about them.
+    pub fn with(&self, settings: &Table) -> Result<Self> {
+        let mut colors = Table::try_from(self)?;
         merge(&mut colors, settings)?;
         Ok(colors.try_into()?)
     }
@@ -1083,7 +1083,7 @@ mod tests {
     }
 
     fn configured(settings: &str) -> Result<Colors> {
-        Colors::from_config(&settings.parse().unwrap())
+        DEFAULT_COLORS.with(&settings.parse().unwrap())
     }
 
     /// Every setting there is, by the tables it is in and its name.

@@ -1,14 +1,19 @@
 # Themes
 
-Each of these files is a configuration of its own, so a theme can be tried out with
-the demo mailbox before you decide:
+Try one of them with the demo mailbox:
 
 ```bash
 elma --demo --config themes/gruvbox.toml
 ```
 
-To keep it, copy the content of the file to the end of your own `config.toml`. What
-the settings mean is in the [README](../README.md#your-own-colors).
+To keep it, copy the file to `~/.config/elma/themes/`, unless it was installed along
+with Elma, and put its name in your `config.toml`:
+
+```toml
+theme = "gruvbox"
+```
+
+What the settings in the files mean is in the [README](../README.md#your-own-colors).
 
 The text and the background of the message list and of messages are those of your
 terminal, so use the same theme there. If a theme has colors for both dark and light

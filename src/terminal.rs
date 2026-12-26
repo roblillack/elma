@@ -62,17 +62,14 @@ pub enum ThemePreference {
 impl ThemePreference {
     /// Read a `theme = ...` value from the configuration file.
     ///
-    /// Anything else is an error rather than a silent fallback: a typo in the
-    /// key would otherwise show up only as the wrong colours.
-    pub fn parse(value: &str) -> Result<Self> {
+    /// Anything else is the name of a theme, see [`crate::theme_files`].
+    pub fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
-            "auto" | "" => Ok(Self::Auto),
-            "dark" => Ok(Self::Fixed(ThemeKind::Dark)),
-            "light" => Ok(Self::Fixed(ThemeKind::Light)),
-            "mono" | "monochrome" => Ok(Self::Fixed(ThemeKind::Mono)),
-            other => Err(anyhow::anyhow!(
-                "theme: expected \"dark\", \"light\", \"mono\" or \"auto\", found \"{other}\""
-            )),
+            "auto" | "" => Some(Self::Auto),
+            "dark" => Some(Self::Fixed(ThemeKind::Dark)),
+            "light" => Some(Self::Fixed(ThemeKind::Light)),
+            "mono" | "monochrome" => Some(Self::Fixed(ThemeKind::Mono)),
+            _ => None,
         }
     }
 
@@ -86,24 +83,13 @@ impl ThemePreference {
     /// only ask for a dark theme's layout to be drawn with its palette
     /// stripped, which is the one combination that reads worse than either.
     ///
-    /// A misspelt theme is still reported rather than swallowed, so that
-    /// running with `NO_COLOR` set does not quietly hide a typo that will
-    /// surface on some other machine.
-    pub fn resolve(
-        no_colour_flag: bool,
-        configured: Option<&str>,
-        no_colour_env: bool,
-    ) -> Result<Self> {
-        let preference = match configured {
-            Some(value) => Self::parse(value)?,
-            None => Self::default(),
-        };
-
+    /// A theme that is picked by its name has colours for either background, so
+    /// which ones to use is left to the terminal.
+    pub fn resolve(no_colour_flag: bool, configured: Option<&str>, no_colour_env: bool) -> Self {
         if no_colour_flag || no_colour_env {
-            return Ok(Self::Fixed(ThemeKind::Mono));
+            return Self::Fixed(ThemeKind::Mono);
         }
-
-        Ok(preference)
+        configured.and_then(Self::parse).unwrap_or_default()
     }
 }
 
@@ -419,12 +405,13 @@ mod tests {
         );
     }
 
-    /// A misspelt theme is worth an error: silently drawing in the other one
-    /// looks like a bug in the client rather than a typo in the file.
     #[test]
-    fn an_unknown_theme_is_rejected() {
-        let error = ThemePreference::parse("solarized").expect_err("unknown theme");
-        assert!(error.to_string().contains("solarized"), "{error}");
+    fn anything_else_is_the_name_of_a_theme() {
+        assert_eq!(ThemePreference::parse("solarized"), None);
+        assert_eq!(
+            ThemePreference::resolve(false, Some("solarized"), false),
+            ThemePreference::Auto
+        );
     }
 
     /// Either way of saying "no colour" says it, whatever else is configured:
@@ -437,10 +424,16 @@ mod tests {
             ThemePreference::Fixed(ThemeKind::Mono)
         );
 
-        for configured in [None, Some("dark"), Some("light"), Some("auto")] {
+        for configured in [
+            None,
+            Some("dark"),
+            Some("light"),
+            Some("auto"),
+            Some("nord"),
+        ] {
             for (flag, env) in [(true, false), (false, true), (true, true)] {
                 assert_eq!(
-                    ThemePreference::resolve(flag, configured, env).unwrap(),
+                    ThemePreference::resolve(flag, configured, env),
                     ThemePreference::Fixed(ThemeKind::Mono),
                     "{configured:?} with --no-color={flag} and NO_COLOR={env}"
                 );
@@ -453,24 +446,13 @@ mod tests {
     #[test]
     fn the_configured_theme_decides_when_colour_is_allowed() {
         assert_eq!(
-            ThemePreference::resolve(false, Some("light"), false).unwrap(),
+            ThemePreference::resolve(false, Some("light"), false),
             ThemePreference::Fixed(ThemeKind::Light)
         );
         assert_eq!(
-            ThemePreference::resolve(false, None, false).unwrap(),
+            ThemePreference::resolve(false, None, false),
             ThemePreference::Auto
         );
-    }
-
-    /// A typo is worth reporting however the run was started: hiding it under
-    /// `NO_COLOR` would leave it to surface on some other machine.
-    #[test]
-    fn a_misspelt_theme_survives_resolution() {
-        for (flag, env) in [(false, false), (false, true), (true, true)] {
-            let error =
-                ThemePreference::resolve(flag, Some("greyscale"), env).expect_err("unknown theme");
-            assert!(error.to_string().contains("greyscale"), "{error}");
-        }
     }
 
     #[test]

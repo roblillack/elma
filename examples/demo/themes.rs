@@ -13,7 +13,7 @@ use crate::app::AccountDescriptor;
 use crate::mailbox::DemoBackend;
 use crate::recorder::Recorder;
 use crate::test_harness::{TerminalTheme, TestApp};
-use crate::ui::{Theme, ThemeKind, theme::Colors};
+use crate::ui::{Theme, ThemeKind, theme::DEFAULT_COLORS};
 
 /// The size of the terminal in the pictures.
 const COLUMNS: u16 = 90;
@@ -102,7 +102,7 @@ impl Variant {
             .with_context(|| format!("failed to read {}", path.display()))?
             .parse()?;
         let settings = config["colors"].as_table().context("no colors")?;
-        let colors = Box::leak(Box::new(Colors::from_config(settings)?));
+        let colors = Box::leak(Box::new(DEFAULT_COLORS.with(settings)?));
         Ok(TerminalTheme::Custom {
             fg: self.fg,
             bg: self.bg,

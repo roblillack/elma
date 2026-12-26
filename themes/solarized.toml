@@ -1,7 +1,9 @@
 # Solarized, https://ethanschoonover.com/solarized/
 #
-# Try it with `elma --demo --config themes/solarized.toml`, and copy it to your own
-# configuration to keep it. It is made for terminals that use the same theme:
+# Try it with `elma --demo --config themes/solarized.toml`. To keep it, copy it to
+# `~/.config/elma/themes/`, and put `theme = "solarized"` in your configuration.
+#
+# It is made for terminals that use the same theme:
 #
 #   dark:   #93a1a1 on #002b36
 #   light:  #586e75 on #fdf6e3

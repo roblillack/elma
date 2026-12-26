@@ -1,7 +1,9 @@
 # Tokyo Night, https://github.com/folke/tokyonight.nvim
 #
-# Try it with `elma --demo --config themes/tokyo-night.toml`, and copy it to your own
-# configuration to keep it. It is made for terminals that use the same theme:
+# Try it with `elma --demo --config themes/tokyo-night.toml`. To keep it, copy it to
+# `~/.config/elma/themes/`, and put `theme = "tokyo-night"` in your configuration.
+#
+# It is made for terminals that use the same theme:
 #
 #   dark:   #c0caf5 on #1a1b26 (Night)
 #   light:  #3354a8 on #e1e2e7 (Day)

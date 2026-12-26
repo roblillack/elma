@@ -1,7 +1,9 @@
 # Catppuccin, https://catppuccin.com
 #
-# Try it with `elma --demo --config themes/catppuccin.toml`, and copy it to your own
-# configuration to keep it. It is made for terminals that use the same theme:
+# Try it with `elma --demo --config themes/catppuccin.toml`. To keep it, copy it to
+# `~/.config/elma/themes/`, and put `theme = "catppuccin"` in your configuration.
+#
+# It is made for terminals that use the same theme:
 #
 #   dark:   #cdd6f4 on #1e1e2e (Mocha)
 #   light:  #4c4f69 on #eff1f5 (Latte)
