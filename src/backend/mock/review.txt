@@ -1,0 +1,53 @@
+On Tuesday, Jordan Klein wrote:
+> On Monday, Riley Nguyen wrote:
+> > Casey Ortiz wrote:
+> > > Can we have threads folded from the start?
+> > I would rather not. Most of mine are two messages long.
+> Then let's only fold the long ones.
+
+That works for me, thanks! Two remarks:
+
+> diff --git a/src/threads.rs b/src/threads.rs
+> index 5ae93b8..015a733 100644
+> --- a/src/threads.rs
+> +++ b/src/threads.rs
+> @@ -5,13 +5,16 @@ pub struct Settings {
+>      pub folded: bool,
+>  }
+>  
+> +/// Shorter ones fit on the screen anyway.
+> +const MIN_FOLDED: usize = 5;
+> +
+>  impl Thread {
+>      pub fn is_folded(&self, settings: &Settings) -> bool {
+> -        settings.folded
+> +        settings.folded && self.messages.len() >= MIN_FOLDED
+>      }
+
+Five is fine as a default, but I would like to have a setting for it.
+
+>      /// What the row of a folded thread says about the rest of it.
+>      pub fn note(&self) -> String {
+> -        format!("[+{}]", self.messages.len())
+> +        format!("[+{}]", self.messages.len() - 1)
+>      }
+>  }
+
+Good catch. This underflows for an empty thread, though. How about:
+
+diff --git a/src/threads.rs b/src/threads.rs
+--- a/src/threads.rs
++++ b/src/threads.rs
+@@ -19,3 +19,3 @@ impl Thread {
+     pub fn note(&self) -> String {
+-        format!("[+{}]", self.messages.len() - 1)
++        format!("[+{}]", self.messages.len().saturating_sub(1))
+     }
+
+With that:
+
+Reviewed-by: Riley Nguyen <riley.nguyen@mock.example>
+
+-- 
+Riley Nguyen
+Mock Industries
