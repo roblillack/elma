@@ -47,7 +47,7 @@ use crate::backend::{
 use crate::cache::{Cache, ContentLimit};
 use crate::compose_body::Signature;
 use crate::mouse::{Click, Clicks};
-use crate::terminal::{Screen, ThemePreference};
+use crate::terminal::{Background, Screen, ThemePreference};
 use crate::threads::{ThreadOrder, ThreadSettings};
 use crate::ui::theme::{Colors, DEFAULT_COLORS};
 use crate::welcome::Choice;
@@ -119,8 +119,10 @@ fn main() -> Result<()> {
     let theme = ThemePreference::resolve(
         no_colour,
         config.as_ref().and_then(|config| config.theme.as_deref()),
+        config.as_ref().and_then(|config| config.background),
         terminal::no_colour_in_env(),
-    );
+    )
+    .with_context(|| format!("invalid theme in {config_file}"))?;
 
     let colors = match &config {
         Some(config) => {
@@ -1411,6 +1413,9 @@ struct Config {
     /// terminal -- which is the default.  Anything else is the name of a theme: see
     /// [`theme_files`].
     theme: Option<String>,
+    /// Which of its colors a theme is drawn in: `dark`, `light`, or `auto` to ask
+    /// the terminal, which is the default.
+    background: Option<Background>,
     /// What to draw with instead of the default colors: see [`Colors`].
     colors: Option<toml::Table>,
     /// Whether to take clicks and the wheel, which keeps the terminal from
@@ -1646,6 +1651,21 @@ mod tests {
         let source = "[colors.dark]\nunread = \"208\"\n\n[colors.dark.focused]\nbg = \"black\"";
         let colors = DEFAULT_COLORS.with(&settings(source).unwrap()).unwrap();
         assert_ne!(colors, DEFAULT_COLORS);
+    }
+
+    #[test]
+    fn the_background_is_dark_light_or_auto() {
+        let background = |source| parse_config(source).map(|config| config.background);
+        assert_eq!(background("").unwrap(), None);
+        for (source, expected) in [
+            ("background = \"dark\"", Background::Dark),
+            ("background = \"light\"", Background::Light),
+            ("background = \"auto\"", Background::Auto),
+        ] {
+            assert_eq!(background(source).unwrap(), Some(expected));
+        }
+        let error = background("background = \"black\"").unwrap_err();
+        assert!(error.to_string().contains("black"), "{error}");
     }
 
     #[test]

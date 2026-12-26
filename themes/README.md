@@ -17,7 +17,7 @@ What the settings in the files mean is in the [README](../README.md#your-own-col
 
 The text and the background of the message list and of messages are those of your
 terminal, so use the same theme there. If a theme has colors for both dark and light
-terminals, Elma picks the right ones. A theme that is only for dark terminals changes
+terminals, Elma picks the right ones, or those for the `background` you configure. A theme that is only for dark terminals changes
 nothing on a light one.
 
 Some colors differ a little from the original, where text would be hard to read
