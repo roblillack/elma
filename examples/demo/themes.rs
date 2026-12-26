@@ -38,6 +38,9 @@ const fn light(file: &'static str, fg: &'static str, bg: &'static str) -> Varian
     Variant { file, kind, fg, bg }
 }
 
+/// What the demo is recorded in.
+const DEMO: Variant = light("tokyo-night", "#3354a8", "#e1e2e7");
+
 const VARIANTS: [Variant; 12] = [
     dark("catppuccin", "#cdd6f4", "#1e1e2e"),
     light("catppuccin", "#4c4f69", "#eff1f5"),
@@ -50,8 +53,13 @@ const VARIANTS: [Variant; 12] = [
     dark("solarized", "#93a1a1", "#002b36"),
     light("solarized", "#586e75", "#fdf6e3"),
     dark("tokyo-night", "#c0caf5", "#1a1b26"),
-    light("tokyo-night", "#3354a8", "#e1e2e7"),
+    DEMO,
 ];
+
+/// The terminal the demo is recorded on, given the folder with the `themes`.
+pub fn demo_terminal(themes: &Path) -> Result<TerminalTheme> {
+    DEMO.terminal(themes)
+}
 
 /// Save the pictures of all `themes` in the folder `pictures`.
 pub fn record(themes: &Path, pictures: &Path) -> Result<()> {

@@ -91,7 +91,7 @@ pub(crate) enum TerminalTheme {
     Dark,
     Light,
     /// One with other colours, and a client that is configured to match it.
-    /// Only the pictures of the themes are taken with it.
+    /// Only the demo and the pictures of the themes are recorded with it.
     #[allow(dead_code)]
     Custom {
         fg: &'static str,

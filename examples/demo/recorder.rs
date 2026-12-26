@@ -37,10 +37,6 @@ const METRICS: CellMetrics = CellMetrics {
     baseline: 14,
 };
 
-/// The terminal the recording is of.  Both halves of every snapshot are
-/// checked either way; this only decides which one the README shows.
-pub const THEME: TerminalTheme = TerminalTheme::Light;
-
 /// How much larger than the GIF a still is rendered: the SVG is resolution
 /// independent, and a screenshot is looked at closer than an animation.
 pub const STILL_SCALE: f32 = 2.0;

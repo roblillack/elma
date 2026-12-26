@@ -1077,8 +1077,8 @@ actions, open the invoice that is left and save its PDF, then answer the
 colleague who asked for a document with that document attached, archive her
 message and commit that too. The story is `examples/demo/main.rs`, the mail it
 works through `examples/demo/mailbox.rs`, and the camera that rasterises the
-SVG frames into a GIF `examples/demo/recorder.rs` — which is also where the
-recorded terminal theme is chosen. Along the way the script saves four of its
+SVG frames into a GIF `examples/demo/recorder.rs`. It is recorded in the light colors of
+Tokyo Night, which is chosen in `examples/demo/themes.rs`. Along the way the script saves four of its
 moments, at twice the GIF's resolution, as the PNGs in `screenshots/`.
 Re-record both with
 

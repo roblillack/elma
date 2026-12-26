@@ -101,7 +101,7 @@ use crossterm::event::{KeyCode, KeyModifiers};
 use crate::app::AccountDescriptor;
 use crate::mailbox::DemoBackend;
 use crate::recorder::Recorder;
-use crate::test_harness::TestApp;
+use crate::test_harness::{TerminalTheme, TestApp};
 
 /// The recorded terminal.  Wide enough for the message list's five columns and
 /// for the compose dialog to sit inside a margin rather than filling the
@@ -138,10 +138,10 @@ struct Demo {
 }
 
 impl Demo {
-    fn start(screenshots: PathBuf) -> Self {
+    fn start(terminal: TerminalTheme, screenshots: PathBuf) -> Self {
         let account = AccountDescriptor::new("Personal", Arc::new(DemoBackend::new()));
         let app = TestApp::new(COLUMNS, ROWS, vec![account]);
-        let mut recorder = Recorder::start(app, recorder::THEME);
+        let mut recorder = Recorder::start(app, terminal);
         recorder.hold(pace::FIRST);
         Self {
             recorder,
@@ -227,6 +227,8 @@ fn main() -> Result<()> {
         return themes::record(&root.join("themes"), &root.join("docs/themes"));
     }
 
+    let terminal = themes::demo_terminal(&root.join("themes"))?;
+
     // The demo writes a file to disk and reads another one back, and both
     // paths end up on screen. Working from a scratch directory keeps them
     // short -- a plain file name and a plain `Downloads`, rather than a
@@ -243,7 +245,7 @@ fn main() -> Result<()> {
     // the app, below.
     unsafe { std::env::set_var("XDG_DOWNLOAD_DIR", "Downloads") };
 
-    let mut demo = Demo::start(root.join("screenshots"));
+    let mut demo = Demo::start(terminal, root.join("screenshots"));
     demo.expect("Invoice 2026-0342 for February");
     demo.pause(pace::READ);
 
