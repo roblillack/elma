@@ -1900,22 +1900,25 @@ fn thread_map(app: &App, area: Rect, theme: Theme) -> Option<MapPopup> {
     } else {
         header_rows
     };
-    let map = app.thread_map(rows.saturating_sub(2))?;
+    let mut map = app.thread_map(rows.saturating_sub(2))?;
     let max_content = usize::from(max_width - MapPopup::FRAME_WIDTH);
+    // A deep thread leaves at least half of the row to the name.
+    let room_for_tree = |row: &MapRow| {
+        let sender = short_sender(&app.map_entry(row).0.sender);
+        let room = max_content.saturating_sub(sender.width());
+        room.max(max_content / 2)
+    };
+    let room: Vec<usize> = map.rows.iter().map(room_for_tree).collect();
+    map.fit(&room);
 
     let mut lines = Vec::new();
     let mut targets = Vec::new();
     for row in map.rows {
         let (message, is_listed) = app.map_entry(&row);
-        let mut sender = short_sender(&message.sender);
         let id = message.id;
-        let MapRow { mut tree, open, .. } = row;
-        if tree.width() + sender.width() > max_content {
-            // A deep thread leaves at least half of the row to the name.
-            let room = max_content.saturating_sub(sender.width());
-            tree = fit_tree(&tree, room.max(max_content / 2));
-            sender = fit_text_with_padding(&sender, max_content - tree.width(), false);
-        }
+        let MapRow { tree, open, .. } = row;
+        let sender = short_sender(&message.sender);
+        let sender = fit_text_with_padding(&sender, max_content - tree.width(), false);
         let style = if open {
             surface.select_style()
         } else if message.status == MessageStatus::New {

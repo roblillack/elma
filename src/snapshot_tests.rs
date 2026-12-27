@@ -1376,6 +1376,55 @@ fn the_map_floats_in_a_wide_window() {
 }
 
 #[test]
+fn the_lines_of_a_deep_map_meet() {
+    let mut app = threaded_inbox();
+    app.resize(110, HEIGHT);
+    app.click("Lunch on Thursday?");
+    app.click("Lunch on Thursday?");
+
+    // Each sender with the place of the message that is answered.
+    let thread = [
+        ("Casey Brown", 0),
+        ("Morgan Ellis", 1),
+        ("Alex Lee", 2),
+        ("Jamie Evans", 3),
+        ("Casey Miller", 4),
+        ("Taylor Chen", 5),
+        ("Jamie Clark", 6),
+        ("Drew Nolan", 4),
+        ("Riley Novak", 4),
+        ("Jordan Ellis", 9),
+        ("Jamie Hall", 10),
+        ("Casey King", 10),
+    ];
+    let mut messages = vec![app.app.message_view().unwrap().message.clone()];
+    for (id, (sender, parent)) in (200..).zip(thread) {
+        let mut next = messages[parent].clone();
+        next.id = id;
+        next.sender = format!("{sender} <somebody@example.com>");
+        next.thread.ancestors.extend(next.thread.id.take());
+        next.thread.id = Some(id.to_string());
+        messages.push(next);
+    }
+    app.app.add_to_open_thread(messages);
+    app.draw();
+    assert_on_screen(&app, "Thread 1/13");
+    for row in [
+        "    ├>Casey M.",
+        "    │└>Taylor C.",
+        "    │ └>Jamie C.",
+        "    ├>Drew N.",
+        "    └>Riley N.",
+        "     └>Jordan E.",
+        "      ├>Jamie H.",
+        "      └>Casey K.",
+    ] {
+        assert_on_screen(&app, &format!("│ {row}"));
+    }
+    assert_svg("thread_map_deep", &mut app);
+}
+
+#[test]
 fn the_map_goes_beyond_the_open_folder() {
     let accounts = vec![account("Personal", FixtureBackend::with_whole_threads())];
     let mut app = TestApp::new(WIDTH, HEIGHT, accounts);
