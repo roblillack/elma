@@ -105,7 +105,9 @@ those before the open one, at the bottom those after it. Click a message to open
 In a window of 108 columns or more, the map is next to the text, below the
 headers. It takes the room there is, up to 40 columns, and grows as far down as
 the thread needs. In a narrower one, it is only as high as the headers, and left
-out if there is no room next to them. It never covers any text.
+out if there is no room next to them. It never covers any text. If a thread is too
+deep for the width of the map, its tree is drawn narrower, and `…` stands for the
+levels that still do not fit.
 
 With a `gmail` or `jmap` account, the map and `n` / `p` also cover the messages of the
 thread that are in other folders, such as your own answers and what has been archived.

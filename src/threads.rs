@@ -370,6 +370,43 @@ impl ThreadMap {
             more_after: count - place - shown.iter().filter(|&&at| at >= place).count(),
         })
     }
+
+    /// Make the tree narrower, if any row has more of it than `room` says, which
+    /// has the columns for each of them.
+    ///
+    /// All rows change in the same way, as the lines between them have to meet.
+    pub(crate) fn fit(&mut self, room: &[usize]) {
+        let width = |row: &MapRow| row.tree.chars().count();
+        let fits = |rows: &[MapRow]| rows.iter().zip(room).all(|(row, &room)| width(row) <= room);
+        if fits(&self.rows) {
+            return;
+        }
+        // One column for each level instead of two: `└>`.
+        for row in &mut self.rows {
+            row.tree = row.tree.chars().step_by(2).collect();
+        }
+        if fits(&self.rows) {
+            return;
+        }
+
+        // Still too deep, so leave out levels on the left, but not so many that
+        // the open message loses what is above it, and then on the right.
+        let room = room.iter().copied().min().unwrap_or(0);
+        let widest = self.rows.iter().map(width).max().unwrap_or(0);
+        let open = self.rows.iter().find(|row| row.open).map_or(0, width);
+        let cut = (widest - room).min(open.saturating_sub(room / 2 + 1));
+        for row in &mut self.rows {
+            let width = width(row);
+            if cut > 0 && width <= cut + 1 {
+                row.tree = "…".to_string();
+            } else if width - cut > room {
+                let start = row.tree.chars().skip(cut);
+                row.tree = start.take(room.saturating_sub(1)).chain(['…']).collect();
+            } else {
+                row.tree = row.tree.chars().skip(cut).collect();
+            }
+        }
+    }
 }
 
 /// The places in `thread` of a message and those right around it: what it
@@ -739,6 +776,79 @@ mod tests {
         assert_eq!(
             map(&messages, "c", 5),
             ["a", "└─>b", "  └─>[c]", "    └─>d", "      └─>e", "+0 +1"]
+        );
+    }
+
+    #[test]
+    fn the_lines_of_a_narrow_map_still_meet() {
+        let messages = [
+            message("a", &[], "A"),
+            message("b", &["a"], "A"),
+            message("c", &["b"], "A"),
+            message("d1", &["c"], "A"),
+            message("e", &["d1"], "A"),
+            message("f", &["e"], "A"),
+            message("g", &["f"], "A"),
+            message("d2", &["c"], "A"),
+        ];
+        let shown: Vec<usize> = (0..messages.len()).collect();
+        let thread = arrange(&messages, &shown, ThreadOrder::Latest);
+        let fitted = |open: usize, room: &[usize]| -> Vec<String> {
+            let mut map = ThreadMap::new(&thread, open, 9).unwrap();
+            map.fit(room);
+            let name = |row: &MapRow| messages[row.index].thread.id.clone().unwrap();
+            let rows = map.rows.iter();
+            rows.map(|row| format!("{}{}", row.tree, name(row)))
+                .collect()
+        };
+
+        let wide = [
+            "a",
+            "└─>b",
+            "  └─>c",
+            "    ├─>d1",
+            "    │ └─>e",
+            "    │   └─>f",
+            "    │     └─>g",
+            "    └─>d2",
+        ];
+        assert_eq!(fitted(0, &[13; 8]), wide);
+        let narrow = [
+            "a",
+            "└>b",
+            " └>c",
+            "  ├>d1",
+            "  │└>e",
+            "  │ └>f",
+            "  │  └>g",
+            "  └>d2",
+        ];
+        assert_eq!(fitted(0, &[12; 8]), narrow);
+        assert_eq!(fitted(0, &[7; 8]), narrow);
+        // A single row without the room is enough.
+        assert_eq!(fitted(0, &[13, 13, 13, 6, 13, 13, 13, 13]), narrow);
+
+        // Without the levels that are too far away from the open message.
+        assert_eq!(
+            fitted(0, &[4; 8]),
+            [
+                "a",
+                "└>b",
+                " └>c",
+                "  ├>d1",
+                "  │…e",
+                "  │…f",
+                "  │…g",
+                "  └>d2"
+            ]
+        );
+        assert_eq!(
+            fitted(6, &[4; 8]),
+            ["…a", "…b", "…c", "…d1", "└>e", " └>f", "  └>g", "…d2"]
+        );
+        assert_eq!(
+            fitted(4, &[4; 8]),
+            ["…a", "…b", "…c", "├>d1", "│└>e", "│ └>f", "│  …g", "└>d2"]
         );
     }
 
