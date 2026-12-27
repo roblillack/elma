@@ -146,7 +146,7 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App, theme: Theme) {
 
     if let Some(picker) = app.folder_picker()
         && let Some((x, y)) =
-            render_folder_picker(frame, picker, app.picker_labels(), surface, &clicks)
+            render_folder_picker(frame, picker, &app.picker_labels(), surface, &clicks)
         && question.is_none()
     {
         frame.set_cursor_position((x, y));

@@ -20,6 +20,8 @@ pub(super) enum Key {
     Archive,
     /// `m`
     Move(MailboxKind),
+    /// `l`, to remove the label of the open folder
+    Unlabel,
 }
 
 #[derive(Debug)]
@@ -40,6 +42,7 @@ impl Case {
         match self.key {
             Key::Archive => ActionType::Archive,
             Key::Move(to) => ActionType::moving(self.view, to, false),
+            Key::Unlabel => ActionType::RemoveLabel(self.view),
         }
     }
 }
@@ -108,6 +111,10 @@ pub(super) fn with_labels() -> Vec<Case> {
         to(Archive, work, &[work, home], &[home], LEAVES),
         to(Archive, work, &[Inbox, work], &[Archive], LEAVES),
         to(Archive, Inbox, &[Inbox, work], &[work], LEAVES),
+        // Removing the label of the open folder is about nothing else.
+        case(Key::Unlabel, work, &[work], &[Archive], LEAVES),
+        case(Key::Unlabel, work, &[work, home], &[home], LEAVES),
+        case(Key::Unlabel, work, &[Inbox, work], &[Inbox], LEAVES),
         // Trash and Spam have a message to themselves.
         to(Trash, work, &[Inbox, work], &[Trash], LEAVES),
         to(Trash, AllMail, &[work], &[Trash], LEAVES),

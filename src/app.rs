@@ -3150,8 +3150,7 @@ impl FolderPurpose {
     ///
     /// Nothing is moved to where it already is, nor to the folders that list
     /// what is starred, important, sent, a draft, or anything at all.  Labels
-    /// are the folders of the user's own.  The open one is not listed as a label
-    /// of its messages either: they leave it by being moved.
+    /// are the folders of the user's own, including the open one.
     fn allows(self, folder: MailboxKind, current: MailboxKind) -> bool {
         match self {
             Self::Open => true,
@@ -3166,7 +3165,7 @@ impl FolderPurpose {
                             | MailboxKind::AllMail
                     )
             }
-            Self::Label(_) => folder != current && matches!(folder, MailboxKind::Folder(_)),
+            Self::Label(_) => matches!(folder, MailboxKind::Folder(_)),
         }
     }
 }
@@ -4089,7 +4088,8 @@ impl App {
         });
         let current = match purpose {
             FolderPurpose::Open => self.current_mailbox,
-            FolderPurpose::Move | FolderPurpose::Label(_) => self.target_folder(),
+            FolderPurpose::Move => self.target_folder(),
+            FolderPurpose::Label(_) => self.open_view(),
         };
         self.folder_picker = Some(FolderPicker::new(purpose, current, receiver));
         let what = match purpose {
@@ -4196,15 +4196,32 @@ impl App {
     }
 
     /// The labels of the message that some are being picked for.
-    pub(crate) fn picker_labels(&self) -> &[String] {
+    ///
+    /// The messages in a folder are not labelled with it, so that one is added
+    /// here, unless the message is about to lose it.
+    pub(crate) fn picker_labels(&self) -> Vec<String> {
         let Some(FolderPurpose::Label(id)) = self.folder_picker.as_ref().map(|it| it.purpose)
         else {
-            return &[];
+            return Vec::new();
         };
         let mut messages = self.mailbox.messages.iter();
-        messages
-            .find(|message| message.id == id)
-            .map_or(&[], |message| &message.labels)
+        let Some(message) = messages.find(|message| message.id == id) else {
+            return Vec::new();
+        };
+        let open = self.open_view();
+        let mut labels = message.labels.clone();
+        if matches!(open, MailboxKind::Folder(_)) {
+            labels.retain(|label| label != open.title());
+            if !self.is_scheduled(id, ActionType::RemoveLabel(open)) {
+                labels.push(open.title().to_string());
+            }
+        }
+        labels
+    }
+
+    fn is_scheduled(&self, id: MessageId, action_type: ActionType) -> bool {
+        let mut actions = self.scheduled_actions.iter();
+        actions.any(|action| action.message_id == id && action.action_type == action_type)
     }
 
     fn open_help(&mut self) {
@@ -5501,8 +5518,11 @@ impl App {
     /// Have the list show that `batch` has failed, without scheduling any of it
     /// again.
     fn undo_failed(&mut self, batch: CommitBatchState) {
-        for (action, _) in &batch.failed {
-            self.revert_flag(action);
+        // What has been scheduled does not show before it is done.
+        if batch.immediate {
+            for (action, _) in &batch.failed {
+                self.revert_flag(action);
+            }
         }
         if batch.generation != self.mailbox.generation {
             return;
@@ -5638,6 +5658,14 @@ impl App {
             .into_iter()
             .find(|folder| message.is_some_and(|message| message.has_label(*folder)))
             .unwrap_or(MailboxKind::Archive)
+    }
+
+    /// What the list shows: the open folder, or messages from all of them.
+    fn open_view(&self) -> MailboxKind {
+        match self.results {
+            Some(_) => MailboxKind::AllMail,
+            None => self.current_mailbox,
+        }
     }
 
     /// The folder of [`Self::target_message`].
@@ -9549,6 +9577,10 @@ impl App {
 
     /// Add `label` to a message, or remove it if the message has it.
     fn toggle_label(&mut self, message_id: MessageId, label: MailboxKind) {
+        if label == self.open_view() {
+            self.toggle_open_label(message_id, label);
+            return;
+        }
         let mut messages = self.mailbox.messages.iter();
         let Some(message) = messages.find(|message| message.id == message_id) else {
             self.report("The message is not in the list anymore.".to_string());
@@ -9556,6 +9588,34 @@ impl App {
         };
         let is_set = !message.has_label(label);
         self.change_label(message_id, label, is_set);
+    }
+
+    /// Schedule a message to lose the label of the open folder, or take that
+    /// back.  The message leaves the list, so this waits like any other move.
+    fn toggle_open_label(&mut self, message_id: MessageId, label: MailboxKind) {
+        let mut messages = self.mailbox.messages.iter();
+        let Some(index) = messages.position(|message| message.id == message_id) else {
+            self.report("The message is not in the list anymore.".to_string());
+            return;
+        };
+        let action_type = ActionType::RemoveLabel(label);
+        let mut actions = self.scheduled_actions.iter();
+        let scheduled = actions.position(|action| {
+            action.message_id == message_id && action.action_type == action_type
+        });
+        let status = if let Some(position) = scheduled {
+            let action = self.scheduled_actions.remove(position);
+            self.mailbox.messages[index].status =
+                action.original_status.unwrap_or(MessageStatus::Read);
+            format!("Will stay in {label}.")
+        } else {
+            let current = self.mailbox.messages[index].status;
+            self.schedule_action(action_type, message_id, current);
+            self.mailbox.messages[index].status = MessageStatus::Moved;
+            format!("Will be taken out of {label}. $ commits.")
+        };
+        self.sync_message_view_state();
+        self.report(status);
     }
 
     /// Create the label `name`, and add it to a message once that is done.
@@ -9659,10 +9719,7 @@ impl App {
 
     /// Schedule the message to go to `target`, out of the folder that is open.
     fn schedule_move(&mut self, target: MailboxKind) {
-        let view = match self.results {
-            Some(_) => MailboxKind::AllMail,
-            None => self.current_mailbox,
-        };
+        let view = self.open_view();
         let message = self.target_message();
         let is_unread = message.is_some_and(|message| message.status == MessageStatus::New);
         let action_type = ActionType::moving(view, target, is_unread);
@@ -17918,6 +17975,84 @@ mod tests {
                 ActionType::AddLabel(folder("Work")),
             ]
         );
+    }
+
+    #[test]
+    fn the_label_of_the_open_folder_is_removed_on_commit() {
+        let backend = Arc::new(DeferredBackend::new());
+        let mut app = app_picking_labels(backend.clone());
+        press(&mut app, KeyCode::Esc);
+        app.current_mailbox = folder("Work");
+        let pick = |app: &mut App| {
+            press(app, KeyCode::Char('l'));
+            pump_until(app, "the labels", |app| {
+                app.folder_picker()
+                    .is_some_and(|picker| picker.folders.is_some())
+            });
+            press(app, KeyCode::Down);
+            assert_eq!(app.folder_picker().unwrap().chosen(), Some(folder("Work")));
+        };
+        pick(&mut app);
+        assert_eq!(app.picker_labels(), ["Receipts", "Work"]);
+
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.picker_labels(), ["Receipts"]);
+        assert_eq!(app.mailbox.messages[0].status, MessageStatus::Moved);
+        assert_eq!(
+            app.mailbox.status_line.as_deref(),
+            Some("Will be taken out of Work. $ commits.")
+        );
+        // Once more, and it stays.
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.picker_labels(), ["Receipts", "Work"]);
+        assert_eq!(app.mailbox.messages[0].status, MessageStatus::Read);
+        assert!(app.scheduled_actions.is_empty());
+
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('u'));
+        assert!(app.scheduled_actions.is_empty(), "taken back like a move");
+        assert_eq!(app.mailbox.messages[0].status, MessageStatus::Read);
+
+        pick(&mut app);
+        press(&mut app, KeyCode::Enter);
+        assert!(backend.pending.lock().unwrap().is_empty());
+        press(&mut app, KeyCode::Char('$'));
+        assert!(app.mailbox.messages.is_empty());
+        let removal = ActionType::RemoveLabel(folder("Work"));
+        assert_eq!(backend.pending.lock().unwrap()[0].0[0].action_type, removal);
+
+        // It is still in the folder if that fails, and not labelled with it.
+        backend.complete_with_failures(&HashSet::from([1]));
+        app.poll_backend_events();
+        assert_eq!(app.mailbox.messages[0].labels, ["Receipts"]);
+        assert!(app.is_scheduled(1, removal));
+    }
+
+    #[test]
+    fn search_results_lose_any_label_right_away() {
+        let backend = Arc::new(DeferredBackend::new());
+        let mut app = app_picking_labels(backend.clone());
+        press(&mut app, KeyCode::Esc);
+        app.current_mailbox = folder("Receipts");
+        app.results = Some(SearchResults {
+            query: String::new(),
+            folder: MailboxState::new(),
+            locations: HashMap::from([(1, folder("Receipts"))]),
+            total: 1,
+            reselect: None,
+            progress: ResultsProgress::Done,
+        });
+        press(&mut app, KeyCode::Char('l'));
+        pump_until(&mut app, "the labels", |app| {
+            app.folder_picker()
+                .is_some_and(|picker| picker.folders.is_some())
+        });
+        assert_eq!(app.picker_labels(), ["Receipts"]);
+
+        press(&mut app, KeyCode::Enter);
+
+        assert!(app.mailbox.messages[0].labels.is_empty());
+        assert!(app.scheduled_actions.is_empty());
     }
 
     #[test]

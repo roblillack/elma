@@ -5652,6 +5652,11 @@ impl ActionCommand {
                 vec![Self::Labels("-X-GM-LABELS (\\Important)".into())]
             }
             ActionType::AddLabel(label) if gmail => vec![Self::label('+', &labels.name(label)?)],
+            // Out of the open folder, which its messages are not labelled with.
+            // They are in All Mail already, so that is all it does.
+            ActionType::RemoveLabel(label) if gmail && label == folder => {
+                move_to(MailboxKind::Archive)?
+            }
             ActionType::RemoveLabel(label) if gmail => {
                 vec![Self::label('-', &labels.name(label)?)]
             }
