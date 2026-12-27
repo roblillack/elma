@@ -951,6 +951,10 @@ struct SharedState {
     /// Set when a reconnect has left older messages to load or to refresh, for
     /// the next IDLE to start a backfill.
     backfill_due: bool,
+    /// When to do so, if not right away.
+    backfill_not_before: Option<tokio_time::Instant>,
+    /// How many backfills in a row have been given up without getting anywhere.
+    failed_backfills: u32,
     /// Messages from this sequence number on have been asked for.  Any that is
     /// missing nevertheless is one the server does not come up with.
     backfill_below: Option<u32>,
@@ -2278,6 +2282,7 @@ impl ImapInner {
         let has_work = {
             let mut state = self.state.lock().await;
             state.backfill_due = false;
+            state.backfill_not_before = None;
             if std::mem::take(&mut state.was_refused) {
                 state.backfill_below = Some(state.expected_exists() + 1);
             }
@@ -2409,6 +2414,7 @@ impl ImapInner {
             let err = match done {
                 Ok(()) => {
                     failed_reconnects = 0;
+                    self.state.lock().await.failed_backfills = 0;
                     continue;
                 }
                 Err(err) => err,
@@ -2420,7 +2426,12 @@ impl ImapInner {
             // the first one would leave most of the mailbox unread.  Dial
             // again and retry the same range -- `ensure_connected` re-selects
             // the mailbox, so the sequence numbers still line up.
-            if !is_connection_lost(&err) || failed_reconnects >= MAX_BACKFILL_RECONNECTS {
+            if !is_connection_lost(&err) {
+                return;
+            }
+            if failed_reconnects >= MAX_BACKFILL_RECONNECTS {
+                // Reconnecting works, so nothing else would start another one.
+                self.state.lock().await.postpone_backfill();
                 return;
             }
 
@@ -3996,19 +4007,24 @@ impl ImapInner {
                 continue;
             }
 
-            // Reconnecting may have found a mailbox to load from scratch.  The
-            // backfill stops this task and starts another when it is through.
-            if std::mem::take(&mut self.state.lock().await.backfill_due)
+            // Reconnecting may have found a mailbox to load from scratch, or the
+            // last backfill did not get to the end.  The next one stops this task
+            // and starts another when it is through.
+            let backfill_in = self.state.lock().await.backfill_in();
+            if backfill_in == Some(Duration::ZERO)
                 && let Err(err) = self.resume_backfill().await
             {
                 log_backend_event("BACKEND", &format!("backfill not started: {err:?}"));
             }
+            let until_backfill = backfill_in
+                .filter(|wait| !wait.is_zero())
+                .unwrap_or(Duration::MAX);
 
             if !self.features().idle {
                 self.note_synced(&mut failures);
                 tokio::select! {
                     _ = &mut stop_rx => return,
-                    _ = tokio_time::sleep(self.poll_interval()) => {}
+                    _ = tokio_time::sleep(self.poll_interval().min(until_backfill)) => {}
                 }
                 if let Err(err) = self.poll_changes().await
                     && !self
@@ -4043,7 +4059,8 @@ impl ImapInner {
 
             self.note_synced(&mut failures);
 
-            let (wait_fut, stopper) = idle_handle.wait_with_timeout(Duration::from_secs(300));
+            let timeout = Duration::from_secs(300).min(until_backfill);
+            let (wait_fut, stopper) = idle_handle.wait_with_timeout(timeout);
             let result = tokio::select! {
                 _ = &mut stop_rx => {
                     drop(stopper);
@@ -4875,6 +4892,28 @@ impl SharedState {
 
     fn expected_exists(&self) -> u32 {
         self.expected_exists
+    }
+
+    /// Have another backfill started, but not at once: the last one lost every
+    /// connection it was given, and the next may do so, too.
+    fn postpone_backfill(&mut self) {
+        self.failed_backfills += 1;
+        let wait = if cfg!(test) {
+            Duration::from_millis(20)
+        } else {
+            retry_backoff(self.failed_backfills)
+        };
+        self.backfill_due = true;
+        self.backfill_not_before = Some(tokio_time::Instant::now() + wait);
+    }
+
+    /// How long to wait before starting a backfill, if one is due.
+    fn backfill_in(&self) -> Option<Duration> {
+        let now = tokio_time::Instant::now();
+        let wait = self
+            .backfill_not_before
+            .map_or(Duration::ZERO, |at| at.saturating_duration_since(now));
+        self.backfill_due.then_some(wait)
     }
 
     /// Those of `uids` that the backfill is going to come across.  New mail is
@@ -6304,6 +6343,8 @@ mod fake_server {
         /// What happens, once, during a `FETCH` that contains the text, and what
         /// the server says about it before it is done.
         pub(super) meanwhile: Option<(&'static str, Happening)>,
+        /// How many times that was to hang up.
+        pub(super) lost_connections: u32,
         /// A message that is there, but not listed.
         pub(super) unlisted: Option<u32>,
         /// Every command received, without its tag.
@@ -8568,11 +8609,13 @@ mod tests {
 
     /// End Elma.  Its tasks would otherwise go on, and keep the cache open.
     fn quit(backend: ImapBackend) {
-        backend.inner.runtime.block_on(async {
-            backend.inner.stop_backfill_task().await;
-            backend.inner.pause_idle().await.expect("an end to IDLE");
-        });
+        // More than once, as one that is about to end may start another: an
+        // action is reported as done before IDLE goes on.
         while Arc::strong_count(&backend.inner) > 1 {
+            backend.inner.runtime.block_on(async {
+                backend.inner.stop_backfill_task().await;
+                backend.inner.pause_idle().await.expect("an end to IDLE");
+            });
             std::thread::sleep(Duration::from_millis(1));
         }
     }
@@ -9599,6 +9642,27 @@ mod tests {
         let backend = plain_account(&server, server.address());
         let (_snapshot, _events) = backend.load_mailbox(MailboxKind::Inbox).expect("the inbox");
         wait_for_backfill(&server, &backend);
+    }
+
+    /// The server lets the client back in every time, only to hang up again.
+    #[test]
+    fn loading_a_mailbox_goes_on_after_several_connections_are_lost() {
+        fn hang_up_again(account: &mut Account) -> String {
+            account.lost_connections += 1;
+            if account.lost_connections < 10 {
+                account.meanwhile = Some(("FETCH 151:250 ", hang_up_again));
+            }
+            account.hang_up();
+            String::new()
+        }
+        for mod_seq in WITH_AND_WITHOUT_MOD_SEQ {
+            let server = cached_account(1..=450, mod_seq);
+            server.account().meanwhile = Some(("FETCH 151:250 ", hang_up_again));
+            let backend = plain_account(&server, server.address());
+            let (_snapshot, _events) = backend.load_mailbox(MailboxKind::Inbox).expect("the inbox");
+            wait_for_backfill(&server, &backend);
+            assert_eq!(server.account().lost_connections, 10);
+        }
     }
 
     /// The same number of messages as before is no sign of nothing having

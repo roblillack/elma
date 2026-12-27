@@ -332,15 +332,20 @@ impl AccountCache {
         let Headers::Open(store) = &*headers else {
             return None;
         };
-        match f(store) {
+        match headers::guarded(|| f(store)) {
             Ok(value) => Some(value),
             Err(err) => {
                 self.report(&format!("{err:#}"));
                 if headers::is_unreadable(&err) {
                     // Or it would be the same the next time.
-                    let _ = store.delete();
+                    let _ = headers::guarded(|| store.delete());
                 }
-                *headers = Headers::Closed;
+                let failed = std::mem::replace(&mut *headers, Headers::Closed);
+                // After a panic, closing it may well be the next one.
+                let _ = headers::guarded(|| {
+                    drop(failed);
+                    Ok(())
+                });
                 None
             }
         }
@@ -599,6 +604,35 @@ mod tests {
         account.begin_folder("INBOX", 1, &Position::default());
         assert!(account.folder::<String>("INBOX", 1).is_some());
         assert_eq!(account.take_trouble(), None);
+    }
+
+    /// Even in the middle of a change.
+    #[test]
+    fn a_panic_of_the_database_is_survived() {
+        let folder = tempfile::tempdir().unwrap();
+        let open = || cache(folder.path()).account("rob", &[]);
+        for is_writing in [false, true] {
+            let account = open();
+            account.begin_folder("INBOX", 1, &Position::default());
+            let result = account.with_headers(|store| -> Result<()> {
+                if is_writing {
+                    store.panic_while_writing();
+                }
+                panic!("this is part of a test")
+            });
+            assert_eq!(result, None);
+            assert_eq!(
+                account.take_trouble().as_deref(),
+                Some("Not using the cache: the file makes no sense.")
+            );
+            assert!(!account.keeps_headers());
+            drop(account);
+
+            let account = open();
+            assert_eq!(account.folder::<String>("INBOX", 1), None);
+            assert!(account.keeps_headers());
+            assert_eq!(account.take_trouble(), None);
+        }
     }
 
     /// A second Elma does without, and leaves the first one's alone.

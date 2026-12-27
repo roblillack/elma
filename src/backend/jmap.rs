@@ -19,6 +19,7 @@ use crate::{
         retry_backoff,
     },
     cache::{AccountCache, Cache, digest},
+    clock,
     compose_body::Signature,
     model::{
         Action, ActionType, Folder, MailboxKind, Message, MessageAttachment, MessageContent,
@@ -80,7 +81,7 @@ const SOURCE: &str = "source";
 const EVENT_IDLE_POLL: Duration = Duration::from_secs(45);
 /// How long an event stream is listened to before a new one takes its place.
 ///
-/// A connection that died without a word -- under a sleeping laptop, say --
+/// A connection that died without a word -- as the network went away, say --
 /// looks just like one with nothing to tell.  So the mailbox is refreshed over
 /// a fresh connection every now and then.
 const EVENT_STREAM_LIFETIME: Duration = Duration::from_secs(300);
@@ -567,26 +568,52 @@ fn http_status(err: &JmapError) -> Option<u16> {
     }
 }
 
-/// Wait for `delay`, giving up early if the loop has been cancelled.  Answers
-/// whether the caller should carry on.
+/// What put an end to a [`wait`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Waited {
+    Through,
+    Cancelled,
+    /// The machine was on standby, and no connection can be expected to have
+    /// survived that.
+    Slept,
+}
+
+/// Wait for `delay`, giving up early if the loop has been cancelled, or if the
+/// machine has been on standby.
 ///
 /// Sliced rather than slept in one go so a cancellation is picked up within the
 /// second: the backoff climbs into the minutes, and a task that only looked at
 /// its flag on waking would keep the folder it was polling pinned for that long
 /// after the user had left it.
-async fn sleep_unless_cancelled(cancel: &AtomicBool, delay: Duration) -> bool {
+///
+/// Timers stand still during standby on most systems, but the time of day does
+/// not.  A slice that took much too long by that was interrupted by it.
+async fn wait(cancel: &AtomicBool, delay: Duration) -> Waited {
     const SLICE: Duration = Duration::from_secs(1);
+    /// Anything shorter may as well be a busy machine.
+    const STANDBY: Duration = Duration::from_secs(10);
 
     let mut remaining = delay;
+    let mut before = clock::now_utc();
     while !remaining.is_zero() {
         if cancel.load(AtomicOrdering::SeqCst) {
-            return false;
+            return Waited::Cancelled;
         }
         let slice = remaining.min(SLICE);
         tokio::time::sleep(slice).await;
         remaining -= slice;
+        let now = clock::now_utc();
+        if now - before > slice + STANDBY && !cancel.load(AtomicOrdering::SeqCst) {
+            debug_logging::log_session("back from standby");
+            return Waited::Slept;
+        }
+        before = now;
     }
-    !cancel.load(AtomicOrdering::SeqCst)
+    if cancel.load(AtomicOrdering::SeqCst) {
+        Waited::Cancelled
+    } else {
+        Waited::Through
+    }
 }
 
 /// Configuration required to bootstrap the JMAP backend.
@@ -998,16 +1025,13 @@ impl MailBackend for JmapBackend {
 
     fn fetch_attachment_blob(&self, blob_id: &str) -> Result<Vec<u8>> {
         let inner = self.inner()?;
-        let jmap_id = inner.blobs.lock().unwrap().get(blob_id).cloned();
-        inner.noting_refusal(inner.runtime.block_on(async {
-            match jmap_id {
-                Some(jmap_id) => {
-                    let name = digest(blob_id);
-                    inner.download_for(&jmap_id, &name, blob_id).await
-                }
-                None => inner.download(blob_id).await,
-            }
-        }))
+        // See `JmapInner::load_message`.
+        let (jmap_id, blob_id) = blob_id
+            .split_once('/')
+            .ok_or_else(|| anyhow!("{blob_id} is not an attachment of any message"))?;
+        let name = digest(blob_id);
+        let download = inner.download_for(jmap_id, &name, blob_id);
+        inner.noting_refusal(inner.runtime.block_on(download))
     }
 }
 
@@ -1052,8 +1076,6 @@ struct JmapInner {
     /// Held from asking for a part of the mailbox until it is on the list, so
     /// that a change the server reports meanwhile does not get lost.
     syncing: AsyncMutex<()>,
-    /// The email that a blob belongs to, as far as they were opened.
-    blobs: Mutex<HashMap<String, String>>,
 }
 
 impl JmapInner {
@@ -1096,7 +1118,6 @@ impl JmapInner {
             cache,
             is_cache_checked: AtomicBool::new(false),
             syncing: AsyncMutex::new(()),
-            blobs: Mutex::default(),
         }))
     }
 
@@ -1270,7 +1291,7 @@ impl JmapInner {
             emails,
             has_more,
             start_position,
-            ..
+            was_cached,
         } = page;
 
         let mut state = self.state.lock().await;
@@ -1278,6 +1299,7 @@ impl JmapInner {
         if switching {
             state.current_sequence.clear();
             state.highest_received_index = 0;
+            state.was_cached = was_cached;
             state.current_mailbox = Some(mailbox);
         }
         let mailbox_cache = self.mailboxes.lock().await.clone();
@@ -1440,11 +1462,13 @@ impl JmapInner {
             content.parts.extend(calendar);
         }
         content.headers = headers.iter().filter_map(RawHeader::decode).collect();
-        let blobs = content
-            .attachments
-            .iter()
-            .filter_map(|attachment| Some((attachment.blob_id.clone()?, jmap_id.clone())));
-        self.blobs.lock().unwrap().extend(blobs);
+        // The cache keeps an attachment with its message, so the id has to tell
+        // which one that is.  No id contains a slash (RFC 8620, section 1.2).
+        for attachment in &mut content.attachments {
+            if let Some(blob_id) = &mut attachment.blob_id {
+                *blob_id = format!("{jmap_id}/{blob_id}");
+            }
+        }
         Ok(content)
     }
 
@@ -1516,22 +1540,30 @@ impl JmapInner {
             "Email/get",
             format_args!("thread of id={jmap_id} properties=envelope"),
         );
-        let emails = trace
+        let (emails, left) = trace
             .response(
                 request
                     .send()
                     .await
                     .and_then(|response| emails_of_thread(response.unwrap_method_responses())),
-                |emails| format!("emails={}", emails.len()),
+                |(emails, left)| format!("emails={} left={}", emails.len(), left.len()),
             )
             .context("fetching the thread")?;
+        let mut emails: Vec<_> = emails
+            .into_iter()
+            .filter_map(FetchedEmail::from_email)
+            .collect();
+        for ids in left.chunks(self.batch_size()) {
+            let mut fetched = self.fetch_emails(ids).await?;
+            emails.extend(ids.iter().filter_map(|id| fetched.remove(id)));
+        }
 
         let mailbox = self.current_mailbox();
         let mailboxes = self.mailboxes.lock().await.clone();
         let hidden = mailboxes.ids_for_kinds(&[MailboxKind::Trash, MailboxKind::Spam]);
         let mut state = self.state.lock().await;
         let mut messages = Vec::new();
-        for data in emails.into_iter().filter_map(FetchedEmail::from_email) {
+        for data in emails {
             if data.mailbox_ids.iter().any(|id| hidden.contains(id)) {
                 continue;
             }
@@ -1605,7 +1637,7 @@ impl JmapInner {
 
         let open = self.current_mailbox();
         let mut messages = Vec::new();
-        for ids in ids.chunks(BACKFILL_BATCH_SIZE) {
+        for ids in ids.chunks(self.batch_size()) {
             let mut emails = self.fetch_emails(ids).await?;
             let mut state = self.state.lock().await;
             for data in ids.iter().filter_map(|id| emails.remove(id)) {
@@ -1670,7 +1702,7 @@ impl JmapInner {
         }
 
         let mailboxes = self.mailboxes.lock().await.clone();
-        for places in places.chunks(BACKFILL_BATCH_SIZE) {
+        for places in places.chunks(self.batch_size()) {
             let ids: Vec<&str> = places.iter().map(|(id, _)| id.as_str()).collect();
             let mut emails = self.fetch_emails(&ids).await?;
 
@@ -2100,7 +2132,7 @@ impl JmapInner {
         loop {
             let Some((events, since)) = stream.events.as_mut() else {
                 if stream.retry_at.is_some_and(|at| at > Instant::now()) {
-                    return sleep_unless_cancelled(cancel, EVENT_IDLE_POLL).await;
+                    return wait(cancel, EVENT_IDLE_POLL).await != Waited::Cancelled;
                 }
                 match self.open_event_stream().await {
                     Ok(events) => {
@@ -2118,19 +2150,25 @@ impl JmapInner {
 
             let since = *since;
             let changed = tokio::select! {
-                changed = EventStream::changed(events) => Some(changed),
-                _ = sleep_unless_cancelled(cancel, EVENT_STREAM_LIFETIME) => None,
+                changed = EventStream::changed(events) => Ok(changed),
+                waited = wait(cancel, EVENT_STREAM_LIFETIME) => Err(waited),
             };
             if cancel.load(AtomicOrdering::SeqCst) {
                 return false;
             }
             match changed {
-                Some(true) => {
+                Ok(true) => {
                     stream.failures = 0;
                     return true;
                 }
-                Some(false) if since.elapsed() < EVENT_STREAM_SETTLED => stream.put_off(),
-                Some(false) | None => stream.events = None,
+                // The network may take a moment to come back.  A refresh that
+                // fails is soon tried again, unlike opening another stream.
+                Err(Waited::Slept) => {
+                    stream.events = None;
+                    return true;
+                }
+                Ok(false) if since.elapsed() < EVENT_STREAM_SETTLED => stream.put_off(),
+                Ok(false) | Err(_) => stream.events = None,
             }
         }
     }
@@ -2165,7 +2203,12 @@ impl JmapInner {
             } else {
                 // Nothing to be heard over a connection that is down.
                 stream = EventStream::default();
-                sleep_unless_cancelled(&cancel, retry_backoff(failures)).await
+                let waited = wait(&cancel, retry_backoff(failures)).await;
+                if waited == Waited::Slept {
+                    // What went wrong before says nothing about now.
+                    failures = 0;
+                }
+                waited != Waited::Cancelled
             };
             if !goes_on {
                 return;
@@ -2599,20 +2642,15 @@ impl JmapInner {
     }
 
     async fn backfill_loop(self: Arc<Self>, mailbox: MailboxKind, cancel: Arc<AtomicBool>) {
-        let mut batch_size = if self.header_cache().is_some_and(|it| it.state().is_some()) {
-            CACHED_BATCH_SIZE
-        } else {
-            BACKFILL_BATCH_SIZE
-        };
         loop {
             let syncing = self.syncing.lock().await;
             if cancel.load(AtomicOrdering::SeqCst) {
                 break;
             }
 
-            let cursor = {
+            let (cursor, batch_size) = {
                 let state = self.state.lock().await;
-                state.next_cursor_index()
+                (state.next_cursor_index(), state.next_batch_size())
             };
 
             let page = match self.fetch_mailbox_page(mailbox, cursor, batch_size).await {
@@ -2632,11 +2670,6 @@ impl JmapInner {
                 start_position,
                 was_cached,
             } = page;
-            batch_size = if was_cached {
-                CACHED_BATCH_SIZE
-            } else {
-                BACKFILL_BATCH_SIZE
-            };
 
             // The fetch above is a network round-trip, and the cancel flag is
             // otherwise only read at the top of the loop.  Bail out here rather
@@ -2650,6 +2683,7 @@ impl JmapInner {
                 self.state.lock().await.set_more_available(false);
                 break;
             }
+            self.state.lock().await.was_cached = was_cached;
 
             self.update_mailbox_total(mailbox, total).await;
 
@@ -2739,8 +2773,8 @@ impl JmapInner {
     }
 
     async fn fetch_mailbox(&self, mailbox: MailboxKind) -> Result<FetchedMailbox> {
-        self.fetch_mailbox_page(mailbox, 0, INITIAL_FETCH_LIMIT)
-            .await
+        let limit = INITIAL_FETCH_LIMIT.min(self.max_in_get());
+        self.fetch_mailbox_page(mailbox, 0, limit).await
     }
 
     async fn fetch_mailbox_page(
@@ -2791,12 +2825,11 @@ impl JmapInner {
             .cloned()
             .collect();
         // No more at once than without a cache.
-        if missing.len() > BACKFILL_BATCH_SIZE {
-            let end = ids
-                .iter()
-                .position(|id| *id == missing[BACKFILL_BATCH_SIZE]);
+        let batch_size = self.batch_size();
+        if missing.len() > batch_size {
+            let end = ids.iter().position(|id| *id == missing[batch_size]);
             ids.truncate(end.unwrap_or(ids.len()));
-            missing.truncate(BACKFILL_BATCH_SIZE);
+            missing.truncate(batch_size);
         }
         let was_cached = missing.is_empty();
         if !was_cached {
@@ -2858,8 +2891,21 @@ impl JmapInner {
         self.cache.as_ref().filter(|cache| cache.keeps_headers())
     }
 
+    /// How many emails the server lets us ask for at once (RFC 8620, section 2).
+    fn max_in_get(&self) -> usize {
+        let session = self.client().session();
+        let core = session.core_capabilities();
+        core.map_or(usize::MAX, |core| core.max_objects_in_get().max(1))
+    }
+
+    /// How many emails to ask for at once.
+    fn batch_size(&self) -> usize {
+        BACKFILL_BATCH_SIZE.min(self.max_in_get())
+    }
+
     /// Fetch what the message list shows of the emails `ids`, and put it in the
-    /// cache.  Emails that do not exist are left out.
+    /// cache.  Emails that do not exist are left out.  There must not be more
+    /// than [`Self::max_in_get`].
     async fn fetch_emails<S: AsRef<str>>(
         &self,
         ids: &[S],
@@ -2918,10 +2964,12 @@ impl JmapInner {
         if is_check && known.is_empty() {
             sample = cache.some_emails(SAMPLE_SIZE);
         }
-        let wanted: Vec<&String> = ids
+        let unknown = ids.iter().filter(|id| is_check || !known.contains_key(*id));
+        // Those that are left out are not in the cache, and are fetched later.
+        let wanted: Vec<&String> = sample
             .iter()
-            .filter(|id| is_check || !known.contains_key(*id))
-            .chain(&sample)
+            .chain(unknown)
+            .take(self.max_in_get())
             .collect();
 
         let mut fetched = None;
@@ -3059,7 +3107,7 @@ impl JmapInner {
 
         let jmap_ids: Vec<String> = changed.keys().cloned().collect();
         let mut emails = HashMap::new();
-        for jmap_ids in jmap_ids.chunks(BACKFILL_BATCH_SIZE) {
+        for jmap_ids in jmap_ids.chunks(self.batch_size()) {
             emails.extend(self.fetch_emails(jmap_ids).await?);
         }
         Ok(changed
@@ -3538,6 +3586,10 @@ struct JmapState {
     next_uid: u32,
     more_available: bool,
     highest_received_index: usize,
+    /// Whether the emails before that were in the cache, as the next ones then
+    /// probably are, too.  A refresh, which is about the first ones, does not
+    /// change that.
+    was_cached: bool,
     /// Emails that may not be on the list as they are on the server.
     changed: HashSet<String>,
 }
@@ -3548,6 +3600,15 @@ impl JmapState {
         let listed = self.current_sequence.iter();
         let listed = listed.filter_map(|id| Some(self.messages.get(id)?.jmap_id.clone()));
         self.changed.extend(listed);
+    }
+
+    /// How many emails the backfill is to ask for next.
+    fn next_batch_size(&self) -> usize {
+        if self.was_cached {
+            CACHED_BATCH_SIZE
+        } else {
+            BACKFILL_BATCH_SIZE
+        }
     }
 
     /// Take `gone` off the list, which starts with a page of `page_end`
@@ -3866,17 +3927,31 @@ fn listed_properties() -> [EmailProperty; 14] {
 }
 
 /// The emails that the last of the calls in [`JmapInner::load_thread`] found.
-/// If one before it failed, that is the reason to give.
-fn emails_of_thread(responses: Vec<TaggedMethodResponse>) -> jmap_client::Result<Vec<JmapEmail>> {
+/// If one before it failed, that is the reason to give.  If there are too many
+/// for the server, their ids are returned instead, to ask for a few at a time.
+fn emails_of_thread(
+    responses: Vec<TaggedMethodResponse>,
+) -> jmap_client::Result<(Vec<JmapEmail>, Vec<String>)> {
     let mut emails = Vec::new();
+    let mut ids = Vec::new();
     for response in responses {
         if response.is_type(Method::GetThread) {
-            response.unwrap_get_thread()?;
-        } else {
-            emails = response.unwrap_get_email()?.take_list();
+            for thread in response.unwrap_get_thread()?.take_list() {
+                ids.extend(thread.email_ids().iter().cloned());
+            }
+            continue;
+        }
+        match response.unwrap_get_email() {
+            Ok(mut response) => emails = response.take_list(),
+            Err(jmap_client::Error::Method(err))
+                if *err.error() == MethodErrorType::RequestTooLarge && !ids.is_empty() =>
+            {
+                return Ok((Vec::new(), ids));
+            }
+            Err(err) => return Err(err),
         }
     }
-    Ok(emails)
+    Ok((emails, Vec::new()))
 }
 
 fn build_message(
@@ -4904,6 +4979,40 @@ mod tests {
         .expect("the backend to be constructed")
     }
 
+    /// A connection that did not survive standby does not say so.
+    #[test]
+    fn standby_is_noticed_right_away() {
+        let (port, server) = fake_jmap_server_with(3, 0, |_, _| None);
+        let backend = backend_at(port);
+        let inner = backend.inner().expect("the connection to succeed");
+        server.join().expect("the server thread to finish");
+        let cancel = AtomicBool::new(false);
+        let silence = || Some((futures::stream::pending().boxed(), Instant::now()));
+        let mut stream = EventStream {
+            events: silence(),
+            ..EventStream::default()
+        };
+        let evening = OffsetDateTime::UNIX_EPOCH;
+        let clock_at = |time| clock::freeze(time, Duration::ZERO);
+        clock_at(evening);
+        inner.runtime.block_on(async {
+            let refresh = inner.wait_for_change(&mut stream, &cancel);
+            let awake = tokio::time::timeout(Duration::from_millis(1500), refresh).await;
+            assert!(awake.is_err(), "nothing has happened");
+
+            let asleep = async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                clock_at(evening + Duration::from_secs(8 * 60 * 60));
+            };
+            let refresh = inner.wait_for_change(&mut stream, &cancel);
+            let refresh = tokio::time::timeout(Duration::from_secs(10), refresh);
+            let (refresh, ()) = tokio::join!(refresh, asleep);
+            assert_eq!(refresh, Ok(true));
+        });
+        assert!(stream.events.is_none(), "it is not to be relied upon");
+        assert!(stream.retry_at.is_none(), "there is a new one soon");
+    }
+
     /// jmap-client goes by the defaults of reqwest, which are up to the features
     /// it is built with.  Without the one for the system's certificates, the
     /// setting used here does not exist.
@@ -5033,6 +5142,12 @@ mod tests {
         is_captive: bool,
         /// Every method that was called, with the number of ids it was given.
         calls: Vec<(String, usize)>,
+        /// How many emails may be asked for at once, if that is limited, and the
+        /// port the server listens on.
+        max_in_get: Option<usize>,
+        port: u16,
+        /// How many ids every `Email/query` past the first page asked for.
+        limits: Vec<u64>,
     }
 
     type SharedMail = Arc<Mutex<FakeMail>>;
@@ -5064,7 +5179,12 @@ mod tests {
         }
 
         fn call(&mut self, method: &str, arguments: &serde_json::Value) -> serde_json::Value {
-            let ids = arguments["ids"].as_array().cloned().unwrap_or_default();
+            let mut ids = arguments["ids"].as_array().cloned().unwrap_or_default();
+            // There is but one thread.
+            if arguments["#ids"]["path"] == "/list/*/emailIds" {
+                let all = self.emails.keys();
+                ids = all.map(|number| format!("M{number}").into()).collect();
+            }
             self.calls.push((method.to_string(), ids.len()));
             let state = self.changes.len().to_string();
             let error = |kind: &str| serde_json::json!(["error", { "type": kind }]);
@@ -5089,7 +5209,11 @@ mod tests {
                         .collect();
                     let position = arguments["position"].as_u64().unwrap_or(0) as usize;
                     // Servers have a limit of their own.
-                    let limit = arguments["limit"].as_u64().unwrap().min(500) as usize;
+                    let limit = arguments["limit"].as_u64().unwrap();
+                    if position > 0 {
+                        self.limits.push(limit);
+                    }
+                    let limit = limit.min(500) as usize;
                     let ids: Vec<_> = matching.iter().skip(position).take(limit).collect();
                     serde_json::json!({
                         "accountId": "u1", "queryState": state, "canCalculateChanges": false,
@@ -5122,7 +5246,17 @@ mod tests {
                         "created": [], "updated": ids(updated), "destroyed": ids(destroyed)
                     })
                 }
+                "Thread/get" => {
+                    let ids = self.emails.keys().map(|number| format!("M{number}"));
+                    serde_json::json!({
+                        "accountId": "u1", "state": state, "notFound": [],
+                        "list": [{"id": "T1", "emailIds": ids.collect::<Vec<_>>()}]
+                    })
+                }
                 "Email/get" => {
+                    if self.max_in_get.is_some_and(|max| ids.len() > max) {
+                        return error("requestTooLarge");
+                    }
                     let mut list = Vec::new();
                     for id in &ids {
                         let id = id.as_str().unwrap();
@@ -5181,6 +5315,14 @@ mod tests {
             if line.starts_with("GET /events") {
                 return Some(String::new());
             }
+            if let Some(max) = self.max_in_get
+                && line.starts_with("GET /.well-known/jmap ")
+            {
+                let mut session = fake_session(&format!("http://127.0.0.1:{}", self.port));
+                session["capabilities"]["urn:ietf:params:jmap:core"]["maxObjectsInGet"] =
+                    max.into();
+                return Some(session.to_string());
+            }
             if self.is_captive && body.contains("Email/changes") {
                 return Some("<html><body>Welcome to our hotel!</body></html>".to_string());
             }
@@ -5203,9 +5345,11 @@ mod tests {
 
     /// A server for `mail`, for as long as there is something to do.
     fn serve(mail: &SharedMail) -> u16 {
-        let mail = Arc::clone(mail);
-        let answer = move |line: &str, body: &str| mail.lock().unwrap().answer(line, body);
-        fake_jmap_server_with(usize::MAX, 0, answer).0
+        let this = Arc::clone(mail);
+        let answer = move |line: &str, body: &str| this.lock().unwrap().answer(line, body);
+        let port = fake_jmap_server_with(usize::MAX, 0, answer).0;
+        mail.lock().unwrap().port = port;
+        port
     }
 
     /// Open the inbox of the account at `port` with a cache in `folder`, and
@@ -5324,6 +5468,66 @@ mod tests {
             assert!(open() >= 698);
             assert_eq!(open(), 128);
         }
+    }
+
+    /// It refuses to answer otherwise.
+    #[test]
+    fn the_server_is_not_asked_for_more_than_it_allows() {
+        let folder = tempfile::tempdir().unwrap();
+        let mail = FakeMail::with(1..=230);
+        {
+            let mut mail = mail.lock().unwrap();
+            mail.max_in_get = Some(50);
+            for number in 1..=60 {
+                mail.set(number, None, "archive");
+            }
+        }
+        let port = serve(&mail);
+        for _ in 0..2 {
+            let (backend, messages, events) =
+                open_with_cache(port, folder.path(), ContentLimit::Nothing);
+            assert_listed(&mail, &messages);
+            assert_eq!(cache_trouble(&events), None);
+            let thread = backend.load_thread(messages[0].id).expect("the thread");
+            assert_eq!(thread.len(), 230);
+
+            // Most of the list changes at once.
+            for number in 61..=200 {
+                mail.lock().unwrap().set(number, Some("$seen"), "inbox");
+            }
+            let inner = backend.inner().expect("a connection");
+            let refresh = inner.refresh_current_mailbox();
+            inner.runtime.block_on(refresh).expect("a refresh");
+            drop(inner);
+            quit(backend);
+        }
+
+        // Emails from another folder are looked at along with the first ones.
+        let folder = tempfile::tempdir().unwrap();
+        let (backend, ..) = open_with_cache(port, folder.path(), ContentLimit::Nothing);
+        quit(backend);
+        let cache = Cache::new(folder.path().to_path_buf(), true, ContentLimit::Nothing);
+        let backend = backend_at(port).with_cache(&cache);
+        let archive = backend.load_mailbox(MailboxKind::Archive);
+        let (snapshot, events) = archive.expect("the archive");
+        assert_eq!((snapshot.messages.len(), snapshot.total), (50, 60));
+        assert_eq!(cache_trouble(&events), None);
+        quit(backend);
+    }
+
+    #[test]
+    fn many_ids_are_only_asked_for_if_the_emails_are_cached() {
+        let folder = tempfile::tempdir().unwrap();
+        let mail = FakeMail::with(1..=700);
+        let port = serve(&mail);
+        let open = || {
+            let (backend, _messages, _events) =
+                open_with_cache(port, folder.path(), ContentLimit::Nothing);
+            quit(backend);
+            std::mem::take(&mut mail.lock().unwrap().limits)
+        };
+        assert_eq!(open()[0], 128);
+        assert_eq!(open()[0], 4096);
     }
 
     /// Without the cache, only the newest messages were looked at again.
