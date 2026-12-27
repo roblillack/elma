@@ -1200,6 +1200,50 @@ impl MessageViewState {
         self.info_line = Some(info.to_string());
     }
 
+    /// Which part comes after the one that is shown on its own, if any.  `None`
+    /// is the message as usual, which is what it starts with and ends with.
+    fn next_part(&self) -> Option<usize> {
+        let parts = &self.content.parts;
+        // A part that is all there is to the usual view is not worth a second
+        // look.
+        let mut usual = (0..parts.len()).filter(|&index| !parts[index].superseded);
+        let whole = usual.next().filter(|index| {
+            usual.next().is_none()
+                && (self.invitation.is_none() || self.content.calendar_part() == Some(*index))
+        });
+        let start = self.only_part.map_or(0, |part| part + 1);
+        (start..parts.len()).find(|index| Some(*index) != whole)
+    }
+
+    /// Go through the parts of the message one by one, also those that another
+    /// one is shown in place of.
+    fn show_next_part(&mut self) {
+        let next = self.next_part();
+        let info = match next {
+            Some(part) => format!(
+                "Showing only part {} of {}",
+                part + 1,
+                self.content.parts.len()
+            ),
+            None if self.only_part.is_some() => "Showing the message as usual".to_string(),
+            None => "There is no other part to show".to_string(),
+        };
+        self.info_line = Some(info);
+        if next != self.only_part {
+            self.only_part = next;
+            self.body = sections_to_read(&self.content, next);
+            self.scroll = 0;
+            self.position = None;
+        }
+    }
+
+    /// The invitation, if it is to be shown in place of its source.
+    pub(crate) fn shown_invitation(&self) -> Option<&Invitation> {
+        let is_shown = !self.unformatted
+            && (self.only_part.is_none() || self.only_part == self.content.calendar_part());
+        self.invitation.as_ref().filter(|_| is_shown)
+    }
+
     fn scroll_pages(&mut self, pages: i16) {
         let page = i16::try_from(page_rows(self.height as usize)).unwrap_or(i16::MAX);
         self.scroll_by(page.saturating_mul(pages));
@@ -1209,8 +1253,9 @@ impl MessageViewState {
     /// area `height` rows high, and stay within that.
     pub(crate) fn set_extent(&mut self, rows: usize, layout: MessageLayout, height: u16) {
         self.height = height;
-        let rows = rows.saturating_sub(height as usize);
-        self.max_scroll = u16::try_from(rows).unwrap_or(u16::MAX);
+        self.rows = rows;
+        let below = rows.saturating_sub(height as usize);
+        self.max_scroll = u16::try_from(below).unwrap_or(u16::MAX);
         let shown = self.scroll.min(self.max_scroll);
         // Stopped short by the end of the text, the same place still belongs
         // at the top once there is room again.
@@ -1221,6 +1266,17 @@ impl MessageViewState {
         }
         self.scroll = shown;
         self.layout = Some(layout);
+    }
+
+    /// Which rows of the text are on screen, as of the last time it was drawn.
+    pub(crate) fn position_text(&self) -> String {
+        let scroll = usize::from(self.scroll);
+        let last = (scroll + usize::from(self.height)).min(self.rows);
+        let first = (scroll + 1).min(last);
+        let percent = (scroll * 100)
+            .checked_div(usize::from(self.max_scroll))
+            .unwrap_or(100);
+        format!("Line {first}-{last}/{} ({percent}%)", self.rows)
     }
 
     /// If the message was last drawn with another layout than `layout`: what
@@ -1264,7 +1320,10 @@ pub(crate) struct MessageViewState {
     pub(crate) message_index: Option<usize>,
     pub(crate) message: Message,
     pub(crate) content: MessageContent,
+    /// What is shown of it.
     pub(crate) body: Vec<BodySection>,
+    /// The part that is shown on its own, rather than the message as usual.
+    only_part: Option<usize>,
     pub(crate) scroll: u16,
     /// The last scroll position with a full screen of text, as of the last
     /// time it was drawn.
@@ -1273,6 +1332,8 @@ pub(crate) struct MessageViewState {
     layout: Option<MessageLayout>,
     /// The number of rows the part that scrolls was last drawn in.
     height: u16,
+    /// How many rows there are to scroll through, as of then.
+    rows: usize,
     /// What part of the text belongs at the top of the screen, and the scroll
     /// position that shows it.  Kept over any number of resizes, for as long
     /// as nothing scrolls: worked out anew each time, it would creep away.
@@ -2412,6 +2473,8 @@ impl TextFieldState {
 
 /// One part of the body, ready to be shown.
 pub(crate) struct BodySection {
+    /// Which of the parts of the message it is.
+    pub(crate) part: usize,
     /// The part as it was sent.
     pub(crate) source: String,
     /// What the part says, if it is HTML.  Plain text is shown as it is.
@@ -2419,9 +2482,13 @@ pub(crate) struct BodySection {
     pub(crate) is_calendar: bool,
 }
 
-/// The body of a message to be shown, with the signatures marked.
-fn sections_to_read(content: &MessageContent) -> Vec<BodySection> {
-    let mut sections = body_sections(content);
+/// The body of a message to be shown, or just one part of it, with the
+/// signatures marked.
+fn sections_to_read(content: &MessageContent, only_part: Option<usize>) -> Vec<BodySection> {
+    let mut sections = match only_part {
+        Some(index) => vec![body_section(index, &content.parts[index])],
+        None => body_sections(content),
+    };
     for section in &mut sections {
         if section.document.is_some()
             && let Cow::Owned(marked) = signatures::mark_in_html(&section.source)
@@ -2436,19 +2503,25 @@ fn sections_to_read(content: &MessageContent) -> Vec<BodySection> {
 /// The body of a message as it is read: every part of it, in order.
 fn body_sections(content: &MessageContent) -> Vec<BodySection> {
     content
-        .body_parts()
-        .map(|part| {
-            let source = String::from_utf8_lossy(&part.content).into_owned();
-            let document = mime_type_matches(part, "text/html")
-                .then(|| html::parse(Cursor::new(source.as_str())).ok())
-                .flatten();
-            BodySection {
-                source,
-                document,
-                is_calendar: mime_type_matches(part, "text/calendar"),
-            }
-        })
+        .parts
+        .iter()
+        .enumerate()
+        .filter(|(_, part)| !part.superseded)
+        .map(|(index, part)| body_section(index, part))
         .collect()
+}
+
+fn body_section(index: usize, part: &MessageContentPart) -> BodySection {
+    let source = String::from_utf8_lossy(&part.content).into_owned();
+    let document = mime_type_matches(part, "text/html")
+        .then(|| html::parse(Cursor::new(source.as_str())).ok())
+        .flatten();
+    BodySection {
+        part: index,
+        source,
+        document,
+        is_calendar: mime_type_matches(part, "text/calendar"),
+    }
 }
 
 /// The body of a stored draft, for writing on.
@@ -3619,6 +3692,11 @@ impl App {
             return self.handle_compose_key(key);
         }
 
+        // What was said about the last key has been read by now.
+        if let Some(view) = self.message_view.as_mut() {
+            view.info_line = None;
+        }
+
         // Route keys to the focused search input before anything else.
         if matches!(active_view, ActiveView::Mailbox)
             && self.search.as_ref().is_some_and(|s| s.focused)
@@ -3865,6 +3943,7 @@ impl App {
         } else if let Some(compose) = self.compose.as_mut() {
             compose.scroll_body_lines(rows);
         } else if let Some(view) = self.message_view.as_mut() {
+            view.info_line = None;
             view.scroll_by(rows as i16);
         } else {
             self.scroll_list(rows);
@@ -4339,8 +4418,10 @@ impl App {
                 add(KeyCode::Char('l'), "Add or remove labels...");
             }
         }
-        let may_have_html =
-            view.is_none_or(|view| view.body.iter().any(|section| section.document.is_some()));
+        let may_have_html = view.is_none_or(|view| {
+            let mut parts = view.content.body_parts();
+            parts.any(|part| mime_type_matches(part, "text/html"))
+        });
         if may_have_html {
             add(KeyCode::Char('o'), "View in the browser");
         }
@@ -4408,6 +4489,11 @@ impl App {
                     "Show raw HTML"
                 },
             );
+            if view.next_part().is_some() {
+                add(KeyCode::Char('v'), "Show the next part alone");
+            } else if view.only_part.is_some() {
+                add(KeyCode::Char('v'), "Show the message as usual");
+            }
             if self.message_beside(view, 1).is_some() {
                 add(KeyCode::Char('j'), "Next message");
             }
@@ -5942,6 +6028,34 @@ impl App {
         }
     }
 
+    /// Where the open message is in the list, for the status bar.
+    pub(crate) fn place_in_list(&self, view: &MessageViewState) -> String {
+        let row = view.message_index.and_then(|index| self.row_of(index));
+        match row {
+            Some(row) => {
+                let is_search = self.results.is_some() || self.search.is_some();
+                let list = match is_search {
+                    true => "Match",
+                    false => self.current_mailbox.title(),
+                };
+                format!("{list} {}/{}", row + 1, self.visible_message_count())
+            }
+            None => self.current_mailbox.to_string(),
+        }
+    }
+
+    /// The same for one that is in another folder, and what that means.
+    pub(crate) fn place_elsewhere(&self) -> String {
+        match self.results {
+            Some(_) => "Not among the results, read only".to_string(),
+            None => format!("Not listed in {}, read only", self.current_mailbox),
+        }
+    }
+
+    pub(crate) fn scheduled_count(&self) -> usize {
+        self.scheduled_actions.len()
+    }
+
     /// What there is to say about a message from another folder.
     fn not_listed(&self) -> String {
         let place = match self.results {
@@ -6890,14 +7004,10 @@ impl App {
                 view.scroll_pages(-1);
             }
             KeyCode::Char('h' | 'H') => view.toggle_headers(),
+            KeyCode::Char('v') => view.show_next_part(),
             KeyCode::Char('u') => {
                 view.unformatted = !view.unformatted;
                 view.position = None;
-                view.info_line = Some(if view.unformatted {
-                    "Showing raw HTML".to_string()
-                } else {
-                    "Showing formatted FTML".to_string()
-                });
             }
             _ => {}
         }
@@ -10353,7 +10463,7 @@ impl App {
         message.has_attachments = has_attachments;
         self.sync_attachment_indicator(message_id, has_attachments);
 
-        let body = sections_to_read(&content);
+        let body = sections_to_read(&content, None);
         let unsubscribe = Unsubscribe::from_headers(&content.headers);
         let invitation = content.calendar().and_then(|source| {
             calendar::parse(
@@ -10395,7 +10505,6 @@ impl App {
                 .messages
                 .iter()
                 .any(|known| known.id == message_id);
-        let info_line = message_index.is_none().then(|| self.not_listed());
 
         self.message_view = Some(MessageViewState {
             message_id: message.id,
@@ -10403,16 +10512,18 @@ impl App {
             message,
             content,
             body,
+            only_part: None,
             scroll: 0,
             max_scroll: 0,
             layout: None,
             height: 0,
+            rows: 0,
             position: None,
             invitation,
             unsubscribe,
             unformatted: false,
             all_headers: false,
-            info_line,
+            info_line: None,
             read_at,
         });
         if !is_known {
@@ -15985,10 +16096,12 @@ mod tests {
                 ..Default::default()
             },
             body: Vec::new(),
+            only_part: None,
             scroll: 0,
             max_scroll: 0,
             layout: None,
             height: 0,
+            rows: 0,
             position: None,
             invitation: None,
             unsubscribe: None,

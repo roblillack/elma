@@ -128,6 +128,7 @@ const MESSAGE_VIEW: &[HelpSection] = &[
             ("Ctrl+U", "Take that back, or mark it as read or unread"),
             ("h", "Show all headers, or just the usual ones"),
             ("u", "Show the raw HTML, or the formatted text"),
+            ("v", "Show each part alone, such as the plain text"),
             ("S", "Save or open an attachment"),
             ("L", "List the links, and open one"),
             ("U", "Unsubscribe from the mailing list"),
