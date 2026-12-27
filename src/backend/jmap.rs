@@ -19,6 +19,7 @@ use crate::{
         retry_backoff,
     },
     cache::{AccountCache, Cache, digest},
+    clock,
     compose_body::Signature,
     model::{
         Action, ActionType, Folder, MailboxKind, Message, MessageAttachment, MessageContent,
@@ -80,7 +81,7 @@ const SOURCE: &str = "source";
 const EVENT_IDLE_POLL: Duration = Duration::from_secs(45);
 /// How long an event stream is listened to before a new one takes its place.
 ///
-/// A connection that died without a word -- under a sleeping laptop, say --
+/// A connection that died without a word -- as the network went away, say --
 /// looks just like one with nothing to tell.  So the mailbox is refreshed over
 /// a fresh connection every now and then.
 const EVENT_STREAM_LIFETIME: Duration = Duration::from_secs(300);
@@ -567,26 +568,52 @@ fn http_status(err: &JmapError) -> Option<u16> {
     }
 }
 
-/// Wait for `delay`, giving up early if the loop has been cancelled.  Answers
-/// whether the caller should carry on.
+/// What put an end to a [`wait`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Waited {
+    Through,
+    Cancelled,
+    /// The machine was on standby, and no connection can be expected to have
+    /// survived that.
+    Slept,
+}
+
+/// Wait for `delay`, giving up early if the loop has been cancelled, or if the
+/// machine has been on standby.
 ///
 /// Sliced rather than slept in one go so a cancellation is picked up within the
 /// second: the backoff climbs into the minutes, and a task that only looked at
 /// its flag on waking would keep the folder it was polling pinned for that long
 /// after the user had left it.
-async fn sleep_unless_cancelled(cancel: &AtomicBool, delay: Duration) -> bool {
+///
+/// Timers stand still during standby on most systems, but the time of day does
+/// not.  A slice that took much too long by that was interrupted by it.
+async fn wait(cancel: &AtomicBool, delay: Duration) -> Waited {
     const SLICE: Duration = Duration::from_secs(1);
+    /// Anything shorter may as well be a busy machine.
+    const STANDBY: Duration = Duration::from_secs(10);
 
     let mut remaining = delay;
+    let mut before = clock::now_utc();
     while !remaining.is_zero() {
         if cancel.load(AtomicOrdering::SeqCst) {
-            return false;
+            return Waited::Cancelled;
         }
         let slice = remaining.min(SLICE);
         tokio::time::sleep(slice).await;
         remaining -= slice;
+        let now = clock::now_utc();
+        if now - before > slice + STANDBY && !cancel.load(AtomicOrdering::SeqCst) {
+            debug_logging::log_session("back from standby");
+            return Waited::Slept;
+        }
+        before = now;
     }
-    !cancel.load(AtomicOrdering::SeqCst)
+    if cancel.load(AtomicOrdering::SeqCst) {
+        Waited::Cancelled
+    } else {
+        Waited::Through
+    }
 }
 
 /// Configuration required to bootstrap the JMAP backend.
@@ -2105,7 +2132,7 @@ impl JmapInner {
         loop {
             let Some((events, since)) = stream.events.as_mut() else {
                 if stream.retry_at.is_some_and(|at| at > Instant::now()) {
-                    return sleep_unless_cancelled(cancel, EVENT_IDLE_POLL).await;
+                    return wait(cancel, EVENT_IDLE_POLL).await != Waited::Cancelled;
                 }
                 match self.open_event_stream().await {
                     Ok(events) => {
@@ -2123,19 +2150,25 @@ impl JmapInner {
 
             let since = *since;
             let changed = tokio::select! {
-                changed = EventStream::changed(events) => Some(changed),
-                _ = sleep_unless_cancelled(cancel, EVENT_STREAM_LIFETIME) => None,
+                changed = EventStream::changed(events) => Ok(changed),
+                waited = wait(cancel, EVENT_STREAM_LIFETIME) => Err(waited),
             };
             if cancel.load(AtomicOrdering::SeqCst) {
                 return false;
             }
             match changed {
-                Some(true) => {
+                Ok(true) => {
                     stream.failures = 0;
                     return true;
                 }
-                Some(false) if since.elapsed() < EVENT_STREAM_SETTLED => stream.put_off(),
-                Some(false) | None => stream.events = None,
+                // The network may take a moment to come back.  A refresh that
+                // fails is soon tried again, unlike opening another stream.
+                Err(Waited::Slept) => {
+                    stream.events = None;
+                    return true;
+                }
+                Ok(false) if since.elapsed() < EVENT_STREAM_SETTLED => stream.put_off(),
+                Ok(false) | Err(_) => stream.events = None,
             }
         }
     }
@@ -2170,7 +2203,12 @@ impl JmapInner {
             } else {
                 // Nothing to be heard over a connection that is down.
                 stream = EventStream::default();
-                sleep_unless_cancelled(&cancel, retry_backoff(failures)).await
+                let waited = wait(&cancel, retry_backoff(failures)).await;
+                if waited == Waited::Slept {
+                    // What went wrong before says nothing about now.
+                    failures = 0;
+                }
+                waited != Waited::Cancelled
             };
             if !goes_on {
                 return;
@@ -4939,6 +4977,40 @@ mod tests {
             web: WebInterface::default(),
         })
         .expect("the backend to be constructed")
+    }
+
+    /// A connection that did not survive standby does not say so.
+    #[test]
+    fn standby_is_noticed_right_away() {
+        let (port, server) = fake_jmap_server_with(3, 0, |_, _| None);
+        let backend = backend_at(port);
+        let inner = backend.inner().expect("the connection to succeed");
+        server.join().expect("the server thread to finish");
+        let cancel = AtomicBool::new(false);
+        let silence = || Some((futures::stream::pending().boxed(), Instant::now()));
+        let mut stream = EventStream {
+            events: silence(),
+            ..EventStream::default()
+        };
+        let evening = OffsetDateTime::UNIX_EPOCH;
+        let clock_at = |time| clock::freeze(time, Duration::ZERO);
+        clock_at(evening);
+        inner.runtime.block_on(async {
+            let refresh = inner.wait_for_change(&mut stream, &cancel);
+            let awake = tokio::time::timeout(Duration::from_millis(1500), refresh).await;
+            assert!(awake.is_err(), "nothing has happened");
+
+            let asleep = async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                clock_at(evening + Duration::from_secs(8 * 60 * 60));
+            };
+            let refresh = inner.wait_for_change(&mut stream, &cancel);
+            let refresh = tokio::time::timeout(Duration::from_secs(10), refresh);
+            let (refresh, ()) = tokio::join!(refresh, asleep);
+            assert_eq!(refresh, Ok(true));
+        });
+        assert!(stream.events.is_none(), "it is not to be relied upon");
+        assert!(stream.retry_at.is_none(), "there is a new one soon");
     }
 
     /// jmap-client goes by the defaults of reqwest, which are up to the features
