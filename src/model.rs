@@ -238,6 +238,13 @@ impl Message {
         }
     }
 
+    /// Whether it is labelled as being in the inbox, which Gmail calls `\Inbox`.
+    pub fn is_in_inbox(&self) -> bool {
+        self.labels
+            .iter()
+            .any(|name| name.trim_start_matches('\\') == MailboxKind::Inbox.title())
+    }
+
     pub fn has_label(&self, label: MailboxKind) -> bool {
         self.labels.iter().any(|name| name == label.title())
     }
@@ -522,6 +529,27 @@ pub enum ActionType {
     /// Put a label on the message, which stays where it is.
     AddLabel(MailboxKind),
     RemoveLabel(MailboxKind),
+}
+
+impl ActionType {
+    /// What moves a message to `to` with the mailbox `view` open.
+    ///
+    /// It leaves the folder that is open.  In views that are no folder, such as
+    /// All Mail, that is up to the backend.
+    pub fn moving(view: MailboxKind, to: MailboxKind, is_unread: bool) -> Self {
+        let is_left = matches!(
+            view,
+            MailboxKind::Folder(_) | MailboxKind::Sent | MailboxKind::Drafts
+        );
+        match to {
+            MailboxKind::Trash => Self::Delete,
+            MailboxKind::Spam => Self::MoveToSpam,
+            MailboxKind::Archive if !is_left => Self::Archive,
+            MailboxKind::Inbox if !is_left && is_unread => Self::MoveToInboxUnread,
+            MailboxKind::Inbox if !is_left => Self::MoveToInboxRead,
+            _ => Self::MoveToFolder { from: view, to },
+        }
+    }
 }
 
 #[derive(Clone, Debug)]

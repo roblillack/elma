@@ -878,13 +878,11 @@ impl MailBackend for JmapBackend {
         let (tx, rx) = mpsc::channel();
         let inner = self.inner()?;
         let runtime = Arc::clone(&inner.runtime);
-        // The user may open another one before all of them are done.
-        let open = inner.current_mailbox();
 
         runtime.spawn(async move {
             let mut refresh_needed = false;
             for action in actions {
-                let result = inner.process_action(action.clone(), open).await;
+                let result = inner.process_action(action.clone()).await;
                 let result = inner.noting_refusal(result);
                 if result.is_ok() {
                     refresh_needed = true;
@@ -1779,19 +1777,18 @@ impl JmapInner {
         Ok(email)
     }
 
-    /// Do what `action` says to a message, with the mailbox `open` on screen.
-    async fn process_action(self: &Arc<Self>, action: Action, open: MailboxKind) -> Result<()> {
+    async fn process_action(self: &Arc<Self>, action: Action) -> Result<()> {
         match action.action_type {
             ActionType::Delete => {
                 self.move_exclusively(action.message_id, MailboxKind::Trash)
                     .await
             }
             ActionType::MoveToInboxUnread => {
-                self.refile(&action, open).await?;
+                self.refile(&action).await?;
                 self.set_keyword(action.message_id, "$seen", false).await
             }
             ActionType::MoveToInboxRead => {
-                self.refile(&action, open).await?;
+                self.refile(&action).await?;
                 self.set_keyword(action.message_id, "$seen", true).await
             }
             ActionType::MarkAsRead => self.set_keyword(action.message_id, "$seen", true).await,
@@ -1824,7 +1821,7 @@ impl JmapInner {
             ActionType::Archive
             | ActionType::MoveToFolder { .. }
             | ActionType::AddLabel(_)
-            | ActionType::RemoveLabel(_) => self.refile(&action, open).await,
+            | ActionType::RemoveLabel(_) => self.refile(&action).await,
         }
     }
 
@@ -2290,10 +2287,10 @@ impl JmapInner {
 
     /// Change the mailboxes a message is in as `action` has it.  See
     /// [`MailboxCache::membership_after`].
-    async fn refile(&self, action: &Action, open: MailboxKind) -> Result<()> {
+    async fn refile(&self, action: &Action) -> Result<()> {
         let mailboxes = self.mailboxes.lock().await.clone();
         self.change_mailboxes(action.message_id, |current| {
-            mailboxes.membership_after(action.action_type, current, open, self.filing)
+            mailboxes.membership_after(action.action_type, current, self.filing)
         })
         .await
     }
@@ -3393,37 +3390,34 @@ impl MailboxCache {
         }
     }
 
-    /// The mailboxes that `action` leaves a message in that is in `current` and
-    /// listed in `open`.  Every one that the action is not about stays: a
-    /// label, a project folder.
+    /// The mailboxes that `action` leaves a message in that is in `current`.
+    /// Every one that the action is not about stays: a label, a project folder.
     fn membership_after(
         &self,
         action: ActionType,
         current: &[String],
-        open: MailboxKind,
         filing: Filing,
     ) -> Result<Vec<String>> {
         let id_of = |kind| {
             self.id_for_kind(kind)
                 .ok_or_else(|| anyhow!("mailbox {kind} is not available"))
         };
+        let archive_id = self.id_for_kind(MailboxKind::Archive).map(String::as_str);
         let (from, target) = match action {
-            ActionType::Archive if filing != Filing::Folders => {
-                let own = matches!(open, MailboxKind::Folder(_)).then_some(open);
-                let open = own.and_then(|own| self.id_for_kind(own));
-                let archive = self.id_for_kind(MailboxKind::Archive);
-                let sources = self.ids_for_kinds(&ARCHIVE_FROM);
-                return archived_membership(
-                    current,
-                    &sources,
-                    open.map(String::as_str),
-                    archive.map(String::as_str),
-                )
-                .ok_or_else(|| anyhow!("mailbox {} is not available", MailboxKind::Archive));
+            ActionType::Archive
+            | ActionType::MoveToFolder {
+                to: MailboxKind::Archive,
+                ..
+            } if filing != Filing::Folders => {
+                let mut sources = self.ids_for_kinds(&ARCHIVE_FROM);
+                if let ActionType::MoveToFolder { from, .. } = action {
+                    sources.extend(self.id_for_kind(from).cloned());
+                }
+                return archived_membership(current, &sources, archive_id)
+                    .ok_or_else(|| anyhow!("mailbox {} is not available", MailboxKind::Archive));
             }
             ActionType::RemoveLabel(label) => {
-                let archive = self.id_for_kind(MailboxKind::Archive);
-                return unlabelled_membership(current, id_of(label)?, archive.map(String::as_str))
+                return unlabelled_membership(current, id_of(label)?, archive_id)
                     .ok_or_else(|| anyhow!("the message is in no other folder than {label}"));
             }
             ActionType::Archive => (&ARCHIVE_FROM[..], MailboxKind::Archive),
@@ -3466,7 +3460,7 @@ impl MailboxCache {
             .filter(|id| Some(*id) == self.id_for_kind(open) || is_label(id))
             .cloned()
             .collect();
-        self.membership_after(action, &current, open, filing)
+        self.membership_after(action, &current, filing)
             .is_ok_and(|ids| self.lists(open, &ids, message.starred, message.important))
     }
 
@@ -4026,11 +4020,12 @@ fn format_address(addr: &email::EmailAddress) -> String {
 
 /// What moving a message listed in `from` takes it out of.
 ///
-/// Being starred or important is not a place to take it out of.  What such a
-/// message leaves is the inbox or the archive, whichever it is in.
+/// All Mail is not a place to take it out of, and neither is being starred or
+/// important.  What such a message leaves is the inbox or the archive, whichever
+/// it is in.
 fn move_sources(from: &MailboxKind) -> &[MailboxKind] {
     match from {
-        MailboxKind::Starred | MailboxKind::Important => {
+        MailboxKind::Starred | MailboxKind::Important | MailboxKind::AllMail => {
             &[MailboxKind::Inbox, MailboxKind::Archive]
         }
         _ => std::slice::from_ref(from),
@@ -4052,7 +4047,7 @@ fn moved_membership(current: &[String], sources: &[String], target: &str) -> Vec
 }
 
 /// The mailboxes a message is in once it is archived: out of every mailbox in
-/// `sources` or, if it is in none of them, out of `open`.
+/// `sources`, and still in everything else.
 ///
 /// It only goes to `archive` if it would be in no mailbox otherwise, so that
 /// labelling and archiving a message is the same as moving it.  `None` if there
@@ -4060,16 +4055,11 @@ fn moved_membership(current: &[String], sources: &[String], target: &str) -> Vec
 fn archived_membership(
     current: &[String],
     sources: &[String],
-    open: Option<&str>,
     archive: Option<&str>,
 ) -> Option<Vec<String>> {
-    let is_in_source = current.iter().any(|id| sources.contains(id));
     let mut left: Vec<String> = current
         .iter()
-        .filter(|id| match is_in_source {
-            true => !sources.contains(id),
-            false => Some(id.as_str()) != open,
-        })
+        .filter(|id| !sources.contains(id))
         .cloned()
         .collect();
     if left.is_empty() {
@@ -4520,7 +4510,7 @@ fn kind_from_role(role: &MailboxRole) -> Option<MailboxKind> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cache::ContentLimit;
+    use crate::{backend::filing_cases, cache::ContentLimit};
 
     fn basic_auth() -> JmapAuth {
         JmapAuth::Basic {
@@ -7145,12 +7135,8 @@ mod tests {
     }
 
     /// The mailboxes that `action` has the server put a message in that is in
-    /// `current`, with `open` on screen.
-    fn mailboxes_set_by(
-        action: ActionType,
-        current: &'static [&'static str],
-        open: MailboxKind,
-    ) -> serde_json::Value {
+    /// `current`.
+    fn mailboxes_set_by(action: ActionType, current: &'static [&'static str]) -> serde_json::Value {
         let (port, server) = fake_jmap_server_with(5, 0, move |_, body| {
             if body.contains("Mailbox/get") {
                 return Some(method_responses(&[(
@@ -7203,7 +7189,7 @@ mod tests {
                     },
                 );
                 drop(state);
-                inner.process_action(Action::new(action, 1), open).await
+                inner.process_action(Action::new(action, 1)).await
             })
             .expect("the action to succeed");
 
@@ -7222,21 +7208,18 @@ mod tests {
         let filed = serde_json::json!({"news": true});
 
         assert_eq!(
-            mailboxes_set_by(ActionType::AddLabel(news), &["inbox"], inbox),
+            mailboxes_set_by(ActionType::AddLabel(news), &["inbox"]),
             serde_json::json!({"inbox": true, "news": true})
         );
         assert_eq!(
-            mailboxes_set_by(ActionType::Archive, &["inbox", "news"], inbox),
+            mailboxes_set_by(ActionType::Archive, &["inbox", "news"]),
             filed
         );
-        let to_news = ActionType::MoveToFolder {
-            from: inbox,
-            to: news,
-        };
-        assert_eq!(mailboxes_set_by(to_news, &["inbox"], inbox), filed);
-        // Out of the folder that is open.
+        let to_news = ActionType::moving(inbox, news, false);
+        assert_eq!(mailboxes_set_by(to_news, &["inbox"]), filed);
+        let to_archive = ActionType::moving(news, MailboxKind::Archive, false);
         assert_eq!(
-            mailboxes_set_by(ActionType::Archive, &["news"], news),
+            mailboxes_set_by(to_archive, &["news"]),
             serde_json::json!({"archive": true})
         );
     }
@@ -7287,40 +7270,102 @@ mod tests {
         moved_membership(&ids(current), &cache.ids_for_kinds(from), target)
     }
 
-    /// Where archiving a message filed under `current` leaves it, with the
-    /// mailbox `open` on screen if that is one of the user's own.
-    fn archived(current: &[&str], open: Option<&str>) -> Vec<String> {
+    /// Where archiving a message filed under `current` leaves it.
+    fn archived(current: &[&str]) -> Vec<String> {
         let sources = ids(&["mb-inbox", "mb-trash", "mb-spam"]);
-        archived_membership(&ids(current), &sources, open, Some("mb-archive"))
+        archived_membership(&ids(current), &sources, Some("mb-archive"))
             .expect("there is an archive")
     }
 
-    /// Labelling a message and archiving it is the same as moving it.
     #[test]
-    fn archiving_only_files_what_is_in_no_other_mailbox() {
-        assert_eq!(archived(&["mb-inbox"], None), ids(&["mb-archive"]));
-        let labelled = archived(&["mb-inbox", "mb-news"], None);
-        assert_eq!(labelled, ids(&["mb-news"]));
+    fn nothing_is_archived_without_an_archive() {
+        let inbox = ids(&["mb-inbox"]);
+        assert_eq!(archived_membership(&inbox, &inbox, None), None);
+        // Unless it is somewhere else.
+        let both = ids(&["mb-inbox", "mb-news"]);
         assert_eq!(
-            labelled,
-            moved(&["mb-inbox"], &[MailboxKind::Inbox], "mb-news")
+            archived_membership(&both, &inbox, None),
+            Some(ids(&["mb-news"]))
         );
-        // There is nothing to do for one that has been archived.
-        assert_eq!(archived(&["mb-news"], None), ids(&["mb-news"]));
+    }
 
-        let without = archived_membership(&ids(&["mb-inbox"]), &ids(&["mb-inbox"]), None, None);
-        assert_eq!(without, None);
+    /// The mailboxes of [`filing_cases`], with ids of their own.
+    fn filing_cache() -> MailboxCache {
+        cache(&[
+            ("mb-inbox", "Posteingang", Some(MailboxKind::Inbox)),
+            ("mb-archive", "Archiv", Some(MailboxKind::Archive)),
+            ("mb-sent", "Gesendet", Some(MailboxKind::Sent)),
+            ("mb-drafts", "Entwürfe", Some(MailboxKind::Drafts)),
+            ("mb-trash", "Papierkorb", Some(MailboxKind::Trash)),
+            ("mb-spam", "Spam", Some(MailboxKind::Spam)),
+            ("Work", "Work", None),
+            ("Home", "Home", None),
+        ])
+    }
+
+    fn assert_filed(cases: Vec<filing_cases::Case>, filing: Filing) {
+        let cache = filing_cache();
+        for case in cases {
+            let ids = |kinds: &[MailboxKind]| -> HashSet<String> {
+                cache.ids_for_kinds(kinds).into_iter().collect()
+            };
+            let before = cache.ids_for_kinds(&case.before);
+            let after = cache.membership_after(case.action(), &before, filing);
+            let after: HashSet<String> = after.expect("the folders exist").into_iter().collect();
+            assert_eq!(after, ids(&case.after), "{case:?}");
+
+            let before: Vec<&str> = before.iter().map(String::as_str).collect();
+            let data = email(&before, &["$flagged"]);
+            let message = build_message(1, 1, 1, &data, &cache, Some(case.view)).unwrap();
+            let stays = cache.stays_listed(case.view, &message, case.action(), filing);
+            assert_eq!(stays, case.stays, "{case:?}");
+        }
     }
 
     #[test]
-    fn archiving_from_a_folder_takes_the_message_out_of_it() {
-        let news = Some("mb-news");
-        assert_eq!(archived(&["mb-news"], news), ids(&["mb-archive"]));
-        assert_eq!(archived(&["mb-news", "mb-work"], news), ids(&["mb-work"]));
-        // Out of the inbox first.
-        assert_eq!(archived(&["mb-inbox", "mb-news"], news), ids(&["mb-news"]));
-        // Filed there before, and since found in a search.
-        assert_eq!(archived(&["mb-work"], news), ids(&["mb-work"]));
+    fn messages_are_archived_and_moved_with_labels() {
+        assert_filed(filing_cases::with_labels(), Filing::Labels);
+        // It is not said that there are none.
+        assert_filed(filing_cases::with_labels(), Filing::Unknown);
+    }
+
+    #[test]
+    fn messages_are_archived_and_moved_with_folders() {
+        assert_filed(filing_cases::with_folders(), Filing::Folders);
+    }
+
+    /// All Mail and Starred list a message whichever folder it is in.
+    #[test]
+    fn a_message_stays_in_the_views_that_are_no_folder() {
+        let cache = filing_cache();
+        let home = filing_cases::home();
+        let data = email(&["Work"], &["$flagged"]);
+        for view in [MailboxKind::AllMail, MailboxKind::Starred] {
+            let message = build_message(1, 1, 1, &data, &cache, Some(view)).unwrap();
+            for (to, stays) in [
+                (MailboxKind::Archive, true),
+                (home, true),
+                (MailboxKind::Trash, false),
+            ] {
+                let action = ActionType::moving(view, to, false);
+                let found = cache.stays_listed(view, &message, action, Filing::Folders);
+                assert_eq!(found, stays, "{view} to {to}");
+            }
+        }
+        // The archive itself is one, though.
+        let message = build_message(
+            1,
+            1,
+            1,
+            &email(&["mb-archive"], &[]),
+            &cache,
+            Some(MailboxKind::Archive),
+        )
+        .unwrap();
+        for filing in [Filing::Folders, Filing::Labels] {
+            let action = ActionType::moving(MailboxKind::Archive, home, false);
+            assert!(!cache.stays_listed(MailboxKind::Archive, &message, action, filing));
+        }
     }
 
     #[test]
@@ -7340,63 +7385,6 @@ mod tests {
             labels(MailboxKind::AllMail, &["mb-inbox"]),
             ["Inbox", "Starred"]
         );
-    }
-
-    /// What an action leaves in the folder that is open is not to vanish from
-    /// the list.
-    #[test]
-    fn a_message_stays_listed_where_it_still_is() {
-        let cache = cache(&[
-            ("mb-inbox", "Posteingang", Some(MailboxKind::Inbox)),
-            ("mb-archive", "Archive", Some(MailboxKind::Archive)),
-            ("mb-sent", "Sent", Some(MailboxKind::Sent)),
-            ("mb-trash", "Trash", Some(MailboxKind::Trash)),
-            ("mb-news", "Newsletters", None),
-            ("mb-work", "Work", None),
-        ]);
-        let news = MailboxKind::Folder(Folder::intern("mb-news", "Newsletters"));
-        let work = MailboxKind::Folder(Folder::intern("mb-work", "Work"));
-        let stays = |open, ids: &[&str], action, filing| {
-            let data = email(ids, &["$flagged"]);
-            let message = build_message(1, 1, 1, &data, &cache, Some(open)).unwrap();
-            cache.stays_listed(open, &message, action, filing)
-        };
-        let archive = ActionType::Archive;
-        let inbox = MailboxKind::Inbox;
-        let to_work = |from| ActionType::MoveToFolder { from, to: work };
-        for (open, ids, action, expected) in [
-            // It only leaves the inbox.
-            (news, &["mb-inbox", "mb-news"][..], archive, true),
-            (news, &["mb-news"], archive, false),
-            (news, &["mb-news", "mb-work"], archive, false),
-            (news, &["mb-news", "mb-archive"], archive, false),
-            (inbox, &["mb-inbox", "mb-news"], archive, false),
-            (MailboxKind::Sent, &["mb-sent"], archive, true),
-            (MailboxKind::Starred, &["mb-inbox"], archive, true),
-            (MailboxKind::AllMail, &["mb-inbox"], archive, true),
-            (MailboxKind::AllMail, &["mb-archive"], to_work(inbox), true),
-            (news, &["mb-inbox", "mb-news"], to_work(news), false),
-            (news, &["mb-news"], ActionType::MoveToInboxRead, true),
-            (news, &["mb-inbox", "mb-news"], ActionType::Delete, false),
-            (
-                MailboxKind::AllMail,
-                &["mb-inbox"],
-                ActionType::Delete,
-                false,
-            ),
-        ] {
-            let found = stays(open, ids, action, Filing::Labels);
-            assert_eq!(found, expected, "{action:?} in {open} of {ids:?}");
-        }
-        // It cannot be in both.
-        let to_inbox = ActionType::MoveToInboxRead;
-        assert!(!stays(news, &["mb-news"], to_inbox, Filing::Folders));
-        assert!(stays(
-            MailboxKind::AllMail,
-            &["mb-inbox"],
-            archive,
-            Filing::Folders
-        ));
     }
 
     #[test]
@@ -7474,6 +7462,9 @@ mod tests {
                 "{mail}"
             );
             assert_eq!(backend.has_labels(), expected.0 != Filing::Folders);
+            // It is not starred, so there is nothing to keep it there.
+            let message = stored(1, fetched(1)).message;
+            assert!(!backend.stays_listed(MailboxKind::Starred, &message, ActionType::Archive));
         }
     }
 
@@ -7492,8 +7483,8 @@ mod tests {
     /// both places, so archiving one from Trash or Spam has to take it out.
     #[test]
     fn archiving_rescues_a_message_from_trash_or_spam() {
-        assert_eq!(archived(&["mb-trash"], None), ids(&["mb-archive"]));
-        assert_eq!(archived(&["mb-spam", "mb-news"], None), ids(&["mb-news"]));
+        assert_eq!(archived(&["mb-trash"]), ids(&["mb-archive"]));
+        assert_eq!(archived(&["mb-spam", "mb-news"]), ids(&["mb-news"]));
     }
 
     #[test]

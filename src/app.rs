@@ -5618,13 +5618,23 @@ impl App {
         if let Some(folder) = results.and_then(|results| results.locations.get(&id)) {
             return *folder;
         }
-        if self.current_mailbox != MailboxKind::AllMail {
+        // The latter is the archive on Gmail.
+        if !matches!(
+            self.current_mailbox,
+            MailboxKind::AllMail | MailboxKind::Archive
+        ) {
             return self.current_mailbox;
         }
         let mut messages = self.mailbox.messages.iter();
         let message = messages.find(|message| message.id == id);
+        if message.is_some_and(Message::is_in_inbox) {
+            return MailboxKind::Inbox;
+        }
+        if self.current_mailbox == MailboxKind::Archive {
+            return MailboxKind::Archive;
+        }
         // What is in none of these has been archived, with or without a label.
-        [MailboxKind::Inbox, MailboxKind::Drafts, MailboxKind::Sent]
+        [MailboxKind::Drafts, MailboxKind::Sent]
             .into_iter()
             .find(|folder| message.is_some_and(|message| message.has_label(*folder)))
             .unwrap_or(MailboxKind::Archive)
@@ -9647,23 +9657,28 @@ impl App {
         }
     }
 
-    /// Schedule the message to go to `target`, with the action that has a key
-    /// of its own if there is one.
+    /// Schedule the message to go to `target`, out of the folder that is open.
     fn schedule_move(&mut self, target: MailboxKind) {
-        let from = self.target_folder();
-        match target {
-            MailboxKind::Inbox => self.schedule_move_to_inbox(),
-            MailboxKind::Archive => self.schedule_archive(),
-            MailboxKind::Trash => self.schedule_delete(),
-            MailboxKind::Spam => {
-                self.schedule_on_target(ActionType::MoveToSpam, MessageStatus::Spam);
+        let view = match self.results {
+            Some(_) => MailboxKind::AllMail,
+            None => self.current_mailbox,
+        };
+        let message = self.target_message();
+        let is_unread = message.is_some_and(|message| message.status == MessageStatus::New);
+        let action_type = ActionType::moving(view, target, is_unread);
+        let status = match action_type {
+            ActionType::Archive => MessageStatus::Archived,
+            ActionType::Delete => MessageStatus::Deleted,
+            ActionType::MoveToSpam => MessageStatus::Spam,
+            ActionType::MoveToInboxUnread | ActionType::MoveToInboxRead => {
+                MessageStatus::PendingInbox
             }
-            to => {
-                let action_type = ActionType::MoveToFolder { from, to };
-                if self.schedule_on_target(action_type, MessageStatus::Moved) {
-                    self.mailbox.status_line = Some(format!("Will be moved to {to}."));
-                }
-            }
+            _ => MessageStatus::Moved,
+        };
+        if self.schedule_on_target(action_type, status) {
+            let is_marked_alike = status == MessageStatus::Moved;
+            self.mailbox.status_line =
+                is_marked_alike.then(|| format!("Will be moved to {target}."));
         }
     }
 
@@ -13592,6 +13607,81 @@ mod tests {
         assert_eq!(listed, [(1, MessageStatus::New), (3, MessageStatus::New)]);
     }
 
+    /// All Mail is the archive on Gmail, which has its own name for the inbox.
+    #[test]
+    fn what_is_in_the_inbox_can_be_archived_from_the_archive() {
+        let mut messages: Vec<_> = (1..=2)
+            .map(|id| make_message(id, MessageStatus::Read))
+            .collect();
+        messages[0].labels = vec![r"\Inbox".to_string()];
+        let mut app = test_app(messages);
+        app.current_mailbox = MailboxKind::Archive;
+        app.mailbox.selected = Some(0);
+        press(&mut app, KeyCode::Char('y'));
+        press(&mut app, KeyCode::Char('y'));
+        let scheduled: Vec<_> = app
+            .scheduled_actions
+            .iter()
+            .map(|action| action.action_type)
+            .collect();
+        assert_eq!(
+            scheduled,
+            [ActionType::Archive, ActionType::MoveToInboxRead]
+        );
+    }
+
+    /// A message leaves the folder that is open, wherever it is moved to.
+    #[test]
+    fn moving_is_out_of_the_folder_that_is_open() {
+        let work = folder("Work");
+        let leaving = |to| ActionType::MoveToFolder { from: work, to };
+        for (view, to, action, status) in [
+            (
+                work,
+                MailboxKind::Inbox,
+                leaving(MailboxKind::Inbox),
+                MessageStatus::Moved,
+            ),
+            (
+                work,
+                MailboxKind::Archive,
+                leaving(MailboxKind::Archive),
+                MessageStatus::Moved,
+            ),
+            (
+                work,
+                MailboxKind::Trash,
+                ActionType::Delete,
+                MessageStatus::Deleted,
+            ),
+            (
+                work,
+                MailboxKind::Spam,
+                ActionType::MoveToSpam,
+                MessageStatus::Spam,
+            ),
+            (
+                MailboxKind::Inbox,
+                MailboxKind::Archive,
+                ActionType::Archive,
+                MessageStatus::Archived,
+            ),
+            (
+                MailboxKind::AllMail,
+                MailboxKind::Inbox,
+                ActionType::MoveToInboxUnread,
+                MessageStatus::PendingInbox,
+            ),
+        ] {
+            let mut app = test_app(vec![make_message(1, MessageStatus::New)]);
+            app.current_mailbox = view;
+            app.mailbox.selected = Some(0);
+            app.schedule_move(to);
+            assert_eq!(app.scheduled_actions[0].action_type, action);
+            assert_eq!(app.mailbox.messages[0].status, status);
+        }
+    }
+
     #[test]
     fn the_key_for_the_archive_opens_what_the_backend_has_for_it() {
         for (archive, description) in [
@@ -14233,7 +14323,8 @@ mod tests {
         press(app, KeyCode::Char('$'));
         assert!(shown_ids(app).is_empty());
         let to = folder("Play");
-        let from = folder("Work");
+        // The results are not a folder to leave.
+        let from = MailboxKind::AllMail;
         assert_eq!(
             account.sent(),
             [

@@ -1460,6 +1460,16 @@ impl MailBackend for ImapBackend {
         self.inner.features().gmail
     }
 
+    /// Only being moved takes a message out of a folder.
+    fn stays_listed(&self, mailbox: MailboxKind, message: &Message, action: ActionType) -> bool {
+        if message_location(message.id).is_none_or(|(folder, _)| folder != mailbox) {
+            return false;
+        }
+        let labels = self.inner.labels.blocking_lock();
+        ActionCommand::for_action(action, mailbox, &labels, self.inner.features().gmail)
+            .is_ok_and(|commands| !ActionCommand::is_moving(&commands))
+    }
+
     fn create_label(&self, name: &str) -> Result<MailboxKind> {
         if !self.has_labels() {
             return Err(anyhow!("this account has no labels"));
@@ -5595,14 +5605,36 @@ impl ActionCommand {
         gmail: bool,
     ) -> Result<Vec<Self>> {
         let move_to = |mailbox| labels.name(mailbox).map(|name| vec![Self::Move(name)]);
+        // What archiving a message takes it out of.
+        let is_place = matches!(
+            folder,
+            MailboxKind::Inbox | MailboxKind::Trash | MailboxKind::Spam
+        );
         Ok(match action_type {
-            // It is in All Mail as it is.
-            ActionType::Archive if gmail && folder == MailboxKind::Archive => {
+            // It is in All Mail as it is, and keeps the label of the folder.
+            ActionType::Archive if gmail && !is_place => {
                 vec![Self::Labels("-X-GM-LABELS (\\Inbox)".into())]
             }
             ActionType::Archive => move_to(MailboxKind::Archive)?,
             ActionType::Delete => move_to(MailboxKind::Trash)?,
             ActionType::MoveToSpam => move_to(MailboxKind::Spam)?,
+            // Out of the inbox as well: that is what being archived means.
+            ActionType::MoveToFolder {
+                to: MailboxKind::Archive,
+                ..
+            } if gmail => {
+                let mut commands = vec![Self::Labels("-X-GM-LABELS (\\Inbox)".into())];
+                if matches!(folder, MailboxKind::Folder(_)) {
+                    commands.extend(move_to(MailboxKind::Archive)?);
+                }
+                commands
+            }
+            ActionType::MoveToFolder {
+                to: MailboxKind::Inbox,
+                ..
+            } if gmail && !is_place && !matches!(folder, MailboxKind::Folder(_)) => {
+                vec![Self::Labels("+X-GM-LABELS (\\Inbox)".into())]
+            }
             ActionType::MoveToFolder { to, .. } if gmail => Self::file(labels.name(to)?, folder),
             ActionType::MoveToFolder { to, .. } => move_to(to)?,
             ActionType::MoveToInboxUnread => Self::restore("-FLAGS.SILENT (\\Seen)", folder, gmail),
@@ -5630,6 +5662,11 @@ impl ActionCommand {
             ActionType::MarkAsImportant => vec![Self::Flags("+FLAGS.SILENT ($Important)")],
             ActionType::MarkAsUnimportant => vec![Self::Flags("-FLAGS.SILENT ($Important)")],
         })
+    }
+
+    /// Whether `commands` take the message out of the folder it is listed in.
+    fn is_moving(commands: &[Self]) -> bool {
+        commands.iter().any(|it| matches!(it, Self::Move(_)))
     }
 
     /// Add the label `name` with `+`, or remove it with `-`.
@@ -6742,7 +6779,7 @@ mod tests {
         fake_server::{Account, FakeServer},
         *,
     };
-    use crate::cache::ContentLimit;
+    use crate::{backend::filing_cases, cache::ContentLimit};
     use imap_proto::{ContentDisposition, ContentEncoding, ContentType};
     use std::sync::mpsc::Receiver;
 
@@ -9914,6 +9951,98 @@ mod tests {
         }
     }
 
+    /// The folders a message that is listed in `view` is in after `commands`.
+    /// On Gmail, all but one of them are labels.
+    fn run_on_folders(
+        commands: &[ActionCommand],
+        before: &[MailboxKind],
+        view: MailboxKind,
+        names: &SpecialMailboxes,
+        gmail: bool,
+    ) -> HashSet<String> {
+        let name = |kind| names.name(kind).expect("the folder exists");
+        // Those that are nowhere else, or cannot be.
+        let archive = name(MailboxKind::Archive);
+        let alone = [name(MailboxKind::Trash), name(MailboxKind::Spam)];
+        let mut folders: HashSet<String> = before.iter().map(|kind| name(*kind)).collect();
+        for command in commands {
+            match command {
+                ActionCommand::Move(target) => {
+                    folders.remove(&name(view));
+                    if !gmail || alone.contains(target) {
+                        folders.clear();
+                    }
+                    folders.insert(target.clone());
+                }
+                ActionCommand::Labels(query) => {
+                    assert!(gmail, "{query}");
+                    let (change, label) = query.split_once("X-GM-LABELS (").expect("labels");
+                    let label = label.trim_end_matches(')').trim_matches('"');
+                    let label = label.replace("\\Inbox", "INBOX");
+                    if change == "+" {
+                        folders.insert(label);
+                    } else {
+                        folders.remove(&label);
+                    }
+                }
+                ActionCommand::Flags(_) => {}
+            }
+        }
+        if gmail && folders.len() > 1 {
+            folders.remove(&archive);
+        } else if folders.is_empty() {
+            folders.insert(archive);
+        }
+        folders
+    }
+
+    #[test]
+    fn gmail_archives_and_moves_like_any_account_with_labels() {
+        let names = SpecialMailboxes::gmail();
+        for mut case in filing_cases::with_labels() {
+            // What has been sent stays in Sent, whatever is done to it.
+            let is_away = matches!(case.after[..], [MailboxKind::Trash | MailboxKind::Spam]);
+            if case.view == MailboxKind::Sent && !is_away {
+                case.stays = true;
+                case.after.push(MailboxKind::Sent);
+                case.after.retain(|kind| *kind != MailboxKind::Archive);
+            }
+            // The archive is All Mail.
+            let action = case.action();
+            let view = match case.view {
+                MailboxKind::AllMail => MailboxKind::Archive,
+                other => other,
+            };
+            let commands =
+                ActionCommand::for_action(action, view, &names, true).expect("the folders exist");
+            let after = run_on_folders(&commands, &case.before, view, &names, true);
+            let expected = case.after.iter().map(|kind| names.name(*kind).unwrap());
+            assert_eq!(after, expected.collect(), "{case:?}");
+            assert_eq!(!ActionCommand::is_moving(&commands), case.stays, "{case:?}");
+        }
+    }
+
+    #[test]
+    fn plain_imap_archives_and_moves_from_folder_to_folder() {
+        let name = |name: &str| Some(name.to_string());
+        let names = SpecialMailboxes {
+            sent: name("Sent"),
+            drafts: name("Drafts"),
+            archive: name("Archive"),
+            spam: name("Junk"),
+            trash: name("Trash"),
+            ..SpecialMailboxes::default()
+        };
+        for case in filing_cases::with_folders() {
+            let commands = ActionCommand::for_action(case.action(), case.view, &names, false)
+                .expect("the folders exist");
+            let after = run_on_folders(&commands, &case.before, case.view, &names, false);
+            let expected = case.after.iter().map(|kind| names.name(*kind).unwrap());
+            assert_eq!(after, expected.collect(), "{case:?}");
+            assert_eq!(!ActionCommand::is_moving(&commands), case.stays, "{case:?}");
+        }
+    }
+
     #[test]
     fn labels_are_named_like_their_folders() {
         let sent = [
@@ -9969,6 +10098,38 @@ mod tests {
                 r#"UID STORE 5 -X-GM-LABELS ("Entw&APw-rfe \"alt\"")"#,
             ]
         );
+    }
+
+    /// Archiving a labelled message is about the inbox alone, so the folder that
+    /// is open still has it.
+    #[test]
+    fn archiving_on_gmail_leaves_the_label_that_is_open() {
+        let server = FakeServer::start([5]);
+        {
+            let mut account = server.account();
+            account.capabilities = "X-GM-EXT-1 MOVE IDLE";
+            account.folders = "* LIST () \"/\" \"Work\"\r\n";
+        }
+        let backend = plain_account(&server, server.address());
+        let work = filing_cases::work();
+        let (snapshot, _events) = backend.load_mailbox(work).expect("the folder");
+        server.wait_for_idle();
+        let message = &snapshot.messages[0];
+
+        assert!(backend.stays_listed(work, message, ActionType::Archive));
+        let to_inbox = ActionType::moving(work, MailboxKind::Inbox, false);
+        assert!(!backend.stays_listed(work, message, to_inbox));
+        // It is another one in every folder.
+        assert!(!backend.stays_listed(MailboxKind::Sent, message, ActionType::Archive));
+
+        apply(&backend, Action::new(ActionType::Archive, message.id)).expect("archived");
+        let account = server.account();
+        let changes: Vec<_> = account
+            .commands
+            .iter()
+            .filter(|it| it.starts_with("UID STORE") || it.starts_with("UID MOVE"))
+            .collect();
+        assert_eq!(changes, [r"UID STORE 5 -X-GM-LABELS (\Inbox)"]);
     }
 
     #[test]

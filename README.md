@@ -158,6 +158,36 @@ it opens with the first message you read. If you have turned off _Show in IMAP_
 for _All Mail_ in Gmail's label settings, threads are limited to the open folder.
 An `imap` account on a Gmail server gets the same treatment as a `gmail` one.
 
+### Folders and labels
+
+A message is either in one folder at a time, or it can be in several, which makes
+them labels:
+
+- `gmail` accounts have labels, and so has an `imap` account on a Gmail server.
+- `jmap` accounts have labels if the server allows a message to be in more than one
+  folder (`maxMailboxesPerEmail`).
+- `imap` accounts have folders.
+
+It makes a difference for what happens to a message that you archive with `y` or
+move with `m`:
+
+| | With folders | With labels |
+| --- | --- | --- |
+| Archive, in the Inbox | goes to Archive | leaves the Inbox, keeps its labels |
+| Archive, in a folder of your own or Sent | goes to Archive | leaves the Inbox if it is there, and stays listed |
+| Archive, in Starred or All Mail | goes to Archive, and stays listed | leaves the Inbox if it is there, and stays listed |
+| Move, in the Inbox, a folder of your own or Sent | goes to the other folder | gets the new label instead of that of the open folder |
+| Move, in Starred, All Mail or the results of a search | goes to the other folder | gets the new label, and leaves the Inbox |
+| Archive or move, in Trash or Spam | goes to the other folder | leaves Trash or Spam |
+| Delete or report as spam | goes to Trash or Spam | goes to Trash or Spam, and loses its labels |
+
+With labels, a message has been archived if it is not in the Inbox. The archive is
+_All Mail_ then, which has everything except for spam and trash, and is what `g` `a`
+opens. JMAP servers also have an Archive folder for messages without any label. It is
+in the list of `g` `f`.
+
+On Gmail, what you have sent always stays in Sent.
+
 ### IMAP accounts
 
 An `imap` account names the servers to read mail from and to send it through:
@@ -247,17 +277,6 @@ web_folder_url = "https://webmail.example.com/mail/{folder_id}"
 `{folder}` stands for the name of the folder and `{folder_id}` for its JMAP id.
 An address of a message can also have `{email_id}` and `{thread_id}`, which are
 JMAP ids, and `{message_id}`, which is the `Message-ID` header.
-
-#### Folders and labels
-
-A message can be in several folders at once if the server allows it, which makes
-them labels. Archiving a message takes it out of the inbox, and it only goes to the
-Archive folder if it is in no other. So adding a label and archiving is the same as
-moving the message.
-
-On such a server, `g` `a` opens _All Mail_, which is everything except for spam and
-trash. The Archive folder is still in the list of `g` `f`. If the server only allows
-one folder per message, `g` `a` opens Archive, and there are no labels.
 
 #### Signing in through the browser
 
@@ -755,10 +774,10 @@ is left alone. Without color, bold, faint, italic, and underlined text take over
 - `Ctrl+Q` quits to the shell.
 - `Enter`/`Right` opens the selected message; `Esc`/`Left` closes the viewer.
 - `d`, `Delete`, or `Backspace` schedule the message for deletion.
-- `y` schedules the message for archival.
+- `y` schedules the message for archival. What that does depends on whether the account has [folders or labels](#folders-and-labels).
 - `!` schedules the message to move to spam.
 - `m` schedules the message to move to any folder: type part of its name to narrow the list, and press `Enter`.
-- `l` adds labels to the message and removes them, right away. `Tab` toggles the highlighted label, and `Enter` does so and closes the list. A name that is not in the list can be created as a new label, with `/` to put it below another one. Labels are the folders of your own, on Gmail and JMAP accounts. The one that is open is not listed: use `y` or `m` to take a message out of it. On JMAP accounts, a message that loses the last folder it is in goes to the Archive.
+- `l` adds labels to the message and removes them, right away. `Tab` toggles the highlighted label, and `Enter` does so and closes the list. A name that is not in the list can be created as a new label, with `/` to put it below another one. Labels are the folders of your own, on Gmail and JMAP accounts. The one that is open is not listed: use `m` to take a message out of it, by moving it to another one or to the Archive. On JMAP accounts, a message that loses the last folder it is in goes to the Archive.
 - `o` opens the selected or open message in the browser, see [Viewing a message in the browser](#viewing-a-message-in-the-browser).
 - `O` opens it in the web interface of its account, or the current folder if there is no message. This works for Gmail, for Fastmail, and for [other JMAP servers](#jmap-accounts) whose addresses are configured.
 - `|` hands the selected or open message to a command, see [Piping a message to a command](#piping-a-message-to-a-command).
@@ -787,7 +806,7 @@ is left alone. Without color, bold, faint, italic, and underlined text take over
   accepted: by you, or in a reply by its sender.
 - `g` go to mailbox:
   - `i` Inbox
-  - `a` Archive, or _All Mail_ on [JMAP accounts with labels](#folders-and-labels)
+  - `a` Archive, or _All Mail_ on [accounts with labels](#folders-and-labels)
   - `s` Starred
   - `I` Important
   - `d` Drafts
@@ -797,7 +816,7 @@ is left alone. Without color, bold, faint, italic, and underlined text take over
   - `f` any other folder or label: type part of its name to narrow the list,
     `Up`/`Down` to pick, `Enter` to open, `Esc` to cancel
 
-When viewing a special mailbox (Archive, Spam, Trash), the primary action key for that mailbox is flipped: `d` in Trash, `y` in Archive, and `!` in Spam each schedule a move back to inbox instead. In _All Mail_, `y` does so for what is not in the inbox. Pressing `u` then unstages that move, keeping the message where it is.
+When viewing a special mailbox (Archive, Spam, Trash), the primary action key for that mailbox is flipped: `d` in Trash, `y` in Archive, and `!` in Spam each schedule a move back to inbox instead. In _All Mail_, `y` only does so for what is not in the inbox. Pressing `u` then unstages that move, keeping the message where it is.
 
 ### Writing messages
 

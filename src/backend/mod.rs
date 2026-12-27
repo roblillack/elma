@@ -20,6 +20,8 @@ use std::{sync::mpsc::Receiver, time::Duration};
 
 #[cfg(debug_assertions)]
 mod debug_log;
+#[cfg(test)]
+mod filing_cases;
 pub mod imap;
 pub mod jmap;
 pub(crate) mod mime;
