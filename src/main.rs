@@ -21,6 +21,7 @@ mod paths;
 mod plaintext;
 mod private_file;
 mod scroll;
+mod search_query;
 mod shell;
 mod signatures;
 mod terminal;

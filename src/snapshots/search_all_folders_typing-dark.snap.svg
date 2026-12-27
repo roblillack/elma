@@ -6,6 +6,6 @@
 <text x="0" y="35" fill="#2e3436" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold"> *   [Mar 13 15:30] anna@example.com      2.1K  Lunch on Thursday?                                  </text>
 <rect x="0" y="600" width="1000" height="20" fill="#d3d7cf"/>
 <text x="0" y="615" fill="#2e3436" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Personal • Inbox — 1 matches of 11 messages, message 1/1, 0 scheduled — Loaded 11/11 messages in Inb</text>
-<text x="0" y="635" fill="#d3d7cf" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Find in all folders: Thursday (&lt;Enter&gt; to search, &lt;Tab&gt; to filter the list instead, &lt;Esc&gt; to cancel)</text>
+<text x="0" y="635" fill="#d3d7cf" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Find in all folders: Thursday (&lt;Enter&gt; search, &lt;Tab&gt; filter the list instead, &lt;Esc&gt; cancel, &lt;^F&gt;/&lt;^L</text>
 <rect x="290" y="620" width="10" height="20" fill="#d3d7cf" fill-opacity="0.4"/>
 </svg>

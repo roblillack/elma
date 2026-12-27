@@ -6,6 +6,6 @@
 <text x="0" y="35" fill="#2e3436" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">N    [Mar 14 07:52] mira.tomassi@example  7.3K  [Work] Re: Release notes for 0.3                    </text>
 <rect x="0" y="600" width="1000" height="20" fill="#d3d7cf"/>
 <text x="0" y="615" fill="#2e3436" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Personal • Inbox — 1 matches of 11 messages, message 1/1, 0 scheduled — Loaded 11/11 messages in Inb</text>
-<text x="0" y="635" fill="#d3d7cf" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Find: example.org (&lt;Enter&gt; to activate, &lt;Tab&gt; to search on the server, &lt;Esc&gt; to cancel)             </text>
+<text x="0" y="635" fill="#d3d7cf" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Find: example.org (&lt;Enter&gt; activate, &lt;Tab&gt; search on the server, &lt;Esc&gt; cancel, &lt;^F&gt;/&lt;^L&gt; same sender</text>
 <rect x="170" y="620" width="10" height="20" fill="#d3d7cf" fill-opacity="0.4"/>
 </svg>

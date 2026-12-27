@@ -533,6 +533,7 @@ mod tests {
                 ancestors.iter().map(|id| id.to_string()).collect(),
                 Vec::new(),
             ),
+            list_id: None,
         }
     }
 

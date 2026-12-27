@@ -419,7 +419,8 @@ pub trait MailBackend: Send + Sync {
         Ok(Vec::new())
     }
     /// Search the text and the headers of everything in `mailbox`, the open one,
-    /// and answer with what matches.
+    /// and answer with what matches.  See [`crate::search_query`] for what a
+    /// query can say at least.
     ///
     /// Matches that have not been listed yet are announced as
     /// [`BackendEvent::NewMessage`], the latest of them right away and the rest
