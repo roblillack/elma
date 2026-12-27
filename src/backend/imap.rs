@@ -8609,11 +8609,13 @@ mod tests {
 
     /// End Elma.  Its tasks would otherwise go on, and keep the cache open.
     fn quit(backend: ImapBackend) {
-        backend.inner.runtime.block_on(async {
-            backend.inner.stop_backfill_task().await;
-            backend.inner.pause_idle().await.expect("an end to IDLE");
-        });
+        // More than once, as one that is about to end may start another: an
+        // action is reported as done before IDLE goes on.
         while Arc::strong_count(&backend.inner) > 1 {
+            backend.inner.runtime.block_on(async {
+                backend.inner.stop_backfill_task().await;
+                backend.inner.pause_idle().await.expect("an end to IDLE");
+            });
             std::thread::sleep(Duration::from_millis(1));
         }
     }
