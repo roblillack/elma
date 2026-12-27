@@ -772,7 +772,7 @@ fn gmail_folder(mailbox: MailboxKind) -> String {
         MailboxKind::Important => "imp",
         MailboxKind::Sent => "sent",
         MailboxKind::Drafts => "drafts",
-        MailboxKind::Archive => "all",
+        MailboxKind::Archive | MailboxKind::AllMail => "all",
         MailboxKind::Spam => "spam",
         MailboxKind::Trash => "trash",
         MailboxKind::Folder(folder) => {
@@ -1284,7 +1284,7 @@ impl SpecialMailboxes {
             MailboxKind::Important => &self.important,
             MailboxKind::Sent => &self.sent,
             MailboxKind::Drafts => &self.drafts,
-            MailboxKind::Archive => &self.archive,
+            MailboxKind::Archive | MailboxKind::AllMail => &self.archive,
             MailboxKind::Spam => &self.spam,
             MailboxKind::Trash => &self.trash,
         };

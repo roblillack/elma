@@ -7,7 +7,7 @@
 //! See [`MailBackend`] for details about the required behaviour.
 
 use crate::compose_body::Signature;
-use crate::model::{Action, MailboxKind, Message, MessageContent, MessageId};
+use crate::model::{Action, ActionType, MailboxKind, Message, MessageContent, MessageId};
 use anyhow::Result;
 use lettre::{
     Address as LettreAddress,
@@ -465,6 +465,20 @@ pub trait MailBackend: Send + Sync {
     /// Called on the UI thread, just like [`Self::own_addresses`].
     fn has_labels(&self) -> bool {
         false
+    }
+    /// Whether `message`, which is listed in `mailbox`, will still be there after
+    /// `action`.  If not, it is taken off the list right away.
+    ///
+    /// Called on the UI thread, just like [`Self::own_addresses`].
+    fn stays_listed(&self, _mailbox: MailboxKind, _message: &Message, _action: ActionType) -> bool {
+        false
+    }
+    /// What to open for the archive: the folder, or everything if messages do
+    /// not have to be in that folder to be archived.
+    ///
+    /// Called on the UI thread, just like [`Self::own_addresses`].
+    fn archive_view(&self) -> MailboxKind {
+        MailboxKind::Archive
     }
     /// Make a new label, and answer with the folder it is.  A `/` in `name`
     /// puts it below another one, which is made as well if need be.

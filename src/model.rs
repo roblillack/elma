@@ -27,6 +27,9 @@ pub enum MailboxKind {
     Archive,
     Spam,
     Trash,
+    /// Everything but spam and what is in the trash, whichever folders it is
+    /// in.  Only some backends list it, so it is not in [`Self::ALL`].
+    AllMail,
     /// Any other folder or label on the account, picked by name.
     Folder(&'static Folder),
 }
@@ -112,6 +115,7 @@ impl MailboxKind {
             MailboxKind::Archive => "Archive",
             MailboxKind::Spam => "Spam",
             MailboxKind::Trash => "Trash",
+            MailboxKind::AllMail => "All Mail",
             MailboxKind::Folder(folder) => &folder.name,
         }
     }

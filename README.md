@@ -137,7 +137,7 @@ there is something better, Elma can do more:
 | Archive, Sent, Trash and so on | known | named by the server | named by the server, or guessed |
 | [Search](#searching) on the server | with Gmail's search operators | full text | full text, slow on some servers |
 | [Search](#searching) in all folders | yes | yes | no, one folder at a time |
-| Labels | yes | the other folders a message is in | no |
+| [Labels](#folders-and-labels) | yes | the other folders a message is in | no |
 | Sending | SMTP, already set up | JMAP, nothing to set up | SMTP, to be set up |
 | Copy in Sent | kept by the server | kept by the server | uploaded separately |
 | Your name and signature | from the configuration | also from the server | from the configuration |
@@ -247,6 +247,17 @@ web_folder_url = "https://webmail.example.com/mail/{folder_id}"
 `{folder}` stands for the name of the folder and `{folder_id}` for its JMAP id.
 An address of a message can also have `{email_id}` and `{thread_id}`, which are
 JMAP ids, and `{message_id}`, which is the `Message-ID` header.
+
+#### Folders and labels
+
+A message can be in several folders at once if the server allows it, which makes
+them labels. Archiving a message takes it out of the inbox, and it only goes to the
+Archive folder if it is in no other. So adding a label and archiving is the same as
+moving the message.
+
+On such a server, `g` `a` opens _All Mail_, which is everything except for spam and
+trash. The Archive folder is still in the list of `g` `f`. If the server only allows
+one folder per message, `g` `a` opens Archive, and there are no labels.
 
 #### Signing in through the browser
 
@@ -776,7 +787,7 @@ is left alone. Without color, bold, faint, italic, and underlined text take over
   accepted: by you, or in a reply by its sender.
 - `g` go to mailbox:
   - `i` Inbox
-  - `a` Archive
+  - `a` Archive, or _All Mail_ on [JMAP accounts with labels](#folders-and-labels)
   - `s` Starred
   - `I` Important
   - `d` Drafts
@@ -786,7 +797,7 @@ is left alone. Without color, bold, faint, italic, and underlined text take over
   - `f` any other folder or label: type part of its name to narrow the list,
     `Up`/`Down` to pick, `Enter` to open, `Esc` to cancel
 
-When viewing a special mailbox (Archive, Spam, Trash), the primary action key for that mailbox is flipped: `d` in Trash, `y` in Archive, and `!` in Spam each schedule a move back to inbox instead. Pressing `u` then unstages that move, keeping the message where it is.
+When viewing a special mailbox (Archive, Spam, Trash), the primary action key for that mailbox is flipped: `d` in Trash, `y` in Archive, and `!` in Spam each schedule a move back to inbox instead. In _All Mail_, `y` does so for what is not in the inbox. Pressing `u` then unstages that move, keeping the message where it is.
 
 ### Writing messages
 

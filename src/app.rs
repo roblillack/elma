@@ -213,7 +213,9 @@ pub(crate) fn page_rows(height: usize) -> usize {
 /// `order` is that list as it was, by id.  Messages have come and gone since,
 /// so what counts is the nearest neighbour that is still there.
 fn reinsert_message(messages: &mut Vec<Message>, order: &[MessageId], message: Message) {
-    if messages.iter().any(|existing| existing.id == message.id) {
+    let mut listed = messages.iter_mut();
+    if let Some(existing) = listed.find(|existing| existing.id == message.id) {
+        existing.status = message.status;
         return;
     }
     let present: HashMap<MessageId, usize> = messages
@@ -3010,14 +3012,15 @@ pub(crate) struct ShortcutEntry<'a> {
 }
 
 impl ShortcutMenuState {
-    fn mailbox_menu() -> Self {
+    /// `archive` is what the key for the archive opens.
+    fn mailbox_menu(archive: MailboxKind) -> Self {
         let items = vec![
             ShortcutItem::mailbox('i', "Inbox", MailboxKind::Inbox),
             ShortcutItem::mailbox('s', "Starred", MailboxKind::Starred),
             ShortcutItem::mailbox('I', "Important", MailboxKind::Important),
             ShortcutItem::mailbox('t', "Sent", MailboxKind::Sent),
             ShortcutItem::mailbox('d', "Drafts", MailboxKind::Drafts),
-            ShortcutItem::mailbox('a', "Archive", MailboxKind::Archive),
+            ShortcutItem::mailbox('a', archive.title(), archive),
             ShortcutItem::mailbox('S', "Spam", MailboxKind::Spam),
             ShortcutItem::mailbox('T', "Trash", MailboxKind::Trash),
             ShortcutItem {
@@ -3146,9 +3149,9 @@ impl FolderPurpose {
     /// Whether `folder` is one to pick for this, with `current` open.
     ///
     /// Nothing is moved to where it already is, nor to the folders that list
-    /// what is starred, important, sent or a draft.  Labels are the folders of
-    /// the user's own.  The open one is not listed as a label of its messages
-    /// either: they leave it by being moved.
+    /// what is starred, important, sent, a draft, or anything at all.  Labels
+    /// are the folders of the user's own.  The open one is not listed as a label
+    /// of its messages either: they leave it by being moved.
     fn allows(self, folder: MailboxKind, current: MailboxKind) -> bool {
         match self {
             Self::Open => true,
@@ -3160,6 +3163,7 @@ impl FolderPurpose {
                             | MailboxKind::Important
                             | MailboxKind::Sent
                             | MailboxKind::Drafts
+                            | MailboxKind::AllMail
                     )
             }
             Self::Label(_) => folder != current && matches!(folder, MailboxKind::Folder(_)),
@@ -3326,7 +3330,10 @@ fn sorted_folders(mut folders: Vec<MailboxKind>) -> Vec<MailboxKind> {
         MailboxKind::ALL
             .iter()
             .position(|known| known == kind)
-            .unwrap_or(MailboxKind::ALL.len())
+            .unwrap_or_else(|| {
+                let is_own = matches!(kind, MailboxKind::Folder(_));
+                MailboxKind::ALL.len() + usize::from(is_own)
+            })
     };
     folders.sort_by(|a, b| {
         rank(a)
@@ -3982,7 +3989,8 @@ impl App {
     }
 
     fn open_mailbox_menu(&mut self) {
-        self.pending_shortcut = Some(ShortcutMenuState::mailbox_menu());
+        let archive = self.backend.archive_view();
+        self.pending_shortcut = Some(ShortcutMenuState::mailbox_menu(archive));
         self.current_account_mut().mailbox.status_line =
             Some("Go to: press the highlighted key.".to_string());
     }
@@ -5603,12 +5611,23 @@ impl App {
     }
 
     /// The folder a listed message is in, which is what decides what its keys
-    /// do.  In the results of a search, that is not the same for all of them.
+    /// do.  In the results of a search and in All Mail, that is not the same for
+    /// all of them.
     fn folder_of(&self, id: MessageId) -> MailboxKind {
-        self.results
-            .as_ref()
-            .and_then(|results| results.locations.get(&id).copied())
-            .unwrap_or(self.current_mailbox)
+        let results = self.results.as_ref();
+        if let Some(folder) = results.and_then(|results| results.locations.get(&id)) {
+            return *folder;
+        }
+        if self.current_mailbox != MailboxKind::AllMail {
+            return self.current_mailbox;
+        }
+        let mut messages = self.mailbox.messages.iter();
+        let message = messages.find(|message| message.id == id);
+        // What is in none of these has been archived, with or without a label.
+        [MailboxKind::Inbox, MailboxKind::Drafts, MailboxKind::Sent]
+            .into_iter()
+            .find(|folder| message.is_some_and(|message| message.has_label(*folder)))
+            .unwrap_or(MailboxKind::Archive)
     }
 
     /// The folder of [`Self::target_message`].
@@ -10129,8 +10148,18 @@ impl App {
             return false;
         }
 
-        // Optimistically remove committed messages from the mailbox view.
-        let committed_ids: HashSet<MessageId> = actions.iter().map(|a| a.message_id).collect();
+        // Optimistically remove committed messages from the mailbox view.  Those
+        // that stay are as they were before, until the backend has news.
+        let committed: HashMap<MessageId, &Action> = actions
+            .iter()
+            .map(|action| (action.message_id, action))
+            .collect();
+        // What is done with the results of a search is not looked for again.
+        let folder = self.results.is_none().then_some(self.current_mailbox);
+        let backend = Arc::clone(&self.backend);
+        let stays = |message: &Message, action: &Action| {
+            folder.is_some_and(|it| backend.stays_listed(it, message, action.action_type))
+        };
 
         // Remember which message the cursor is on so we can restore it.
         // Use real_selected_index() to map through filtered indices when
@@ -10141,10 +10170,16 @@ impl App {
         let mut removed = Vec::new();
         let mut kept = Vec::new();
         for msg in self.mailbox.messages.drain(..) {
-            if committed_ids.contains(&msg.id) {
-                removed.push(msg);
-            } else {
-                kept.push(msg);
+            match committed.get(&msg.id) {
+                Some(action) => {
+                    if stays(&msg, action) {
+                        let mut settled = msg.clone();
+                        settled.status = action.original_status.unwrap_or(MessageStatus::Read);
+                        kept.push(settled);
+                    }
+                    removed.push(msg);
+                }
+                None => kept.push(msg),
             }
         }
         self.mailbox.messages = kept;
@@ -11527,6 +11562,23 @@ mod tests {
     }
 
     impl MailBackend for DeferredBackend {
+        /// The way it is with labels.
+        fn stays_listed(
+            &self,
+            mailbox: MailboxKind,
+            message: &Message,
+            action: ActionType,
+        ) -> bool {
+            match (mailbox, action) {
+                (_, ActionType::Delete) => false,
+                (MailboxKind::AllMail, _) => true,
+                (MailboxKind::Folder(_), ActionType::Archive) => {
+                    message.has_label(MailboxKind::Inbox)
+                }
+                _ => false,
+            }
+        }
+
         fn has_labels(&self) -> bool {
             true
         }
@@ -13458,6 +13510,103 @@ mod tests {
         backend.complete_with_failures(&[1].into_iter().collect());
         app.poll_commit_updates();
         assert_eq!(marks(&app), (false, false), "the server has neither");
+    }
+
+    /// Only what goes to Trash or Spam leaves All Mail, and what the keys do
+    /// there depends on where the message is.
+    #[test]
+    fn archiving_in_all_mail_keeps_the_message_listed() {
+        let backend = Arc::new(DeferredBackend::new());
+        let mut messages: Vec<_> = (1..=4)
+            .map(|id| make_message(id, MessageStatus::Read))
+            .collect();
+        messages[0].labels = vec!["Inbox".to_string(), "Work".to_string()];
+        messages[1].labels = vec!["Work".to_string()];
+        messages[3].labels = vec!["Inbox".to_string()];
+        let mut app = test_app_with_backend(messages, Arc::clone(&backend) as Arc<dyn MailBackend>);
+        app.current_mailbox = MailboxKind::AllMail;
+        app.mailbox.selected = Some(0);
+
+        assert!(app.inbox_action_bar().contains("y:Archive"));
+        press(&mut app, KeyCode::Char('y'));
+        assert!(app.inbox_action_bar().contains("y:Unarchive"));
+        press(&mut app, KeyCode::Char('y'));
+        press(&mut app, KeyCode::Char('d'));
+        press(&mut app, KeyCode::Char('y'));
+        let scheduled: Vec<_> = app
+            .scheduled_actions
+            .iter()
+            .map(|action| action.action_type)
+            .collect();
+        assert_eq!(
+            scheduled,
+            [
+                ActionType::Archive,
+                ActionType::MoveToInboxRead,
+                ActionType::Delete,
+                ActionType::Archive
+            ]
+        );
+
+        let listed = |app: &App| -> Vec<_> {
+            let messages = app.mailbox.messages.iter();
+            messages.map(|it| (it.id, it.status)).collect()
+        };
+        assert!(app.commit_scheduled(|_| true));
+        let read = MessageStatus::Read;
+        assert_eq!(listed(&app), [(1, read), (2, read), (4, read)]);
+
+        // What has failed is marked again.
+        backend.complete_with_failures(&[3, 4].into_iter().collect());
+        app.poll_commit_updates();
+        assert_eq!(
+            listed(&app),
+            [
+                (1, read),
+                (2, read),
+                (3, MessageStatus::Deleted),
+                (4, MessageStatus::Archived)
+            ]
+        );
+        assert_eq!(app.scheduled_actions.len(), 2);
+    }
+
+    #[test]
+    fn archiving_from_a_folder_keeps_what_is_still_in_it() {
+        let backend = Arc::new(DeferredBackend::new());
+        let mut messages: Vec<_> = (1..=3)
+            .map(|id| make_message(id, MessageStatus::New))
+            .collect();
+        messages[0].labels = vec!["Inbox".to_string()];
+        let mut app = test_app_with_backend(messages, Arc::clone(&backend) as Arc<dyn MailBackend>);
+        app.current_mailbox = folder("Work");
+        app.mailbox.selected = Some(0);
+        press(&mut app, KeyCode::Char('y'));
+        press(&mut app, KeyCode::Char('y'));
+
+        assert!(app.commit_scheduled(|_| true));
+        backend.complete_with_failures(&HashSet::new());
+        app.poll_commit_updates();
+        let messages = app.mailbox.messages.iter();
+        let listed: Vec<_> = messages.map(|it| (it.id, it.status)).collect();
+        assert_eq!(listed, [(1, MessageStatus::New), (3, MessageStatus::New)]);
+    }
+
+    #[test]
+    fn the_key_for_the_archive_opens_what_the_backend_has_for_it() {
+        for (archive, description) in [
+            (MailboxKind::Archive, "Archive"),
+            (MailboxKind::AllMail, "All Mail"),
+        ] {
+            let menu = ShortcutMenuState::mailbox_menu(archive);
+            let mut entries = menu.menu().entries();
+            let entry = entries.find(|entry| entry.key == 'a').expect("a key");
+            assert_eq!(entry.description, description);
+            assert!(matches!(
+                menu.action_for('a'),
+                Some(ShortcutAction::SwitchMailbox(mailbox)) if mailbox == archive
+            ));
+        }
     }
 
     #[test]
