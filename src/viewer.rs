@@ -9,7 +9,8 @@ use tdoc::{
 
 use crate::ui::{Theme, ThemeKind};
 
-/// A document as styled lines.
+/// A document as styled lines, with the targets of its links listed below each
+/// section.
 ///
 /// `theme` is the one for what the lines are drawn on, which inside a popup is not
 /// the one of the terminal: see [`Theme::on`].
@@ -18,8 +19,23 @@ pub fn render_document(
     width: u16,
     theme: Theme,
 ) -> Result<Vec<Line<'static>>> {
+    render(document, style(width, theme), theme)
+}
+
+/// The same without the targets of the links, for where these can be selected.
+pub fn render_without_targets(
+    document: &Document,
+    width: u16,
+    theme: Theme,
+) -> Result<Vec<Line<'static>>> {
+    let mut style = style(width, theme);
+    style.link_footnotes = false;
+    render(document, style, theme)
+}
+
+fn render(document: &Document, style: FormattingStyle, theme: Theme) -> Result<Vec<Line<'static>>> {
     let mut buffer = Vec::new();
-    Formatter::new(&mut buffer, style(width, theme))
+    Formatter::new(&mut buffer, style)
         .write_document(document)
         .context("failed to render FTML document")?;
 
@@ -82,7 +98,7 @@ mod tests {
     use super::*;
     use crate::ui::theme::DEFAULT_COLORS;
 
-    fn render(source: &str, kind: ThemeKind) -> Vec<Line<'static>> {
+    fn rendered(source: &str, kind: ThemeKind) -> Vec<Line<'static>> {
         let document = html::parse(Cursor::new(source)).unwrap();
         render_document(&document, 40, kind.into()).unwrap()
     }
@@ -102,7 +118,7 @@ mod tests {
     #[test]
     fn formatting_becomes_styles() {
         for background in [ThemeKind::Dark, ThemeKind::Light] {
-            let lines = render(SOURCE, background);
+            let lines = rendered(SOURCE, background);
             assert_eq!(style_of(&lines, "plain"), Style::new());
             assert_eq!(style_of(&lines, "bold").add_modifier, Modifier::BOLD);
             assert_eq!(style_of(&lines, "italic").add_modifier, Modifier::ITALIC);
@@ -130,7 +146,7 @@ mod tests {
 
     #[test]
     fn without_colour_only_weight_is_left() {
-        let lines = render(SOURCE, ThemeKind::Mono);
+        let lines = rendered(SOURCE, ThemeKind::Mono);
         for span in lines.iter().flat_map(|line| &line.spans) {
             assert_eq!((span.style.fg, span.style.bg), (None, None), "{span:?}");
         }
@@ -140,7 +156,7 @@ mod tests {
 
     #[test]
     fn a_message_cannot_style_itself() {
-        let lines = render("<p>a\u{1b}[31mred</p>", ThemeKind::Dark);
+        let lines = rendered("<p>a\u{1b}[31mred</p>", ThemeKind::Dark);
         assert_eq!(style_of(&lines, "red"), Style::new());
         assert!(lines[0].to_string().contains("[31mred"), "{lines:?}");
     }

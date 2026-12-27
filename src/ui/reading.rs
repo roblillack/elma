@@ -1,4 +1,5 @@
-//! Finding the same place in a text after it has been wrapped anew.
+//! Finding places in a text that is wrapped, and the same place after it has been
+//! wrapped anew.
 //!
 //! A place is told by the number of letters and digits from there to the end.
 //! Those are the same however the text is wrapped, while line breaks,
@@ -6,10 +7,13 @@
 //! ruler are not.  From the end, because the headers at the beginning are
 //! shortened to fit.
 
+use std::ops::Range;
+
 use ratatui::{
-    buffer::Buffer,
+    buffer::{Buffer, Cell},
     layout::Rect,
-    text::Line,
+    style::{Modifier, Style},
+    text::{Line, Span},
     widgets::{Paragraph, Widget, Wrap},
 };
 
@@ -59,6 +63,60 @@ pub(super) fn rows_of(lines: &[Line<'_>], width: u16) -> usize {
     lines.iter().map(|line| row_count(line, width)).sum()
 }
 
+/// Which rows of a single `line`, wrapped to `width`, the characters in `chars` are
+/// in.  `rows` is how many it has.
+pub(super) fn rows_of_chars(
+    line: &Line<'_>,
+    width: u16,
+    rows: usize,
+    chars: Range<usize>,
+) -> Range<usize> {
+    if rows <= 1 {
+        return 0..rows;
+    }
+    let mut line = Line::raw(line.to_string());
+    reverse(&mut line, chars);
+    let area = Rect::new(0, 0, width, u16::try_from(rows).unwrap_or(u16::MAX));
+    let mut buffer = Buffer::empty(area);
+    wrapped(&line).render(area, &mut buffer);
+    let is_reversed = |row: &[Cell]| {
+        let mut cells = row.iter();
+        cells.any(|cell| cell.modifier.contains(Modifier::REVERSED))
+    };
+    let mut rows = buffer.content().chunks(width.max(1) as usize);
+    let start = rows.position(is_reversed).unwrap_or(0);
+    let more = rows.take_while(|row| is_reversed(row)).count();
+    start..start + 1 + more
+}
+
+/// Show the characters of `line` that are in `chars` in reverse video.
+pub(super) fn reverse(line: &mut Line<'_>, chars: Range<usize>) {
+    let mut spans = Vec::with_capacity(line.spans.len() + 2);
+    let mut position = 0;
+    for span in line.spans.drain(..) {
+        let length = span.content.chars().count();
+        let end = position + length;
+        let start_within = chars.start.clamp(position, end) - position;
+        let end_within = chars.end.clamp(position, end) - position;
+        position = end;
+        if start_within >= end_within {
+            spans.push(span);
+            continue;
+        }
+        let reversed = span.style.add_modifier(Modifier::REVERSED);
+        let mut add = |range: Range<usize>, style: Style| {
+            if !range.is_empty() {
+                let chars = span.content.chars().skip(range.start).take(range.len());
+                spans.push(Span::styled(chars.collect::<String>(), style));
+            }
+        };
+        add(0..start_within, span.style);
+        add(start_within..end_within, reversed);
+        add(end_within..length, span.style);
+    }
+    line.spans = spans;
+}
+
 fn total(lines: &[Line<'_>]) -> usize {
     lines.iter().map(letters_in).sum()
 }
@@ -67,7 +125,7 @@ fn wrapped<'a>(line: &Line<'a>) -> Paragraph<'a> {
     Paragraph::new(line.clone()).wrap(Wrap { trim: false })
 }
 
-fn row_count(line: &Line<'_>, width: u16) -> usize {
+pub(super) fn row_count(line: &Line<'_>, width: u16) -> usize {
     wrapped(line).line_count(width)
 }
 
@@ -130,5 +188,33 @@ mod tests {
         assert_eq!(position_at(&lines, 6, 1), 3 + 3);
         assert_eq!(row_of(&lines, 6, 3 + 3), 1);
         assert_eq!(row_of(&lines, 40, 3), 1);
+    }
+
+    #[test]
+    fn the_rows_of_a_part_of_a_line_are_found() {
+        let line = Line::raw("one two three four");
+        let rows = row_count(&line, 9);
+        assert_eq!(rows, 3);
+        assert_eq!(rows_of_chars(&line, 9, rows, 0..3), 0..1);
+        assert_eq!(rows_of_chars(&line, 9, rows, 4..13), 0..2);
+        assert_eq!(rows_of_chars(&line, 9, rows, 14..18), 2..3);
+        assert_eq!(rows_of_chars(&line, 40, 1, 14..18), 0..1);
+    }
+
+    #[test]
+    fn only_what_was_asked_for_is_reversed() {
+        let bold = Style::new().add_modifier(Modifier::BOLD);
+        let mut line = Line::from(vec![Span::raw("äbc"), Span::styled("def", bold)]);
+        reverse(&mut line, 1..4);
+        let reversed = |style: Style| style.add_modifier(Modifier::REVERSED);
+        assert_eq!(
+            line.spans,
+            [
+                Span::raw("ä"),
+                Span::styled("bc", reversed(Style::new())),
+                Span::styled("d", reversed(bold)),
+                Span::styled("ef", bold),
+            ]
+        );
     }
 }

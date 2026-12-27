@@ -7,15 +7,16 @@
 use crate::action_bar::Flash;
 use crate::action_menu::{ActionItem, ActionMenu};
 use crate::app::{
-    ActiveView, App, AttachmentUse, ComposeButton, ComposeField, ComposeFocus, ComposeState,
-    FolderListState, FolderPicker, FolderPurpose, LoadPhase, LoadingState, MessageLayout,
-    MessageViewState, PipeState, ProgressMode, Question, SaveAttachmentDialog, SaveAttachmentFocus,
-    SearchScope, SearchSource, SecurityToggle, ShortcutMenu, byte_index_for, expand_tabs,
+    ActiveView, App, AttachmentUse, BodySection, ComposeButton, ComposeField, ComposeFocus,
+    ComposeState, FolderListState, FolderPicker, FolderPurpose, LoadPhase, LoadingState,
+    MessageLayout, MessageViewState, PipeState, ProgressMode, Question, SaveAttachmentDialog,
+    SaveAttachmentFocus, SearchScope, SearchSource, SecurityToggle, ShortcutMenu, byte_index_for,
+    expand_tabs,
 };
 use crate::calendar::{Answer, Invitation};
 use crate::clock;
 use crate::help::HelpTopic;
-use crate::links::{Link, LinkPicker};
+use crate::links::{self, Link, LinkPart, LinkPicker};
 use crate::model::{
     MailboxKind, MessageAttachment, MessageContent, MessageId, MessageStatus, SecurityInfo,
     SecurityLevel, format_size, short_sender,
@@ -33,7 +34,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, Cell, Clear, Padding, Paragraph, Row, Table, TableState, Wrap},
 };
-use std::time::Duration;
+use std::{collections::BTreeMap, ops::Range, time::Duration};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 mod headers;
@@ -2696,7 +2697,12 @@ fn render_link_picker(
     surface: Surface,
     clicks: &Clicks,
 ) {
-    const HINTS: [(&str, &str); 3] = [("Up/Down", "Pick"), ("Enter", "Open"), ("Esc", "Close")];
+    const HINTS: [(&str, &str); 4] = [
+        ("Up/Down", "Pick"),
+        ("Enter", "Open"),
+        ("c", "Copy"),
+        ("Esc", "Close"),
+    ];
     // The frame, and a line between the list and the address.
     const AROUND: u16 = 3;
     let screen = frame.area();
@@ -3080,16 +3086,26 @@ fn render_message_body(
     };
     let [header_area, text_area] =
         Layout::vertical([Constraint::Length(fixed_rows), Constraint::Min(0)]).areas(area);
-    let MessageText { lines, mut parts } = message_text(view, layout, theme);
+    let MessageText {
+        mut lines,
+        links,
+        mut parts,
+    } = message_text(view, layout, theme);
     if parts.len() > 1 {
         for (start, _) in &mut parts {
             *start = reading::rows_of(&lines[..*start], layout.width);
         }
     }
-    let text = Paragraph::new(lines).wrap(Wrap { trim: false });
 
-    // How far there is to scroll only shows once the text is wrapped.
-    view.set_extent(text.line_count(layout.width), layout, text_area.height);
+    // How far there is to scroll, and where the links are, only shows once the
+    // text is wrapped.
+    let (rows, link_rows) = link_rows(&lines, &links, layout.width);
+    view.set_extent(rows, layout, text_area.height);
+    view.set_link_rows(link_rows);
+    for part in links.iter().filter(|part| view.is_link_selected(part.link)) {
+        reading::reverse(&mut lines[part.line], part.chars.clone());
+    }
+    let text = Paragraph::new(lines).wrap(Wrap { trim: false });
     let place = MessagePlace {
         part: part_at(&parts, usize::from(view.scroll)),
         has_map: map.is_some(),
@@ -3376,15 +3392,43 @@ fn message_header_lines(
     lines
 }
 
+/// How many rows `lines` have in total when wrapped to `width`, and which of them
+/// each of the `links` is in, by its number.
+fn link_rows(
+    lines: &[Line<'_>],
+    links: &[LinkPart],
+    width: u16,
+) -> (usize, BTreeMap<usize, Range<usize>>) {
+    let mut link_rows: BTreeMap<usize, Range<usize>> = BTreeMap::new();
+    let mut links = links.iter().peekable();
+    let mut above = 0;
+    for (index, line) in lines.iter().enumerate() {
+        let count = reading::row_count(line, width);
+        while let Some(part) = links.next_if(|part| part.line == index) {
+            let rows = reading::rows_of_chars(line, width, count, part.chars.clone());
+            let rows = above + rows.start..above + rows.end;
+            link_rows
+                .entry(part.link)
+                .and_modify(|all| all.end = rows.end)
+                .or_insert(rows);
+        }
+        above += count;
+    }
+    (above, link_rows)
+}
+
 /// Everything of the open message that scrolls, before it is wrapped.
 struct MessageText {
     lines: Vec<Line<'static>>,
+    /// Where the links are, from top to bottom.
+    links: Vec<LinkPart>,
     /// The line each part of the message starts in, and which one that is.
     /// `None` is an invitation that is attached rather than a part of the text.
     parts: Vec<(usize, Option<usize>)>,
 }
 
 fn message_text(view: &MessageViewState, layout: MessageLayout, theme: Theme) -> MessageText {
+    let mut links = Vec::new();
     let content_width = message_content_width(layout.width);
     let mut lines = if layout.fixed_headers {
         Vec::new()
@@ -3425,33 +3469,55 @@ fn message_text(view: &MessageViewState, layout: MessageLayout, theme: Theme) ->
             lines.push(Line::raw(""));
         }
         parts.push((lines.len(), Some(section.part)));
-        match &section.document {
-            Some(document) if !view.unformatted => {
-                match viewer::render_document(document, content_width, theme) {
-                    Ok(mut rendered) => {
-                        signatures::dim_marked(&mut rendered, theme.signature_style());
-                        lines.extend(rendered);
-                    }
-                    Err(err) => lines.push(Line::raw(format!("Failed to render FTML: {err}"))),
-                }
-            }
-            None if !view.unformatted => lines.extend(plaintext::render(
-                &section.source,
-                theme,
-                theme.signature_style(),
-            )),
-            _ => lines.extend(
-                section
-                    .source
-                    .lines()
-                    .map(|line| Line::raw(line.to_string())),
-            ),
-        }
+        let (rendered, found) = section_text(section, view.unformatted, content_width, theme);
+        links.extend(found.into_iter().map(|part| LinkPart {
+            line: lines.len() + part.line,
+            ..part
+        }));
+        lines.extend(rendered);
     }
 
     lines.push(Line::raw(""));
     lines.extend(details_lines(&view.content, theme));
-    MessageText { lines, parts }
+    MessageText {
+        lines,
+        links,
+        parts,
+    }
+}
+
+/// The lines of a part of the message, and where the links are in them.
+fn section_text(
+    section: &BodySection,
+    unformatted: bool,
+    width: u16,
+    theme: Theme,
+) -> (Vec<Line<'static>>, Vec<LinkPart>) {
+    if let Some(document) = section.document.as_ref().filter(|_| !unformatted) {
+        return match viewer::render_without_targets(document, width, theme) {
+            Ok(mut lines) => {
+                signatures::dim_marked(&mut lines, theme.signature_style());
+                let links = links::take_marks(&mut lines);
+                (lines, links)
+            }
+            Err(err) => {
+                let line = Line::raw(format!("Failed to render FTML: {err}"));
+                (vec![line], Vec::new())
+            }
+        };
+    }
+    let lines = if unformatted {
+        let lines = section.source.lines();
+        lines.map(|line| Line::raw(line.to_string())).collect()
+    } else {
+        plaintext::render(&section.source, theme, theme.signature_style())
+    };
+    // Addresses in the source of a page may be written with entities.
+    let links = match section.document {
+        None if !section.is_calendar => links::find_in_lines(&lines, section.first_link),
+        _ => Vec::new(),
+    };
+    (lines, links)
 }
 
 /// What a message consists of, to be listed below its text.

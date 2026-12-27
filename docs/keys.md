@@ -95,9 +95,18 @@ While searching:
 | `u` | Show the raw HTML, or the formatted text |
 | `v` | Show the [parts of the message](reading.md#the-parts-of-a-message) one by one, such as the plain text next to the HTML |
 | `S` | [Save or open an attachment](reading.md#attachments) |
-| `L` | [List the links](reading.md#links), and open one |
+| `Tab`/`Shift+Tab` | Highlight the next or previous [link](reading.md#links) |
+| `L` | [List the links](reading.md#links), to open or copy one |
 | `U` | [Unsubscribe](reading.md#unsubscribing) from the mailing list |
 | `Esc`, `q`, `Left` | Close the message |
+
+While a link is highlighted:
+
+| Key | |
+| --- | --- |
+| `Enter` | Open the link |
+| `c` | Copy its address |
+| `Esc` | Stop highlighting it |
 
 Scheduling an action opens the next message.
 

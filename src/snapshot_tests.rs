@@ -333,6 +333,7 @@ fn message_view_signatures() {
         part: 0,
         source: text.to_string(),
         document: None,
+        first_link: 0,
         is_calendar: false,
     });
     assert_svg("message_view_signatures", &mut app);
@@ -775,6 +776,142 @@ fn link_picker() {
     app.resize(40, 8);
     assert_on_screen(&app, "│ https://example.com.login.evil");
     app.resize(12, 3);
+}
+
+/// `Tab` goes from link to link, and the status bar says where each one leads.
+#[test]
+fn message_view_selected_link() {
+    let filler = "<p>More to read</p>".repeat(30);
+    let html = format!(
+        "<p>Read the <a href='https://example.com/notes'>notes of the last meeting, which \
+         was about everything that has happened in between</a> first.</p>\
+         <pre>see https://example.com/code</pre>{filler}\
+         <p><a href='mailto:ann@example.com'>Ann</a></p>"
+    );
+    let part = |content_type: &str, content: String| MessageContentPart {
+        content_type: content_type.to_string(),
+        content: content.into_bytes(),
+        superseded: false,
+    };
+    let mut app = message_view();
+    let content = MessageContent {
+        parts: vec![
+            part("text/html", html),
+            part("text/plain", "> https://example.com/text.\n".to_string()),
+        ],
+        ..Default::default()
+    };
+    app.app_mut().show_loaded_message(1, content);
+    app.draw();
+    // What is at the left of it.
+    let status = |app: &TestApp| {
+        let bar = status_bar(app);
+        assert!(bar.contains(" Line "), "{bar}");
+        bar.split("  ").next().unwrap().to_string()
+    };
+    let before = status(&app);
+
+    app.key(KeyCode::Tab);
+    assert_eq!(status(&app), "https://example.com/notes");
+    assert_svg("message_view_selected_link", &mut app);
+    assert_mono_svg("mono_message_view_selected_link", &mut app);
+
+    app.char('c');
+    assert_eq!(status(&app), "Copied https://example.com/notes");
+    app.key(KeyCode::Tab);
+    assert_eq!(status(&app), "https://example.com/code");
+    app.key(KeyCode::Enter);
+    assert_eq!(status(&app), "Opened https://example.com/code");
+
+    // The next ones are further down, and the first one follows the last.
+    assert!(!app.buffer_lines().join("\n").contains("Ann"));
+    app.key(KeyCode::Tab);
+    assert_eq!(status(&app), "mailto:ann@example.com");
+    assert_on_screen(&app, "Ann");
+    app.key(KeyCode::Tab);
+    assert_eq!(status(&app), "https://example.com/text");
+    app.key(KeyCode::Tab);
+    assert_eq!(status(&app), "https://example.com/notes");
+    assert_on_screen(&app, "notes of the last meeting");
+    app.key(KeyCode::BackTab);
+    assert_eq!(status(&app), "https://example.com/text");
+
+    // Out of sight, it is not where to go on from.
+    for _ in 0..5 {
+        app.key(KeyCode::PageUp);
+    }
+    app.key(KeyCode::BackTab);
+    assert_eq!(status(&app), "https://example.com/code");
+
+    // Without a highlighted link, the keys do what they always do.
+    app.key(KeyCode::Esc);
+    assert_eq!(status(&app), before);
+    assert!(app.app_mut().message_view().is_some());
+    app.key(KeyCode::Enter);
+    assert_eq!(status(&app), before);
+
+    // Only the plain text has links in the raw view.
+    app.char('u');
+    app.key(KeyCode::Tab);
+    assert_eq!(status(&app), "https://example.com/text");
+
+    app.key(KeyCode::Esc);
+    app.key(KeyCode::Esc);
+    assert!(app.app_mut().message_view().is_none());
+}
+
+/// The address stays for as long as the link is highlighted, next to the lines.
+#[test]
+fn the_status_bar_has_the_address_of_the_link() {
+    let part = |content_type: &str, content: &str, superseded| MessageContentPart {
+        content_type: content_type.to_string(),
+        content: content.as_bytes().to_vec(),
+        superseded,
+    };
+    let html = "<p><a href='https://www.bank.example.evil.example/login/with/a/long/path'>\
+                Log in</a> <a href='https://example.com/'>or not</a></p>";
+    let mut app = message_view();
+    let content = MessageContent {
+        parts: vec![
+            part("text/plain", "https://example.com/plain", true),
+            part("text/html", html, false),
+        ],
+        ..Default::default()
+    };
+    app.app_mut().show_loaded_message(1, content);
+    app.draw();
+    app.key(KeyCode::Tab);
+    let address = "https://www.bank.example.evil.example/login/with/a/long/path  ";
+    assert!(status_bar(&app).starts_with(address));
+    assert!(status_bar(&app).contains(" Line 1-"));
+
+    // Notices are gone with the next key, but it is not.
+    app.char('c');
+    assert!(status_bar(&app).starts_with("Copied https://www.bank.example"));
+    for key in [KeyCode::Down, KeyCode::PageDown, KeyCode::Up] {
+        app.key(key);
+        assert!(status_bar(&app).starts_with(address));
+    }
+
+    // Whose it is and the lines are what is left in a narrow window.
+    app.resize(45, HEIGHT);
+    let bar = status_bar(&app);
+    assert!(bar.contains("evil.example…  "), "{bar}");
+    assert!(bar.contains("  Line 1-"), "{bar}");
+    app.resize(WIDTH, HEIGHT);
+
+    // The links are others in another part.
+    app.char('v');
+    app.key(KeyCode::Up);
+    assert!(status_bar(&app).starts_with("Inbox "));
+    app.key(KeyCode::Tab);
+    assert!(status_bar(&app).starts_with("https://example.com/plain  "));
+    app.char('L');
+    assert!(!app.buffer_lines().concat().contains("Log in"));
+    app.key(KeyCode::Esc);
+    app.char('v');
+    app.key(KeyCode::Up);
+    assert!(status_bar(&app).starts_with("Inbox "));
 }
 
 /// An invitation comes before the text of the message, with its time on the

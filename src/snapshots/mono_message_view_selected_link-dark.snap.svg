@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="640" viewBox="0 0 1000 640" font-family="'DejaVu Sans Mono', Menlo, Consolas, monospace" font-size="16px">
+<rect width="100%" height="100%" fill="#2e3436"/>
+<rect x="0" y="0" width="1000" height="20" fill="#d3d7cf"/>
+<text x="0" y="15" fill="#2e3436" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">q:Close Enter:OpenLink c:CopyLink s:Star +/=:Important -:NotImportant r:Reply f:Forward y:Archive d:</text>
+<text x="0" y="35" fill="#d3d7cf" textLength="90" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-style="italic">Date:    </text>
+<text x="90" y="35" fill="#d3d7cf" textLength="910" lengthAdjust="spacingAndGlyphs" xml:space="preserve">2026-03-14 08:15:00 +0000                                                                  </text>
+<text x="0" y="55" fill="#d3d7cf" textLength="90" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-style="italic">From:    </text>
+<text x="90" y="55" fill="#d3d7cf" textLength="220" lengthAdjust="spacingAndGlyphs" xml:space="preserve" text-decoration="underline">billing@vendor.example</text>
+<text x="0" y="75" fill="#d3d7cf" textLength="90" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-style="italic">To:      </text>
+<text x="90" y="75" fill="#d3d7cf" textLength="150" lengthAdjust="spacingAndGlyphs" xml:space="preserve" text-decoration="underline">rob@example.com</text>
+<text x="240" y="75" fill="#d3d7cf" textLength="20" lengthAdjust="spacingAndGlyphs" xml:space="preserve">, </text>
+<text x="260" y="75" fill="#d3d7cf" textLength="200" lengthAdjust="spacingAndGlyphs" xml:space="preserve" text-decoration="underline">accounts@example.com</text>
+<text x="0" y="95" fill="#d3d7cf" textLength="90" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-style="italic">Subject: </text>
+<text x="90" y="95" fill="#d3d7cf" textLength="910" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Invoice 2026-0342 for February                                                             </text>
+<text x="0" y="115" fill="#d3d7cf" textLength="90" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-style="italic" text-decoration="underline">Labels:  </text>
+<text x="90" y="115" fill="#d3d7cf" textLength="100" lengthAdjust="spacingAndGlyphs" xml:space="preserve" text-decoration="underline" opacity="0.6">[Invoices]</text>
+<text x="190" y="115" fill="#d3d7cf" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve" text-decoration="underline"> </text>
+<text x="200" y="115" fill="#d3d7cf" textLength="60" lengthAdjust="spacingAndGlyphs" xml:space="preserve" text-decoration="underline" opacity="0.6">[Work]</text>
+<text x="260" y="115" fill="#d3d7cf" textLength="740" lengthAdjust="spacingAndGlyphs" xml:space="preserve" text-decoration="underline">                                                                          </text>
+<text x="0" y="155" fill="#d3d7cf" textLength="90" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Read the </text>
+<rect x="90" y="140" width="710" height="20" fill="#d3d7cf"/>
+<text x="90" y="155" fill="#2e3436" textLength="710" lengthAdjust="spacingAndGlyphs" xml:space="preserve" text-decoration="underline">notes of the last meeting, which was about everything that has happened</text>
+<rect x="0" y="160" width="100" height="20" fill="#d3d7cf"/>
+<text x="0" y="175" fill="#2e3436" textLength="100" lengthAdjust="spacingAndGlyphs" xml:space="preserve" text-decoration="underline">in between</text>
+<text x="100" y="175" fill="#d3d7cf" textLength="900" lengthAdjust="spacingAndGlyphs" xml:space="preserve"> first.                                                                                   </text>
+<text x="0" y="215" fill="#d3d7cf" textLength="800" lengthAdjust="spacingAndGlyphs" xml:space="preserve" opacity="0.6">────────────────────────────────────────────────────────────────────────────────</text>
+<text x="0" y="235" fill="#d3d7cf" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">see https://example.com/code                                                                        </text>
+<text x="0" y="255" fill="#d3d7cf" textLength="800" lengthAdjust="spacingAndGlyphs" xml:space="preserve" opacity="0.6">────────────────────────────────────────────────────────────────────────────────</text>
+<text x="0" y="295" fill="#d3d7cf" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">More to read                                                                                        </text>
+<text x="0" y="335" fill="#d3d7cf" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">More to read                                                                                        </text>
+<text x="0" y="375" fill="#d3d7cf" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">More to read                                                                                        </text>
+<text x="0" y="415" fill="#d3d7cf" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">More to read                                                                                        </text>
+<text x="0" y="455" fill="#d3d7cf" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">More to read                                                                                        </text>
+<text x="0" y="495" fill="#d3d7cf" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">More to read                                                                                        </text>
+<text x="0" y="535" fill="#d3d7cf" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">More to read                                                                                        </text>
+<text x="0" y="575" fill="#d3d7cf" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">More to read                                                                                        </text>
+<text x="0" y="615" fill="#d3d7cf" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">More to read                                                                                        </text>
+<rect x="0" y="620" width="1000" height="20" fill="#d3d7cf"/>
+<text x="0" y="635" fill="#2e3436" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">https://example.com/notes                               text/html (1 of 2) • 18K • Line 1-25/77 (0%)</text>
+</svg>

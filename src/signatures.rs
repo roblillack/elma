@@ -208,6 +208,11 @@ pub(crate) fn mark_in_html(page: &str) -> Cow<'_, str> {
     Cow::Owned(output)
 }
 
+/// Whether `ch` marks the start or the end of a signature.
+pub(crate) fn is_mark(ch: char) -> bool {
+    matches!(ch, START | END)
+}
+
 /// Marks all of `text` as a signature.
 pub(crate) fn mark(text: &str) -> String {
     let content = text.trim_start();
