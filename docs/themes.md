@@ -15,7 +15,7 @@ with Elma, and put its name in your `config.toml`:
 theme = "gruvbox"
 ```
 
-What the settings in the files mean is in the [README](../README.md#your-own-colors).
+What the settings in the files mean is in [Your own colors](colors.md#your-own-colors).
 
 The text and the background of the message list and of messages are those of your
 terminal, so use the same theme there. Every theme works on both dark and light
