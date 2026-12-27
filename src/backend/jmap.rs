@@ -998,16 +998,13 @@ impl MailBackend for JmapBackend {
 
     fn fetch_attachment_blob(&self, blob_id: &str) -> Result<Vec<u8>> {
         let inner = self.inner()?;
-        let jmap_id = inner.blobs.lock().unwrap().get(blob_id).cloned();
-        inner.noting_refusal(inner.runtime.block_on(async {
-            match jmap_id {
-                Some(jmap_id) => {
-                    let name = digest(blob_id);
-                    inner.download_for(&jmap_id, &name, blob_id).await
-                }
-                None => inner.download(blob_id).await,
-            }
-        }))
+        // See `JmapInner::load_message`.
+        let (jmap_id, blob_id) = blob_id
+            .split_once('/')
+            .ok_or_else(|| anyhow!("{blob_id} is not an attachment of any message"))?;
+        let name = digest(blob_id);
+        let download = inner.download_for(jmap_id, &name, blob_id);
+        inner.noting_refusal(inner.runtime.block_on(download))
     }
 }
 
@@ -1052,8 +1049,6 @@ struct JmapInner {
     /// Held from asking for a part of the mailbox until it is on the list, so
     /// that a change the server reports meanwhile does not get lost.
     syncing: AsyncMutex<()>,
-    /// The email that a blob belongs to, as far as they were opened.
-    blobs: Mutex<HashMap<String, String>>,
 }
 
 impl JmapInner {
@@ -1096,7 +1091,6 @@ impl JmapInner {
             cache,
             is_cache_checked: AtomicBool::new(false),
             syncing: AsyncMutex::new(()),
-            blobs: Mutex::default(),
         }))
     }
 
@@ -1441,11 +1435,13 @@ impl JmapInner {
             content.parts.extend(calendar);
         }
         content.headers = headers.iter().filter_map(RawHeader::decode).collect();
-        let blobs = content
-            .attachments
-            .iter()
-            .filter_map(|attachment| Some((attachment.blob_id.clone()?, jmap_id.clone())));
-        self.blobs.lock().unwrap().extend(blobs);
+        // The cache keeps an attachment with its message, so the id has to tell
+        // which one that is.  No id contains a slash (RFC 8620, section 1.2).
+        for attachment in &mut content.attachments {
+            if let Some(blob_id) = &mut attachment.blob_id {
+                *blob_id = format!("{jmap_id}/{blob_id}");
+            }
+        }
         Ok(content)
     }
 
