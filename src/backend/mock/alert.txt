@@ -1,0 +1,7 @@
+Disk almost full on db-2
+
+Warning: the volume /var/lib/postgresql is 91% full. At the current rate, there
+is no space left in about six hours.
+
+Runbook: https://wiki.mock.example/runbooks/disk-full
+Acknowledge: https://alerts.mock.example/4711/acknowledge

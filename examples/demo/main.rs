@@ -11,6 +11,9 @@
 //! the change.  Set `ELMA_DEMO_FRAMES=<dir>` to dump each frame as a PNG while
 //! working on the script.
 //!
+//! With `-- themes` behind it, the command takes the pictures of all themes
+//! instead, see [`themes`].
+//!
 //! The story: a morning's mail is triaged -- two messages archived, two
 //! deleted, one reported as spam -- and the scheduled actions are committed in
 //! one go.  The invoice that is left gets opened and its PDF saved to disk.
@@ -87,6 +90,7 @@ mod welcome;
 
 mod mailbox;
 mod recorder;
+mod themes;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -97,7 +101,7 @@ use crossterm::event::{KeyCode, KeyModifiers};
 use crate::app::AccountDescriptor;
 use crate::mailbox::DemoBackend;
 use crate::recorder::Recorder;
-use crate::test_harness::TestApp;
+use crate::test_harness::{TerminalTheme, TestApp};
 
 /// The recorded terminal.  Wide enough for the message list's five columns and
 /// for the compose dialog to sit inside a margin rather than filling the
@@ -134,10 +138,10 @@ struct Demo {
 }
 
 impl Demo {
-    fn start(screenshots: PathBuf) -> Self {
+    fn start(terminal: TerminalTheme, screenshots: PathBuf) -> Self {
         let account = AccountDescriptor::new("Personal", Arc::new(DemoBackend::new()));
         let app = TestApp::new(COLUMNS, ROWS, vec![account]);
-        let mut recorder = Recorder::start(app);
+        let mut recorder = Recorder::start(app, terminal);
         recorder.hold(pace::FIRST);
         Self {
             recorder,
@@ -204,8 +208,10 @@ impl Demo {
 
     /// Save what is on screen as `screenshots/<name>.png`.
     fn screenshot(&mut self, name: &str) -> Result<()> {
-        self.recorder
-            .still(&self.screenshots.join(format!("{name}.png")))
+        self.recorder.still(
+            &self.screenshots.join(format!("{name}.png")),
+            recorder::STILL_SCALE,
+        )
     }
 
     fn finish(self, path: &Path) -> Result<()> {
@@ -217,7 +223,11 @@ fn main() -> Result<()> {
     // Resolved before the working directory moves, below.
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let output = root.join("demo.gif");
-    let screenshots = root.join("screenshots");
+    if std::env::args().nth(1).as_deref() == Some("themes") {
+        return themes::record(&root.join("themes"), &root.join("docs/themes"));
+    }
+
+    let terminal = themes::demo_terminal(&root.join("themes"))?;
 
     // The demo writes a file to disk and reads another one back, and both
     // paths end up on screen. Working from a scratch directory keeps them
@@ -235,7 +245,7 @@ fn main() -> Result<()> {
     // the app, below.
     unsafe { std::env::set_var("XDG_DOWNLOAD_DIR", "Downloads") };
 
-    let mut demo = Demo::start(screenshots);
+    let mut demo = Demo::start(terminal, root.join("screenshots"));
     demo.expect("Invoice 2026-0342 for February");
     demo.pause(pace::READ);
 

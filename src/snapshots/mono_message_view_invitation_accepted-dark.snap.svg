@@ -2,12 +2,21 @@
 <rect width="100%" height="100%" fill="#2e3436"/>
 <rect x="0" y="0" width="1000" height="20" fill="#d3d7cf"/>
 <text x="0" y="15" fill="#2e3436" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">q:Close s:Star +/=:Important -:NotImportant r:Reply f:Forward y:Archive d:Delete !:Spam m:Move Up/Do</text>
-<text x="0" y="35" fill="#d3d7cf" textLength="800" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-style="italic">Date:    2026-03-14 08:15:00 +0000                                              </text>
-<text x="0" y="55" fill="#d3d7cf" textLength="800" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-style="italic">From:    billing@vendor.example                                                 </text>
-<text x="0" y="75" fill="#d3d7cf" textLength="800" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-style="italic">To:      rob@example.com, accounts@example.com                                  </text>
-<text x="0" y="95" fill="#d3d7cf" textLength="800" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-style="italic">Subject: Invoice 2026-0342 for February                                         </text>
-<text x="0" y="115" fill="#d3d7cf" textLength="800" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-style="italic" text-decoration="underline">Labels:  Work, Invoices                                                         </text>
-<text x="800" y="115" fill="#d3d7cf" textLength="200" lengthAdjust="spacingAndGlyphs" xml:space="preserve" text-decoration="underline">                    </text>
+<text x="0" y="35" fill="#d3d7cf" textLength="90" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-style="italic">Date:    </text>
+<text x="90" y="35" fill="#d3d7cf" textLength="910" lengthAdjust="spacingAndGlyphs" xml:space="preserve">2026-03-14 08:15:00 +0000                                                                  </text>
+<text x="0" y="55" fill="#d3d7cf" textLength="90" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-style="italic">From:    </text>
+<text x="90" y="55" fill="#d3d7cf" textLength="220" lengthAdjust="spacingAndGlyphs" xml:space="preserve" text-decoration="underline">billing@vendor.example</text>
+<text x="0" y="75" fill="#d3d7cf" textLength="90" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-style="italic">To:      </text>
+<text x="90" y="75" fill="#d3d7cf" textLength="150" lengthAdjust="spacingAndGlyphs" xml:space="preserve" text-decoration="underline">rob@example.com</text>
+<text x="240" y="75" fill="#d3d7cf" textLength="20" lengthAdjust="spacingAndGlyphs" xml:space="preserve">, </text>
+<text x="260" y="75" fill="#d3d7cf" textLength="200" lengthAdjust="spacingAndGlyphs" xml:space="preserve" text-decoration="underline">accounts@example.com</text>
+<text x="0" y="95" fill="#d3d7cf" textLength="90" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-style="italic">Subject: </text>
+<text x="90" y="95" fill="#d3d7cf" textLength="910" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Invoice 2026-0342 for February                                                             </text>
+<text x="0" y="115" fill="#d3d7cf" textLength="90" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-style="italic" text-decoration="underline">Labels:  </text>
+<text x="90" y="115" fill="#d3d7cf" textLength="100" lengthAdjust="spacingAndGlyphs" xml:space="preserve" text-decoration="underline" opacity="0.6">[Invoices]</text>
+<text x="190" y="115" fill="#d3d7cf" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve" text-decoration="underline"> </text>
+<text x="200" y="115" fill="#d3d7cf" textLength="60" lengthAdjust="spacingAndGlyphs" xml:space="preserve" text-decoration="underline" opacity="0.6">[Work]</text>
+<text x="260" y="115" fill="#d3d7cf" textLength="740" lengthAdjust="spacingAndGlyphs" xml:space="preserve" text-decoration="underline">                                                                          </text>
 <text x="0" y="155" fill="#d3d7cf" textLength="20" lengthAdjust="spacingAndGlyphs" xml:space="preserve">┏━</text>
 <text x="20" y="155" fill="#d3d7cf" textLength="240" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold"> Reply to an invitation </text>
 <text x="260" y="155" fill="#d3d7cf" textLength="740" lengthAdjust="spacingAndGlyphs" xml:space="preserve">━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓                    </text>
@@ -24,8 +33,8 @@
 <text x="150" y="235" fill="#d3d7cf" textLength="140" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">Participants: </text>
 <text x="290" y="235" fill="#d3d7cf" textLength="710" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Anna &lt;anna@example.com&gt; (accepted)                ┃                    </text>
 <text x="0" y="255" fill="#d3d7cf" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛                    </text>
-<text x="0" y="295" fill="#d3d7cf" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">---                                                                                                 </text>
-<text x="0" y="315" fill="#d3d7cf" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Message parts:                                                                                      </text>
-<text x="0" y="335" fill="#d3d7cf" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">- text/calendar: 247 bytes                                                                          </text>
+<text x="0" y="295" fill="#d3d7cf" textLength="30" lengthAdjust="spacingAndGlyphs" xml:space="preserve" opacity="0.6">---</text>
+<text x="0" y="315" fill="#d3d7cf" textLength="140" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">Message parts:</text>
+<text x="0" y="335" fill="#d3d7cf" textLength="260" lengthAdjust="spacingAndGlyphs" xml:space="preserve" opacity="0.6">- text/calendar: 247 bytes</text>
 <rect x="0" y="620" width="1000" height="20" fill="#d3d7cf"/>
 </svg>

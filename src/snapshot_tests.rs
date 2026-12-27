@@ -51,7 +51,7 @@ fn assert_svg(name: &str, app: &mut TestApp) {
 /// says, on a background it never has to know.
 fn assert_mono_svg(name: &str, app: &mut TestApp) {
     for theme in TerminalTheme::ALL {
-        let svg = app.svg_in_palette(ui::Theme::Mono, theme);
+        let svg = app.svg_in_palette(ui::ThemeKind::Mono.into(), theme);
         write_svg(name, theme, svg);
     }
 }
@@ -108,7 +108,7 @@ fn welcome_screen() {
     for theme in TerminalTheme::ALL {
         for (name, palette) in [
             ("welcome", theme.ui_theme()),
-            ("mono_welcome", ui::Theme::Mono),
+            ("mono_welcome", ui::ThemeKind::Mono.into()),
         ] {
             let buffer = draw(WIDTH, HEIGHT, palette);
             let svg = buffer_to_svg(&buffer, None, CellMetrics::default(), theme);
@@ -118,7 +118,7 @@ fn welcome_screen() {
 
     // All of it fits the smallest terminal in common use, and the keys along
     // the bottom can be clicked.
-    let buffer = draw(80, 24, ui::Theme::Dark);
+    let buffer = draw(80, 24, ui::ThemeKind::Dark.into());
     let rows: Vec<String> = buffer
         .content
         .chunks(80)
@@ -142,7 +142,7 @@ fn welcome_screen() {
 
     // Too small for anything, but not a reason to panic.
     for (width, height) in [(1, 1), (10, 3), (30, 8)] {
-        draw(width, height, ui::Theme::Dark);
+        draw(width, height, ui::ThemeKind::Dark.into());
     }
 }
 
@@ -281,6 +281,38 @@ fn message_view_rich_formatting() {
     view.body[0].document = Some(tdoc::html::parse(std::io::Cursor::new(source)).unwrap());
     assert_svg("message_view_rich_formatting", &mut app);
     assert_mono_svg("mono_message_view_rich_formatting", &mut app);
+}
+
+/// Names, addresses and labels stand out from the headers they are in, and what
+/// the message consists of from its text.
+#[test]
+fn message_view_people_and_parts() {
+    let mut app = message_view();
+    let view = app.app_mut().message_view_mut().expect("a message is open");
+    view.message.sender = "Vendor Billing <billing@vendor.example>".to_string();
+    view.message.labels = ["Work", "\\Important", "\\Inbox"]
+        .map(String::from)
+        .to_vec();
+    view.content.to = vec![
+        "\"Doe, John\" <john@example.com>".to_string(),
+        "rob@example.com".to_string(),
+    ];
+    view.content.cc = (1..=9)
+        .map(|number| format!("Person {number} <p{number}@example.com>"))
+        .collect();
+    view.body[0].source = "Here it is.".to_string();
+    view.body[0].document = None;
+    app.draw();
+    assert_on_screen(&app, "From:    Vendor Billing <billing@vendor.example>");
+    assert_on_screen(
+        &app,
+        "To:      Doe, John <john@example.com>, rob@example.com",
+    );
+    assert_on_screen(&app, " and 7 more");
+    assert_on_screen(&app, "Labels:  [Inbox] [Work]");
+    assert_on_screen(&app, "Attachments:");
+    assert_svg("message_view_people_and_parts", &mut app);
+    assert_mono_svg("mono_message_view_people_and_parts", &mut app);
 }
 
 /// Signatures stand back behind the text, in HTML as well as in plain text.
@@ -1905,7 +1937,7 @@ fn nothing_in_the_monochrome_theme_names_a_colour() {
 fn assert_colourless(app: &mut TestApp, what: &str) {
     use ratatui::style::Color;
 
-    app.draw_in(ui::Theme::Mono);
+    app.draw_in(ui::ThemeKind::Mono.into());
     for cell in app.buffer().content() {
         for (role, colour) in [("foreground", cell.fg), ("background", cell.bg)] {
             assert_eq!(

@@ -7,7 +7,7 @@
 use crate::{
     backend::{
         ActionStatus, BackendEvent, FoundMessages, MAX_FOUND, MailBackend, MailboxSnapshot,
-        OutgoingAttachment, OutgoingMessage, compose_address,
+        OutgoingAttachment, OutgoingMessage,
         mime::{Protection, build_compose_body},
     },
     model::{
@@ -178,11 +178,26 @@ impl MockBackend {
         let inbox = mailboxes.entry(MailboxKind::Inbox).or_default();
         for sent in times {
             let id = self.next_id();
-            let answered = pick_answered(inbox, &mut rng);
+            let answered = pick_answered(inbox, &contents, &mut rng);
             let (message, content) = old_random_message(id, sent, answered, &mut rng);
             contents.insert(id, content);
             inbox.push(MockMessage { message });
         }
+
+        // One of each at the end, where the list starts out.
+        let mut add = |mail: Mail, minutes: i64, answered: Option<&Message>| {
+            let id = self.next_id();
+            let sent = OffsetDateTime::now_utc() - TimeDuration::minutes(minutes);
+            let (message, content) = message_with(id, sent, answered, mail, &mut rng);
+            contents.insert(id, content);
+            inbox.push(MockMessage {
+                message: message.clone(),
+            });
+            message
+        };
+        let answered = add(patch(), 25, None);
+        add(review(), 12, Some(&answered));
+        add(alert(), 4, None);
 
         let templates = [
             (MailboxKind::Important, 30usize, MessageStatus::Read),
@@ -288,7 +303,7 @@ impl MockBackend {
                     let mut content_lock = contents.lock().expect("contents mutex poisoned");
 
                     let inbox = message_lock.entry(MailboxKind::Inbox).or_default();
-                    let answered = pick_answered(inbox, &mut rng);
+                    let answered = pick_answered(inbox, &content_lock, &mut rng);
                     let (message, content) = new_random_message(id, sent, answered, &mut rng);
                     content_lock.insert(id, content);
                     inbox.push(MockMessage {
@@ -1021,68 +1036,166 @@ fn mock_message_id(id: MessageId) -> String {
     format!("{id}@example.com")
 }
 
+/// A message to be answered, and the text to quote from it.
+struct Answered {
+    message: Message,
+    text: String,
+}
+
 /// One of the latest messages for the next one to answer, or none.
-fn pick_answered<'a>(inbox: &'a [MockMessage], rng: &mut SimpleRng) -> Option<&'a Message> {
+fn pick_answered(
+    inbox: &[MockMessage],
+    contents: &HashMap<MessageId, MessageContent>,
+    rng: &mut SimpleRng,
+) -> Option<Answered> {
     let recent = inbox.len().min(12);
     if recent == 0 || !rng.one_in(3) {
         return None;
     }
     let back = rng.gen_range_usize_inclusive(1, recent);
-    Some(&inbox[inbox.len() - back].message)
+    let message = inbox[inbox.len() - back].message.clone();
+    let parts = &contents.get(&message.id)?.parts;
+    let plain = parts
+        .iter()
+        .find(|part| part.content_type == "text/plain")?;
+    let text = String::from_utf8_lossy(&plain.content).into_owned();
+    Some(Answered { message, text })
+}
+
+/// What a message says, and who says it.
+struct Mail {
+    sender: String,
+    subject: String,
+    plain: String,
+    /// Without it, the message is plain text only.
+    html: Option<String>,
+}
+
+fn patch() -> Mail {
+    Mail {
+        sender: person("Jordan Klein"),
+        subject: "[PATCH] Only fold long threads".to_string(),
+        plain: include_str!("mock/patch.txt").to_string(),
+        html: None,
+    }
+}
+
+/// An answer to [`patch`].
+fn review() -> Mail {
+    Mail {
+        sender: person("Riley Nguyen"),
+        subject: format!("Re: {}", patch().subject),
+        plain: include_str!("mock/review.txt").to_string(),
+        html: None,
+    }
+}
+
+fn alert() -> Mail {
+    Mail {
+        sender: "Mock Monitoring <alerts@mock.example>".to_string(),
+        subject: "[Alert] Disk almost full on db-2".to_string(),
+        plain: include_str!("mock/alert.txt").to_string(),
+        html: Some(include_str!("mock/alert.html").to_string()),
+    }
+}
+
+fn random_mail(answered: Option<&Answered>, rng: &mut SimpleRng) -> Mail {
+    let subject = match answered {
+        Some(Answered { message, .. }) if message.subject == patch().subject => return review(),
+        Some(Answered { message, .. }) if message.subject.starts_with("Re: ") => {
+            message.subject.clone()
+        }
+        Some(Answered { message, .. }) => format!("Re: {}", message.subject),
+        None if rng.one_in(25) => return patch(),
+        None if rng.one_in(25) => return alert(),
+        None => generate_subject(rng),
+    };
+    let name = generate_name(rng);
+    let sender = person(&name);
+    match answered {
+        Some(answered) if !rng.one_in(3) => Mail {
+            sender,
+            subject,
+            plain: random_answer(answered, &name, rng),
+            html: None,
+        },
+        _ => {
+            let (plain, html) = random_body(&name, rng);
+            Mail {
+                sender,
+                subject,
+                plain,
+                html: Some(html),
+            }
+        }
+    }
 }
 
 fn new_random_message(
     id: MessageId,
     sent: OffsetDateTime,
-    answered: Option<&Message>,
+    answered: Option<Answered>,
     rng: &mut SimpleRng,
 ) -> (Message, MessageContent) {
-    let subject = match answered {
-        Some(answered) if answered.subject.starts_with("Re: ") => answered.subject.clone(),
-        Some(answered) => format!("Re: {}", answered.subject),
-        None => generate_subject(rng),
-    };
+    let mail = random_mail(answered.as_ref(), rng);
+    let answered = answered.map(|answered| answered.message);
+    message_with(id, sent, answered.as_ref(), mail, rng)
+}
+
+fn message_with(
+    id: MessageId,
+    sent: OffsetDateTime,
+    answered: Option<&Message>,
+    mail: Mail,
+    rng: &mut SimpleRng,
+) -> (Message, MessageContent) {
+    let Mail {
+        sender,
+        subject,
+        plain,
+        html,
+    } = mail;
     let in_reply_to: Vec<String> = answered
         .and_then(|answered| answered.thread.id.clone())
         .into_iter()
         .collect();
     let references = answered.map_or_else(Vec::new, |answered| answered.thread.ancestors.clone());
     let thread = ThreadIds::new(Some(mock_message_id(id)), references, in_reply_to.clone());
-    let sender = generate_sender(rng);
     let recipients = generate_recipients(rng);
-    let body = random_body(&sender, &subject, rng);
-    let html = format!("<html><body><h1>{subject}</h1>{body}</body></html>");
-    let plain = html2text::from_read(html.as_bytes(), 80);
 
     let mut content = MessageContent {
-        to: recipients
-            .iter()
-            .map(|name| compose_address(Some(name), &mock_address(name)))
-            .collect(),
+        to: recipients.clone(),
         message_id: thread.id.clone(),
         in_reply_to,
         references: thread.ancestors.clone(),
         ..Default::default()
     };
-    content.parts.push(MessageContentPart {
-        content_type: "text/html".to_string(),
-        content: html.as_bytes().to_vec(),
-        superseded: false,
-    });
+    let is_plain = html.is_none();
+    let text_size = plain.len() + html.as_ref().map_or(0, String::len);
+    if let Some(html) = html {
+        content.parts.push(MessageContentPart {
+            content_type: "text/html".to_string(),
+            content: html.into_bytes(),
+            superseded: false,
+        });
+    }
     content.parts.push(MessageContentPart {
         content_type: "text/plain".to_string(),
         content: plain.into_bytes(),
-        superseded: true,
+        superseded: !is_plain,
     });
 
-    let attachments = generate_mock_attachments(rng);
+    let attachments = match is_plain {
+        true => Vec::new(),
+        false => generate_mock_attachments(rng),
+    };
     let attachments_bytes = attachments.iter().map(|att| att.size).sum::<usize>();
     // An embedded image is part of how the message reads, so it does not earn
     // the message a marker in the list -- see LeafPart::role.
     let has_attachments = attachments.iter().any(|attachment| !attachment.inline);
     content.attachments = attachments;
 
-    let size = rng.gen_range_usize(0..7_203_680) + 200 + attachments_bytes;
+    let size = rng.gen_range_usize(500..3_000) + text_size + attachments_bytes;
 
     let important = rng.one_in(6);
     let mut labels = Vec::new();
@@ -1131,7 +1244,7 @@ fn old_random_time(rng: &mut SimpleRng) -> OffsetDateTime {
 fn old_random_message(
     id: MessageId,
     sent: OffsetDateTime,
-    answered: Option<&Message>,
+    answered: Option<Answered>,
     rng: &mut SimpleRng,
 ) -> (Message, MessageContent) {
     let (mut message, mut content) = new_random_message(id, sent, answered, rng);
@@ -1157,7 +1270,7 @@ fn update_mailer(content: &mut MessageContent, status: MessageStatus) {
     };
 }
 
-fn generate_sender(rng: &mut SimpleRng) -> String {
+fn generate_name(rng: &mut SimpleRng) -> String {
     let first = rng.choose_str(FIRST_NAMES);
     let mut parts = Vec::with_capacity(3);
     parts.push(first.to_string());
@@ -1173,9 +1286,14 @@ fn generate_recipients(rng: &mut SimpleRng) -> Vec<String> {
     let count = rng.gen_range_usize_inclusive(1, 3);
     let mut recipients = Vec::with_capacity(count);
     for _ in 0..count {
-        recipients.push(generate_sender(rng));
+        recipients.push(person(&generate_name(rng)));
     }
     recipients
+}
+
+/// `name` with an address, as the other backends have it.
+fn person(name: &str) -> String {
+    format!("{name} <{}>", mock_address(name))
 }
 
 /// The made-up address behind a generated name: `Sam D. Chen` is
@@ -1200,28 +1318,67 @@ fn generate_subject(rng: &mut SimpleRng) -> String {
     subject
 }
 
-fn random_body(sender: &str, subject: &str, rng: &mut SimpleRng) -> String {
-    let greeting = rng.choose_str(GREETINGS);
-    let closing = rng.choose_str(CLOSINGS);
-    let paragraph_count = rng.gen_range_usize_inclusive(2, 4);
-    let mut paragraphs = Vec::with_capacity(paragraph_count);
-
-    for _ in 0..paragraph_count {
+/// The plain text and the HTML of a message from `name`.
+fn random_body(name: &str, rng: &mut SimpleRng) -> (String, String) {
+    let mut paragraphs = vec![rng.choose_str(GREETINGS)];
+    for _ in 0..rng.gen_range_usize_inclusive(2, 4) {
         paragraphs.push(rng.choose_str(PARAGRAPHS));
     }
+    let closing = rng.choose_str(CLOSINGS);
 
-    let summary = format!("<p><em>Summary:</em> {}</p>", rng.choose_str(SUMMARIES));
-
-    let mut body = format!("<p>{greeting}</p>");
+    let mut plain = String::new();
+    let mut html = "<html><body>".to_string();
     for paragraph in paragraphs {
-        body.push_str(&format!("<p>{paragraph}</p>"));
+        plain.push_str(&format!("{}\n\n", wrap(paragraph)));
+        html.push_str(&format!("<p>{paragraph}</p>"));
     }
-    body.push_str(&summary);
-    body.push_str(&format!(
-        "<p>Subject reference: <strong>{subject}</strong></p>"
-    ));
-    body.push_str(&format!("<p>{closing}<br/>{sender}</p>"));
-    body
+    plain.push_str(&format!("{closing}\n{name}\n"));
+    html.push_str(&format!("<p>{closing}<br/>{name}</p></body></html>"));
+    (plain, html)
+}
+
+/// The plain text of an answer from `name`, below what it is about.
+fn random_answer(answered: &Answered, name: &str, rng: &mut SimpleRng) -> String {
+    /// What is quoted more often than this is left out.
+    const MAX_DEPTH: usize = 3;
+
+    let Answered { message, text } = answered;
+    let sender = message.sender.split(" <").next().unwrap_or_default();
+    let mut answer = format!("{sender} wrote:\n");
+    let quoted = text
+        .lines()
+        .take_while(|line| *line != "-- ")
+        .filter(|line| !line.starts_with(&"> ".repeat(MAX_DEPTH - 1)));
+    for line in quoted.collect::<Vec<_>>().join("\n").trim_end().lines() {
+        answer.push_str(match line {
+            "" => ">",
+            _ => "> ",
+        });
+        answer.push_str(line);
+        answer.push('\n');
+    }
+    let reply = wrap(rng.choose_str(ANSWERS));
+    answer.push_str(&format!("\n{reply}\n\n-- \n{name}\n"));
+    answer
+}
+
+/// `text` in lines that still fit when they are quoted.
+fn wrap(text: &str) -> String {
+    const WIDTH: usize = 72;
+
+    let mut lines = vec![String::new()];
+    for word in text.split_whitespace() {
+        let line = lines.last_mut().expect("there is always one");
+        if line.is_empty() {
+            line.push_str(word);
+        } else if line.chars().count() + 1 + word.chars().count() <= WIDTH {
+            line.push(' ');
+            line.push_str(word);
+        } else {
+            lines.push(word.to_string());
+        }
+    }
+    lines.join("\n")
 }
 
 const FIRST_NAMES: &[&str] = &[
@@ -1265,11 +1422,13 @@ const PARAGRAPHS: &[&str] = &[
      continues to feel natural. We also want to see how long messages behave in the mock inbox.",
 ];
 
-const SUMMARIES: &[&str] = &[
-    "Schedules remain on track and the next handshake is queued for Friday.",
-    "No additional changes are necessary; existing settings should be sufficient.",
-    "The demo data set continues to evolve so we get a realistic preview.",
-    "Pending review items: onboarding copy updates and the latest Ratatui tweaks.",
+const ANSWERS: &[&str] = &[
+    "Works for me, thanks!",
+    "Thanks for the update. Could we talk about this on Thursday? I have a few questions, \
+     but none of them are urgent.",
+    "I had a look, and it all seems fine. Let's go ahead.",
+    "Sorry for the late answer. I am out of the office until Monday, and will have a closer \
+     look then.",
 ];
 
 const CLOSINGS: &[&str] = &["Best regards,", "Cheers,", "Thanks!", "See you soon,"];
@@ -1328,28 +1487,6 @@ fn random_seed() -> u64 {
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0x1234_5678_9ABC_DEF0)
         ^ 0xA5A5_A5A5_F0F0_F0F0
-}
-
-mod html2text {
-    pub fn from_read(bytes: &[u8], width: usize) -> String {
-        let mut out = String::new();
-        let mut col = 0usize;
-        let data = String::from_utf8_lossy(bytes);
-        for word in data.split_whitespace() {
-            let len = word.chars().count();
-            if col + len + 1 > width {
-                out.push('\n');
-                col = 0;
-            }
-            if col != 0 {
-                out.push(' ');
-                col += 1;
-            }
-            out.push_str(word);
-            col += len;
-        }
-        out
-    }
 }
 
 #[cfg(test)]
@@ -1594,7 +1731,47 @@ mod tests {
             let parsed = mailparse::parse_mail(&raw).expect("parsing the source");
             let subject = parsed.headers.get_first_value("Subject");
             assert_eq!(subject.as_deref(), Some(message.subject.as_str()));
+            let address = message.sender.split(['<', '>']).nth(1).expect("an address");
+            let sender = parsed.headers.get_first_value("From").unwrap();
+            assert!(sender.contains(address), "{sender}: {}", message.sender);
         }
+    }
+
+    #[test]
+    fn the_demo_has_one_of_each_kind_of_mail() {
+        let backend = MockBackend::demo();
+        let inbox = backend.messages_in(MailboxKind::Inbox);
+        let [patch, review, alert] = [patch(), review(), alert()].map(|mail| {
+            let message = inbox.iter().find(|it| it.subject == mail.subject);
+            let message = message.expect("it is in the inbox");
+            let content = backend.load_message(message.id).unwrap();
+            assert_eq!(
+                content.parts.len(),
+                1 + usize::from(mail.html.is_some()),
+                "{}",
+                mail.subject
+            );
+            message
+        });
+        let answered = review.thread.ancestors.last();
+        let answered = inbox.iter().find(|it| it.thread.id.as_ref() == answered);
+        assert_eq!(answered.expect("the patch").subject, patch.subject);
+        assert!(alert.thread.ancestors.is_empty());
+    }
+
+    #[test]
+    fn an_answer_quotes_what_it_is_about() {
+        let answered = Answered {
+            message: Message {
+                sender: person("Sam Chen"),
+                ..message(1)
+            },
+            text: "Ada wrote:\n> Me too.\n> > No.\n\nYes.\n\n-- \nSam\n".to_string(),
+        };
+        let answer = random_answer(&answered, "Drew Diaz", &mut SimpleRng::new(1));
+        let quote = "Sam Chen wrote:\n> Ada wrote:\n> > Me too.\n>\n> Yes.\n\n";
+        assert!(answer.starts_with(quote), "{answer}");
+        assert!(answer.ends_with("\n\n-- \nDrew Diaz\n"), "{answer}");
     }
 
     /// Unlike [`ActionType::MoveToInboxUnread`], which brings the message back

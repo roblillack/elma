@@ -1,24 +1,25 @@
 use ansi_to_tui::IntoText;
 use anyhow::{Context, Result};
-use ratatui::text::Line;
+use crossterm::style::{SetBackgroundColor, SetForegroundColor};
+use ratatui::{prelude::IntoCrossterm, style::Color, text::Line};
 use tdoc::{
     Document, InlineStyle,
     formatter::{Formatter, FormattingStyle, StyleTags},
 };
 
-use crate::ui::Theme;
+use crate::ui::{Theme, ThemeKind};
 
 /// A document as styled lines.
 ///
-/// `background` is what the lines are drawn on, which inside a popup is not
-/// the theme of the terminal: see [`crate::ui::Surface::background`].
+/// `theme` is the one for what the lines are drawn on, which inside a popup is not
+/// the one of the terminal: see [`Theme::on`].
 pub fn render_document(
     document: &Document,
     width: u16,
-    background: Theme,
+    theme: Theme,
 ) -> Result<Vec<Line<'static>>> {
     let mut buffer = Vec::new();
-    Formatter::new(&mut buffer, style(width, background))
+    Formatter::new(&mut buffer, style(width, theme))
         .write_document(document)
         .context("failed to render FTML document")?;
 
@@ -28,7 +29,7 @@ pub fn render_document(
         .into_text()
         .context("failed to convert rendered FTML output")?
         .lines;
-    if background == Theme::Mono {
+    if theme.kind() == ThemeKind::Mono {
         for span in lines.iter_mut().flat_map(|line| &mut line.spans) {
             span.style.fg = None;
             span.style.bg = None;
@@ -37,22 +38,38 @@ pub fn render_document(
     Ok(lines)
 }
 
-fn style(width: u16, background: Theme) -> FormattingStyle {
+fn style(width: u16, theme: Theme) -> FormattingStyle {
     let mut style = FormattingStyle::ansi();
     style.wrap_width = width.max(10) as usize;
     // Ratatui has no notion of hyperlinks.
     style.enable_osc8_hyperlinks = false;
-    match background {
-        Theme::Dark => style.set_light_background(false),
-        Theme::Light => style.set_light_background(true),
-        // Links are told apart by colour alone otherwise.
-        Theme::Mono => {
-            style
-                .text_styles
-                .insert(InlineStyle::Link, StyleTags::new("\x1b[4m", "\x1b[24m"));
+    if let Some(scheme) = theme.scheme() {
+        style.set_light_background(theme.kind() == ThemeKind::Light);
+        for (inline, color) in [
+            (InlineStyle::Link, scheme.link),
+            (InlineStyle::Code, scheme.code),
+        ] {
+            let tags = StyleTags::new(foreground(color), "\x1b[39m");
+            style.text_styles.insert(inline, tags);
         }
+        style.code_block_style = StyleTags::new(background(scheme.code_bg), "\x1b[49m");
+    } else {
+        // Links are told apart by colour alone otherwise.
+        style
+            .text_styles
+            .insert(InlineStyle::Link, StyleTags::new("\x1b[4m", "\x1b[24m"));
     }
     style
+}
+
+/// What switches the terminal to a colour of the text.
+fn foreground(color: Color) -> String {
+    SetForegroundColor(color.into_crossterm()).to_string()
+}
+
+/// What switches the terminal to a colour behind the text.
+fn background(color: Color) -> String {
+    SetBackgroundColor(color.into_crossterm()).to_string()
 }
 
 #[cfg(test)]
@@ -63,10 +80,11 @@ mod tests {
     use tdoc::html;
 
     use super::*;
+    use crate::ui::theme::DEFAULT_COLORS;
 
-    fn render(source: &str, background: Theme) -> Vec<Line<'static>> {
+    fn render(source: &str, kind: ThemeKind) -> Vec<Line<'static>> {
         let document = html::parse(Cursor::new(source)).unwrap();
-        render_document(&document, 40, background).unwrap()
+        render_document(&document, 40, kind.into()).unwrap()
     }
 
     fn style_of(lines: &[Line<'_>], text: &str) -> Style {
@@ -83,7 +101,7 @@ mod tests {
 
     #[test]
     fn formatting_becomes_styles() {
-        for background in [Theme::Dark, Theme::Light] {
+        for background in [ThemeKind::Dark, ThemeKind::Light] {
             let lines = render(SOURCE, background);
             assert_eq!(style_of(&lines, "plain"), Style::new());
             assert_eq!(style_of(&lines, "bold").add_modifier, Modifier::BOLD);
@@ -96,8 +114,23 @@ mod tests {
     }
 
     #[test]
+    fn links_and_code_have_the_configured_colors() {
+        let settings = "[dark]\nlink = \"#010203\"\ncode = \"208\"\ncode_bg = \"blue\"";
+        let colors = DEFAULT_COLORS.with(&settings.parse().unwrap()).unwrap();
+        let theme = Theme::new(ThemeKind::Dark, Box::leak(Box::new(colors)));
+        let source = format!("{SOURCE}<p><code>inline</code></p>");
+        let document = html::parse(Cursor::new(source)).unwrap();
+        let lines = render_document(&document, 40, theme).unwrap();
+        assert_eq!(style_of(&lines, "link").fg, Some(Color::Rgb(1, 2, 3)));
+        assert_eq!(style_of(&lines, "inline").fg, Some(Color::Indexed(208)));
+        // The number is what crossterm writes for any of the first 16.
+        assert_eq!(style_of(&lines, "code").bg, Some(Color::Indexed(4)));
+        assert_eq!(style_of(&lines, "after"), Style::new());
+    }
+
+    #[test]
     fn without_colour_only_weight_is_left() {
-        let lines = render(SOURCE, Theme::Mono);
+        let lines = render(SOURCE, ThemeKind::Mono);
         for span in lines.iter().flat_map(|line| &line.spans) {
             assert_eq!((span.style.fg, span.style.bg), (None, None), "{span:?}");
         }
@@ -107,7 +140,7 @@ mod tests {
 
     #[test]
     fn a_message_cannot_style_itself() {
-        let lines = render("<p>a\u{1b}[31mred</p>", Theme::Dark);
+        let lines = render("<p>a\u{1b}[31mred</p>", ThemeKind::Dark);
         assert_eq!(style_of(&lines, "red"), Style::new());
         assert!(lines[0].to_string().contains("[31mred"), "{lines:?}");
     }

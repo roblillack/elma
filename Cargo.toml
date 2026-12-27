@@ -10,7 +10,7 @@ repository = "https://github.com/roblillack/elma"
 # Neither the snapshot frames nor the recording made from them are read by
 # anything a published build compiles: the tests that read the first are
 # `#[cfg(test)]`, and the second is a picture for the README.
-exclude = ["src/snapshots", "demo.gif", "screenshots"]
+exclude = ["src/snapshots", "demo.gif", "screenshots", "docs/themes"]
 
 [[bin]]
 name = "elma"
@@ -35,6 +35,9 @@ recorder = []
 anyhow = "1"
 crossterm = "0.29"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm", "unstable-rendered-line-info"] }
+# Only to read colors from the configuration. The `serde` feature of ratatui itself
+# would put the backends for all other terminal libraries in the lock file.
+ratatui-core = { version = "0.1", default-features = false, features = ["serde"] }
 # `default-features = false` drops tdoc's `remote` feature, which pulls in a
 # second HTTP and TLS stack, and `cli`, which is its pager: we only convert and
 # render documents.

@@ -17,8 +17,8 @@ use crate::clock;
 use crate::help::HelpTopic;
 use crate::links::{Link, LinkPicker};
 use crate::model::{
-    MailboxKind, MessageAttachment, MessageId, MessageStatus, SecurityInfo, SecurityLevel,
-    format_size, short_sender,
+    MailboxKind, MessageAttachment, MessageContent, MessageId, MessageStatus, SecurityInfo,
+    SecurityLevel, format_size, short_sender,
 };
 use crate::mouse::{Click, Clicks};
 use crate::plaintext;
@@ -36,11 +36,12 @@ use ratatui::{
 use std::time::Duration;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+mod headers;
 mod reading;
-mod theme;
+pub mod theme;
 
 use theme::Surface;
-pub use theme::Theme;
+pub use theme::{Theme, ThemeKind};
 
 /// Visible window of a single-line text field, plus the cursor's column in it.
 ///
@@ -1098,7 +1099,7 @@ fn render_compose(frame: &mut Frame<'_>, app: &mut App, theme: Theme, covered_by
         render_compose_attachments(frame, layout[1], state, surface, &clicks);
     }
 
-    render_compose_body(frame, layout[2], app, surface);
+    render_compose_body(frame, layout[2], app, theme, surface);
     clicks.add(layout[2], Click::ComposeText);
 
     {
@@ -1571,7 +1572,13 @@ fn render_compose_security(
     frame.render_widget(paragraph, area);
 }
 
-fn render_compose_body(frame: &mut Frame<'_>, area: Rect, app: &mut App, surface: Surface) {
+fn render_compose_body(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    app: &mut App,
+    theme: Theme,
+    surface: Surface,
+) {
     if area.height == 0 || area.width == 0 {
         if let Some(state) = app.compose_state_mut() {
             state.set_body_view_height(0);
@@ -1594,10 +1601,10 @@ fn render_compose_body(frame: &mut Frame<'_>, area: Rect, app: &mut App, surface
             // Shown as it goes out: what the formatting comes to without HTML
             // is exactly what is worth seeing before sending.
             let text = state.body_plain().unwrap_or_default();
-            let lines = plaintext::render(text, surface.background(), surface.muted_style());
+            let lines = plaintext::render(text, theme.on(surface), surface.muted_style());
             (focused, lines)
         } else {
-            match viewer::render_document(state.body_text(), area.width, surface.background()) {
+            match viewer::render_document(state.body_text(), area.width, theme.on(surface)) {
                 Ok(lines) if lines.is_empty() => (focused, vec![Line::raw(String::new())]),
                 Ok(mut lines) => {
                     signatures::dim_marked(&mut lines, surface.muted_style());
@@ -2067,6 +2074,15 @@ struct DisplayLabel {
     kind: DisplayLabelKind,
 }
 
+impl DisplayLabel {
+    fn chip(self, highlighted: bool, theme: Theme) -> Span<'static> {
+        Span::styled(
+            format!("[{}]", self.text),
+            theme.chip_style(self.kind, highlighted),
+        )
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum DisplayLabelKind {
     Special,
@@ -2176,12 +2192,9 @@ fn format_labels(
             spans.push(Span::raw(" "));
             width += 1;
         }
-        let text = format!("[{}]", label.text);
-        width += text_width(&text);
-        spans.push(Span::styled(
-            text,
-            theme.chip_style(label.kind, highlighted),
-        ));
+        let chip = label.chip(highlighted, theme);
+        width += chip.width();
+        spans.push(chip);
     }
 
     if width > subject_width {
@@ -3304,8 +3317,6 @@ fn message_content_width(area_width: u16) -> u16 {
     area_width.min(FULL_TEXT_WIDTH).saturating_sub(2)
 }
 
-/// The headers of the open message and the verdict on its signature, before
-/// they are wrapped to `area_width`.
 /// The headers wrapped to `width`, and how many rows that takes.
 fn message_headers(
     view: &MessageViewState,
@@ -3318,12 +3329,14 @@ fn message_headers(
     (headers, rows)
 }
 
+/// The headers of the open message and the verdict on its signature, before
+/// they are wrapped to `area_width`.
 fn message_header_lines(
     view: &MessageViewState,
     area_width: u16,
     theme: Theme,
 ) -> Vec<Line<'static>> {
-    let mut lines = message_metadata_lines(view, message_content_width(area_width));
+    let mut lines = message_metadata_lines(view, message_content_width(area_width), theme);
     if let Some(security) = &view.content.security {
         lines.push(security_line(security, theme));
     }
@@ -3398,35 +3411,44 @@ fn message_lines(
     }
 
     lines.push(Line::raw(""));
-    lines.push(Line::raw("---"));
-    lines.push(Line::raw("Message parts:"));
-    for part in &view.content.parts {
-        lines.push(Line::raw(format!(
-            "- {}: {} bytes",
-            part.content_type,
-            part.content.len()
-        )));
+    lines.extend(details_lines(&view.content, theme));
+    lines
+}
+
+/// What a message consists of, to be listed below its text.
+fn details_lines(content: &MessageContent, theme: Theme) -> Vec<Line<'static>> {
+    let style = theme.details_style();
+    let title_style = theme.details_title_style();
+    let mut lines = vec![
+        Line::styled("---", style),
+        Line::styled("Message parts:", title_style),
+    ];
+    for part in &content.parts {
+        lines.push(Line::styled(
+            format!("- {}: {} bytes", part.content_type, part.content.len()),
+            style,
+        ));
     }
 
-    if !view.content.attachments.is_empty() {
+    if !content.attachments.is_empty() {
         lines.push(Line::raw(""));
-        lines.push(Line::raw("Attachments:"));
-        for attachment in &view.content.attachments {
-            let display_name = attachment
+        lines.push(Line::styled("Attachments:", title_style));
+        for attachment in &content.attachments {
+            let name = attachment
                 .filename
                 .as_deref()
                 .filter(|name| !name.is_empty())
                 .unwrap_or("(unnamed attachment)");
-            let size_display = format_size(attachment.size);
-            let size_display = size_display.trim().to_string();
+            let mime = &attachment.mime_type;
+            let size = format_size(attachment.size);
+            let size = size.trim();
             let inline = if attachment.inline { ", inline" } else { "" };
-            lines.push(Line::raw(format!(
-                "- {} ({}, {}{})",
-                display_name, attachment.mime_type, size_display, inline
-            )));
+            lines.push(Line::styled(
+                format!("- {name} ({mime}, {size}{inline})"),
+                style,
+            ));
         }
     }
-
     lines
 }
 
@@ -3444,37 +3466,19 @@ fn security_line(security: &SecurityInfo, theme: Theme) -> Line<'static> {
         SecurityLevel::Bad => ("✘", theme.header_alert_style()),
     };
     Line::from(vec![
-        Span::styled(
-            "OpenPGP: ".to_string(),
-            Style::default().add_modifier(Modifier::ITALIC),
-        ),
+        Span::styled("OpenPGP: ", theme.header_name_style()),
         Span::styled(format!("{mark} {}", security.summary()), style),
     ])
 }
 
-/// Every header in full, with what does not fit on a line below it, indented.
-fn header_lines(headers: &[(String, String)], width: u16) -> Vec<Line<'static>> {
-    const INDENT: &str = "    ";
-    let italic = Style::default().add_modifier(Modifier::ITALIC);
-    let width = (width as usize).saturating_sub(INDENT.len()).max(1);
-    headers
-        .iter()
-        .flat_map(|(name, value)| {
-            wrap_words(&format!("{name}: {value}"), width, usize::MAX)
-                .into_iter()
-                .enumerate()
-                .map(|(index, line)| match index {
-                    0 => line,
-                    _ => format!("{INDENT}{line}"),
-                })
-        })
-        .map(|line| Line::from(Span::styled(line, italic)))
-        .collect()
-}
+fn message_metadata_lines(view: &MessageViewState, width: u16, theme: Theme) -> Vec<Line<'static>> {
+    let name_style = theme.header_name_style();
+    if view.all_headers {
+        return headers::all_lines(&view.content.headers, width, name_style);
+    }
 
-fn message_metadata_lines(view: &MessageViewState, width: u16) -> Vec<Line<'static>> {
     let message = &view.message;
-    let date_line = {
+    let date = {
         let sent = clock::to_local(message.sent);
         let year = sent.year();
         let month = sent.month() as u8;
@@ -3488,15 +3492,23 @@ fn message_metadata_lines(view: &MessageViewState, width: u16) -> Vec<Line<'stat
         let offset_hours = abs_minutes / 60;
         let offset_minutes = abs_minutes % 60;
         format!(
-            "Date:    {year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02} {sign}{offset_hours:02}{offset_minutes:02}"
+            "{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02} {sign}{offset_hours:02}{offset_minutes:02}"
         )
     };
 
-    if view.all_headers {
-        return header_lines(&view.content.headers, width);
-    }
+    // As wide as the longest one, with a space after it.
+    let name = |name: &str| Span::styled(format!("{name:<9}"), name_style);
+    let field = |label: &str, value: String| {
+        let line = Line::from(vec![name(label), Span::raw(value)]);
+        headers::fit(line, usize::from(width))
+    };
+    let people = |label: &str, people: &[String]| {
+        let people = people.iter().map(|person| headers::person(person));
+        headers::list_line(name(label), people, ", ", width)
+    };
 
-    let mut meta = vec![date_line, format!("From:    {}", message.sender)];
+    let mut lines = vec![field("Date:", date)];
+    lines.extend(people("From:", std::slice::from_ref(&message.sender)));
 
     // The list has the recipients as well, if only by name.
     let content = &view.content;
@@ -3506,115 +3518,30 @@ fn message_metadata_lines(view: &MessageViewState, width: u16) -> Vec<Line<'stat
     } else {
         &content.to
     };
-    meta.extend(recipients_line("To:      ", to, width));
-    meta.extend(recipients_line("Cc:      ", &content.cc, width));
+    lines.extend(people("To:", to));
+    lines.extend(people("Cc:", &content.cc));
 
-    meta.push(format!("Subject: {}", message.subject));
-
-    if !view.content.mailer.is_empty() {
-        meta.push(format!("Mailer:  {}", view.content.mailer));
+    lines.push(field("Subject:", message.subject.clone()));
+    if !content.mailer.is_empty() {
+        lines.push(field("Mailer:", content.mailer.clone()));
     }
 
-    let labels_line = if message.labels.is_empty() {
-        "Labels:  (none)".to_string()
-    } else {
-        format!("Labels:  {}", message.labels.join(", "))
-    };
-    meta.push(labels_line);
-
-    meta.into_iter()
-        .map(|line| {
-            let padded = pad_to_width(&line, width);
-            Line::from(Span::styled(
-                padded,
-                Style::default().add_modifier(Modifier::ITALIC),
-            ))
-        })
-        .collect()
-}
-
-/// `recipients` behind `label`, as many as fit into `width` columns and the
-/// number of those that do not.  `None` if there are none at all.
-///
-/// The first one is always there, to be cut off if it has to be.
-fn recipients_line(label: &str, recipients: &[String], width: u16) -> Option<String> {
-    let (first, others) = recipients.split_first()?;
-    let mut line = format!("{label}{first}");
-    let mut left = others.len();
-    for recipient in others {
-        let longer = format!("{line}, {recipient}");
-        let rest = match left - 1 {
-            0 => String::new(),
-            more => format!(" and {more} more"),
-        };
-        if longer.width() + rest.width() > width as usize {
-            break;
-        }
-        line = longer;
-        left -= 1;
-    }
-    if left > 0 {
-        let rest = format!(" and {left} more");
-        // Not cut off along with a first recipient too long for the line.
-        let room = (width as usize).saturating_sub(rest.width());
-        if line.width() > room {
-            line = fit_text_with_padding(&line, room, false);
-        }
-        line.push_str(&rest);
-    }
-    Some(line)
-}
-
-fn pad_to_width(text: &str, width: u16) -> String {
-    let mut result = text.to_string();
-    let mut len = text.chars().count();
-    if len > width as usize && width > 0 {
-        result = text.chars().take(width as usize - 1).collect::<String>();
-        result.push('…');
-        len = width as usize;
-    }
-
-    while len < width as usize {
-        result.push(' ');
-        len += 1;
-    }
-
-    result
+    let labels = prepare_display_labels(&message.labels)
+        .into_iter()
+        .map(|label| vec![label.chip(false, theme)]);
+    lines.push(
+        headers::list_line(name("Labels:"), labels, " ", width)
+            .unwrap_or_else(|| field("Labels:", "(none)".to_string())),
+    );
+    lines
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        Clicks, LoadPhase, LoadingState, MailboxKind, Surface, Theme, recipients_line,
-        text_field_view, wrap_words,
+        Clicks, LoadPhase, LoadingState, MailboxKind, Surface, Theme, ThemeKind, text_field_view,
+        theme, wrap_words,
     };
-
-    #[test]
-    fn a_long_list_of_recipients_is_counted_rather_than_cut_off() {
-        let people: Vec<String> = (1..=9).map(|n| format!("p{n}@example.com")).collect();
-        let line = |count: usize, width| recipients_line("To: ", &people[..count], width);
-
-        assert_eq!(line(0, 40), None);
-        assert_eq!(line(1, 40).as_deref(), Some("To: p1@example.com"));
-        assert_eq!(
-            line(2, 40).as_deref(),
-            Some("To: p1@example.com, p2@example.com")
-        );
-        assert_eq!(
-            line(3, 40).as_deref(),
-            Some("To: p1@example.com and 2 more"),
-            "the count has to fit as well"
-        );
-        assert_eq!(
-            line(9, 45).as_deref(),
-            Some("To: p1@example.com, p2@example.com and 7 more")
-        );
-        assert_eq!(
-            line(9, 44).as_deref(),
-            Some("To: p1@example.com and 8 more")
-        );
-        assert_eq!(line(3, 20).as_deref(), Some("To: p1@e… and 2 more"));
-    }
 
     #[test]
     fn a_long_status_wraps_at_spaces_and_keeps_its_end() {
@@ -3649,7 +3576,7 @@ mod tests {
     /// What a popup with focus is drawn on for these tests.  Which theme it
     /// comes from does not matter to anything asserted here -- only that every
     /// popup is asked for one and honours it.
-    const SURFACE: Surface = Theme::Light.focused();
+    const SURFACE: Surface = Theme::new(ThemeKind::Light, &theme::DEFAULT_COLORS).focused();
 
     #[test]
     fn text_field_view_shows_the_whole_value_when_it_fits() {
