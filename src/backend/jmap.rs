@@ -1270,7 +1270,7 @@ impl JmapInner {
             emails,
             has_more,
             start_position,
-            ..
+            was_cached,
         } = page;
 
         let mut state = self.state.lock().await;
@@ -1278,6 +1278,7 @@ impl JmapInner {
         if switching {
             state.current_sequence.clear();
             state.highest_received_index = 0;
+            state.was_cached = was_cached;
             state.current_mailbox = Some(mailbox);
         }
         let mailbox_cache = self.mailboxes.lock().await.clone();
@@ -2599,20 +2600,15 @@ impl JmapInner {
     }
 
     async fn backfill_loop(self: Arc<Self>, mailbox: MailboxKind, cancel: Arc<AtomicBool>) {
-        let mut batch_size = if self.header_cache().is_some_and(|it| it.state().is_some()) {
-            CACHED_BATCH_SIZE
-        } else {
-            BACKFILL_BATCH_SIZE
-        };
         loop {
             let syncing = self.syncing.lock().await;
             if cancel.load(AtomicOrdering::SeqCst) {
                 break;
             }
 
-            let cursor = {
+            let (cursor, batch_size) = {
                 let state = self.state.lock().await;
-                state.next_cursor_index()
+                (state.next_cursor_index(), state.next_batch_size())
             };
 
             let page = match self.fetch_mailbox_page(mailbox, cursor, batch_size).await {
@@ -2632,11 +2628,6 @@ impl JmapInner {
                 start_position,
                 was_cached,
             } = page;
-            batch_size = if was_cached {
-                CACHED_BATCH_SIZE
-            } else {
-                BACKFILL_BATCH_SIZE
-            };
 
             // The fetch above is a network round-trip, and the cancel flag is
             // otherwise only read at the top of the loop.  Bail out here rather
@@ -2650,6 +2641,7 @@ impl JmapInner {
                 self.state.lock().await.set_more_available(false);
                 break;
             }
+            self.state.lock().await.was_cached = was_cached;
 
             self.update_mailbox_total(mailbox, total).await;
 
@@ -3538,6 +3530,10 @@ struct JmapState {
     next_uid: u32,
     more_available: bool,
     highest_received_index: usize,
+    /// Whether the emails before that were in the cache, as the next ones then
+    /// probably are, too.  A refresh, which is about the first ones, does not
+    /// change that.
+    was_cached: bool,
     /// Emails that may not be on the list as they are on the server.
     changed: HashSet<String>,
 }
@@ -3548,6 +3544,15 @@ impl JmapState {
         let listed = self.current_sequence.iter();
         let listed = listed.filter_map(|id| Some(self.messages.get(id)?.jmap_id.clone()));
         self.changed.extend(listed);
+    }
+
+    /// How many emails the backfill is to ask for next.
+    fn next_batch_size(&self) -> usize {
+        if self.was_cached {
+            CACHED_BATCH_SIZE
+        } else {
+            BACKFILL_BATCH_SIZE
+        }
     }
 
     /// Take `gone` off the list, which starts with a page of `page_end`
@@ -5033,6 +5038,8 @@ mod tests {
         is_captive: bool,
         /// Every method that was called, with the number of ids it was given.
         calls: Vec<(String, usize)>,
+        /// How many ids every `Email/query` past the first page asked for.
+        limits: Vec<u64>,
     }
 
     type SharedMail = Arc<Mutex<FakeMail>>;
@@ -5089,7 +5096,11 @@ mod tests {
                         .collect();
                     let position = arguments["position"].as_u64().unwrap_or(0) as usize;
                     // Servers have a limit of their own.
-                    let limit = arguments["limit"].as_u64().unwrap().min(500) as usize;
+                    let limit = arguments["limit"].as_u64().unwrap();
+                    if position > 0 {
+                        self.limits.push(limit);
+                    }
+                    let limit = limit.min(500) as usize;
                     let ids: Vec<_> = matching.iter().skip(position).take(limit).collect();
                     serde_json::json!({
                         "accountId": "u1", "queryState": state, "canCalculateChanges": false,
@@ -5324,6 +5335,21 @@ mod tests {
             assert!(open() >= 698);
             assert_eq!(open(), 128);
         }
+    }
+
+    #[test]
+    fn many_ids_are_only_asked_for_if_the_emails_are_cached() {
+        let folder = tempfile::tempdir().unwrap();
+        let mail = FakeMail::with(1..=700);
+        let port = serve(&mail);
+        let open = || {
+            let (backend, _messages, _events) =
+                open_with_cache(port, folder.path(), ContentLimit::Nothing);
+            quit(backend);
+            std::mem::take(&mut mail.lock().unwrap().limits)
+        };
+        assert_eq!(open()[0], 128);
+        assert_eq!(open()[0], 4096);
     }
 
     /// Without the cache, only the newest messages were looked at again.

@@ -12,7 +12,8 @@ use redb::{
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
     collections::{HashMap, HashSet},
-    fs, io,
+    fs::{self, File},
+    io,
     panic::{self, AssertUnwindSafe},
     path::{Path, PathBuf},
 };
@@ -77,18 +78,26 @@ impl HeaderStore {
             crate::private_file::create_folder(folder)?;
         }
         let context = || format!("unable to open {}", path.display());
-        match Self::open_compact(path) {
-            Ok(store) => return Ok(Some(store)),
-            Err(err) if is_in_use(&err) => return Ok(None),
-            Err(err) if !is_unreadable(&err) => return Err(err).with_context(context),
-            Err(_) => {}
+        let is_damaged = |opened: &Result<_>| opened.as_ref().is_err_and(is_unreadable);
+        let mut opened = Self::open_unless_in_use(path);
+        if is_damaged(&opened) {
+            // Another Elma may have found out as well, and have replaced the file
+            // by now.
+            let _lock = lock_for_replacing(path);
+            opened = Self::open_unless_in_use(path);
+            if is_damaged(&opened) {
+                // Nothing in it that could not be loaded again.
+                fs::remove_file(path).with_context(context)?;
+                opened = Self::open_unless_in_use(path);
+            }
         }
-        // Nothing in it that could not be loaded again.
-        fs::remove_file(path).with_context(context)?;
+        opened.with_context(context)
+    }
+
+    fn open_unless_in_use(path: &Path) -> Result<Option<Self>> {
         match Self::open_compact(path) {
-            Ok(store) => Ok(Some(store)),
             Err(err) if is_in_use(&err) => Ok(None),
-            Err(err) => Err(err).with_context(context),
+            opened => opened.map(Some),
         }
     }
 
@@ -383,9 +392,19 @@ impl HeaderStore {
     }
 }
 
+/// Wait until no other Elma is about to replace a file next to `path`, and keep
+/// them from it until the result is dropped.  Where files cannot be locked, it
+/// has to do without.
+fn lock_for_replacing(path: &Path) -> Option<File> {
+    let options = File::options().create(true).append(true).clone();
+    let file = options.open(path.with_file_name("replacing.lock")).ok()?;
+    file.lock().ok()?;
+    Some(file)
+}
+
 /// The result of `f`, or an error if it panics, as a database might over a file
 /// that makes no sense.
-fn guarded<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
+pub(super) fn guarded<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
     panic::catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|_| Err(Panicked.into()))
 }
 
@@ -476,11 +495,19 @@ impl HeaderStore {
             .insert((name, uid), b"{".as_slice())?;
         Ok(transaction.commit()?)
     }
+
+    pub(super) fn panic_while_writing(&self) -> ! {
+        let transaction = self.database.begin_write().unwrap();
+        let mut messages = transaction.open_table(MESSAGES).unwrap();
+        messages.insert(("INBOX", 1), b"{".as_slice()).unwrap();
+        panic!("this is part of a test")
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{sync::Barrier, thread};
 
     fn store() -> (tempfile::TempDir, HeaderStore) {
         let folder = tempfile::tempdir().unwrap();
@@ -666,6 +693,34 @@ mod tests {
     fn a_panic_over_a_file_is_the_fault_of_the_file() {
         let err = guarded::<()>(|| panic!("this is part of a test")).unwrap_err();
         assert!(is_unreadable(&err));
+    }
+
+    /// All but one of them do without.
+    #[test]
+    fn a_damaged_file_is_only_replaced_once() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("cache.redb");
+        for round in 0..50 {
+            fs::write(&path, "this is not a database, and never was one").unwrap();
+            let start = Barrier::new(4);
+            let open = || {
+                start.wait();
+                HeaderStore::open(&path).unwrap()
+            };
+            let stores: Vec<_> = thread::scope(|scope| {
+                let threads = [(); 4].map(|()| scope.spawn(open));
+                let stores = threads.into_iter().map(|it| it.join().unwrap());
+                stores.collect()
+            });
+            let stores: Vec<_> = stores.into_iter().flatten().collect();
+            assert_eq!(stores.len(), 1, "in round {round}");
+            stores[0]
+                .begin_folder("INBOX", 1, &Position::default())
+                .unwrap();
+            drop(stores);
+            let store = HeaderStore::open(&path).unwrap().unwrap();
+            assert_eq!(uids(&store, "INBOX", 1), Some(vec![]), "in round {round}");
+        }
     }
 
     #[test]
