@@ -448,16 +448,9 @@ impl MessageContent {
     ///
     /// Mostly this is another version of the body, but some mailers attach it.
     pub fn calendar(&self) -> Option<&[u8]> {
-        let is_calendar = |mime_type: &str| {
-            let mime_type = mime_type.split(';').next().unwrap_or_default().trim();
-            mime_type.eq_ignore_ascii_case("text/calendar")
-                || mime_type.eq_ignore_ascii_case("application/ics")
-        };
         let in_parts = self
-            .parts
-            .iter()
-            .find(|part| is_calendar(&part.content_type))
-            .map(|part| part.content.as_slice());
+            .calendar_part()
+            .map(|index| self.parts[index].content.as_slice());
         in_parts.or_else(|| {
             self.attachments
                 .iter()
@@ -466,10 +459,23 @@ impl MessageContent {
         })
     }
 
+    /// Which of the parts the calendar event is, unless it is attached.
+    pub fn calendar_part(&self) -> Option<usize> {
+        self.parts
+            .iter()
+            .position(|part| is_calendar(&part.content_type))
+    }
+
     /// The parts that make up the message as it is read, in order.
     pub fn body_parts(&self) -> impl Iterator<Item = &MessageContentPart> {
         self.parts.iter().filter(|part| !part.superseded)
     }
+}
+
+fn is_calendar(mime_type: &str) -> bool {
+    let mime_type = mime_type.split(';').next().unwrap_or_default().trim();
+    mime_type.eq_ignore_ascii_case("text/calendar")
+        || mime_type.eq_ignore_ascii_case("application/ics")
 }
 
 #[derive(Clone, Debug)]

@@ -36,4 +36,5 @@
 <text x="0" y="235" fill="#2e3436" textLength="140" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">Message parts:</text>
 <text x="0" y="255" fill="#2e3436" textLength="220" lengthAdjust="spacingAndGlyphs" xml:space="preserve" opacity="0.6">- text/plain: 70 bytes</text>
 <rect x="0" y="620" width="1000" height="20" fill="#2e3436"/>
+<text x="0" y="635" fill="#eeeeec" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Inbox 5/8                                                      text/plain • 4.2K • Line 1-6/6 (100%)</text>
 </svg>

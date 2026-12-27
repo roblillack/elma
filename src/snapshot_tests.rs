@@ -330,6 +330,7 @@ fn message_view_signatures() {
     let marked = crate::signatures::mark_in_html(source);
     view.body[0].document = Some(tdoc::html::parse(std::io::Cursor::new(&*marked)).unwrap());
     view.body.push(crate::app::BodySection {
+        part: 0,
         source: text.to_string(),
         document: None,
         is_calendar: false,
@@ -383,8 +384,140 @@ Grace
 fn message_view_raw_html() {
     let mut app = message_view();
     app.char('u');
-    assert_on_screen(&app, "Showing raw HTML");
+    assert_on_screen(&app, "raw • text/html (2 of 2)");
     assert_svg("message_view_raw_html", &mut app);
+}
+
+/// The bar at the bottom of the open message.
+fn status_bar(app: &TestApp) -> String {
+    app.buffer_lines().last().expect("a screen").clone()
+}
+
+#[test]
+fn the_status_bar_follows_the_parts_of_a_message() {
+    let part = |content_type: &str, line: &str| MessageContentPart {
+        content_type: content_type.to_string(),
+        content: format!("{line}\n").repeat(40).into_bytes(),
+        superseded: false,
+    };
+    let mut app = message_view();
+    let content = MessageContent {
+        parts: vec![
+            part("text/plain", "First"),
+            part("Text/X-Patch; charset=utf-8", "Second"),
+        ],
+        ..Default::default()
+    };
+    app.app_mut().show_loaded_message(1, content);
+    app.draw();
+    let bar = status_bar(&app);
+    assert!(bar.contains("text/plain (1 of 2)"), "{bar}");
+    assert!(bar.contains("Line 1-"), "{bar}");
+    assert!(bar.trim_end().ends_with("(0%)"), "{bar}");
+
+    // A blank line, 40 lines of the first part, and another blank line.
+    for _ in 0..41 {
+        app.key(KeyCode::Down);
+    }
+    let bar = status_bar(&app);
+    assert!(bar.contains("text/plain (1 of 2)"), "{bar}");
+    assert!(bar.contains("Line 42-"), "{bar}");
+    app.key(KeyCode::Down);
+    let bar = status_bar(&app);
+    assert!(bar.contains("text/x-patch (2 of 2)"), "{bar}");
+
+    for _ in 0..5 {
+        app.key(KeyCode::PageDown);
+    }
+    let bar = status_bar(&app);
+    assert!(bar.trim_end().ends_with("(100%)"), "{bar}");
+}
+
+/// The plain text next to the HTML can be read, too.
+#[test]
+fn the_parts_of_a_message_one_by_one() {
+    let mut app = message_view();
+    assert_on_screen(&app, "Dear customer,");
+    app.key(KeyCode::PageDown);
+    app.char('v');
+    let bar = status_bar(&app);
+    assert!(bar.starts_with("Showing only part 1 of 2"), "{bar}");
+    assert!(bar.contains("text/plain (1 of 2)"), "{bar}");
+    assert!(bar.contains("Line 1-"), "{bar}");
+    assert!(!app.buffer_lines().concat().contains("Dear customer,"));
+    assert_svg("message_view_plain_text_part", &mut app);
+
+    // The HTML is all there is to the usual view, and not shown twice.  What
+    // can be done with the message stays the same.
+    app.char('.');
+    assert_on_screen(&app, "Show the message as usual");
+    assert_on_screen(&app, "View in the browser");
+    app.key(KeyCode::Esc);
+    app.char('v');
+    assert!(status_bar(&app).starts_with("Showing the message as usual"));
+    assert_on_screen(&app, "Dear customer,");
+}
+
+#[test]
+fn an_invitation_is_a_part_like_any_other() {
+    let part = |content_type: &str, content: &str, superseded| MessageContentPart {
+        content_type: content_type.to_string(),
+        content: content.as_bytes().to_vec(),
+        superseded,
+    };
+    let source = "BEGIN:VCALENDAR\nMETHOD:REQUEST\nBEGIN:VEVENT\nUID:1\nSUMMARY:Planning\n\
+        DTSTART:20260316T090000Z\nEND:VEVENT\nEND:VCALENDAR\n";
+    let mut app = message_view();
+    app.app_mut().show_loaded_message(
+        1,
+        MessageContent {
+            parts: vec![
+                part("text/plain", "Plain words", true),
+                part("text/html", "<p>Formatted words</p>", false),
+                part("text/calendar", source, true),
+            ],
+            ..Default::default()
+        },
+    );
+    app.draw();
+    // Which of the texts, the box and its source are there.
+    let shown = |app: &TestApp| {
+        ["Plain words", "Formatted words", "Planning", "BEGIN:VEVENT"]
+            .map(|text| app.buffer_lines().iter().any(|line| line.contains(text)))
+    };
+    assert_eq!(shown(&app), [false, true, true, false]);
+    app.char('v');
+    assert_eq!(shown(&app), [true, false, false, false]);
+    app.char('v');
+    assert_eq!(shown(&app), [false, true, false, false]);
+    app.char('v');
+    assert_eq!(shown(&app), [false, false, true, false]);
+    app.char('u');
+    assert_eq!(shown(&app), [false, false, true, true]);
+    app.char('u');
+    app.char('v');
+    assert_eq!(shown(&app), [false, true, true, false]);
+
+    let content = MessageContent {
+        parts: vec![part("text/plain", "Plain words", false)],
+        ..Default::default()
+    };
+    app.app_mut().show_loaded_message(1, content);
+    app.char('v');
+    assert!(status_bar(&app).starts_with("There is no other part to show"));
+    assert_eq!(shown(&app), [true, false, false, false]);
+}
+
+#[test]
+fn a_notice_makes_room_again() {
+    let mut app = message_view();
+    let before = status_bar(&app);
+    app.char('n');
+    let bar = status_bar(&app);
+    assert!(bar.starts_with("This is the last message"), "{bar}");
+    assert!(bar.contains("Line 1-"), "{bar}");
+    app.key(KeyCode::Up);
+    assert_eq!(status_bar(&app), before);
 }
 
 /// Scrolling past the metadata block onto the body and the part listing.
@@ -1261,11 +1394,14 @@ fn the_map_shows_the_thread_around_a_message() {
     app.click("n:Next");
     assert_on_screen(&app, "Thread 2/5");
 
-    // It only shows up where it does not cover the text.
-    app.resize(60, HEIGHT);
-    assert!(!app.buffer_lines().join("\n").contains("Thread 2/5"));
-    app.resize(WIDTH, 12);
-    assert!(!app.buffer_lines().join("\n").contains("Thread 2/5"));
+    // It only shows up where it does not cover the text.  The status bar has
+    // the place in the thread then, and only then.
+    assert!(!status_bar(&app).contains("Thread"));
+    for (width, height) in [(60, HEIGHT), (WIDTH, 12)] {
+        app.resize(width, height);
+        assert!(!app.buffer_lines().join("\n").contains('┐'));
+        assert!(status_bar(&app).contains("Thread 2/5"));
+    }
     app.resize(WIDTH, HEIGHT);
     app.char('h');
     app.char('q');
@@ -1436,7 +1572,7 @@ fn the_map_goes_beyond_the_open_folder() {
     app.char('n');
     assert_on_screen(&app, "From:    rob@example.com");
     assert_on_screen(&app, "Thread 3/7");
-    assert_on_screen(&app, "not listed in Inbox");
+    assert_on_screen(&app, "Not listed in Inbox, read only");
     let bar = app.buffer_lines()[0].clone();
     assert!(!bar.contains("Star") && !bar.contains("Archive"), "{bar}");
 
@@ -1479,7 +1615,7 @@ fn the_map_can_be_turned_off() {
     // The keys still go through all of the thread.
     app.char('n');
     assert_on_screen(&app, "From:    rob@example.com");
-    assert_on_screen(&app, "not listed in Inbox");
+    assert_on_screen(&app, "Not listed in Inbox, read only");
     app.char('p');
     assert_on_screen(&app, "From:    anna@example.com");
 }

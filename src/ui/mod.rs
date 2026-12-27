@@ -38,6 +38,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 mod headers;
 mod reading;
+mod status_bar;
 pub mod theme;
 
 use theme::Surface;
@@ -1752,25 +1753,37 @@ fn render_message(frame: &mut Frame<'_>, app: &mut App, theme: Theme) {
         Some(app.clicks()),
     );
 
-    let info_text = match app.pending_message_load() {
-        Some((label, elapsed)) => progress_text(label, elapsed),
+    let notice = match app.pending_message_load() {
+        Some((label, elapsed)) => Some(progress_text(label, elapsed)),
         None => match app.pending_unsubscribe() {
-            Some(elapsed) => progress_text("Unsubscribing", elapsed),
-            None => view.info_line.clone().unwrap_or_default(),
+            Some(elapsed) => Some(progress_text("Unsubscribing", elapsed)),
+            None => view.info_line.clone(),
         },
     };
-    let info_bar = Paragraph::new(info_text)
-        .style(theme.bar_style())
-        .block(Block::default());
-    frame.render_widget(info_bar, layout[2]);
     app.clicks().add(layout[1], Click::MessageText);
 
     let map = thread_map(app, layout[1], theme);
     let text_width = message_text_width(app, layout[1].width);
     let clicks = app.clicks().clone();
-    if let Some(view) = app.message_view_mut() {
-        render_message_body(frame, view, layout[1], text_width, map, &clicks, theme);
+    let Some(view) = app.message_view_mut() else {
+        return;
+    };
+    let place = render_message_body(frame, view, layout[1], text_width, map, &clicks, theme);
+
+    // Which lines are on screen is only known now that they are.
+    if let Some(view) = app.message_view() {
+        let width = layout[2].width;
+        let status = status_bar::message_status(app, view, notice, &place, width);
+        frame.render_widget(Paragraph::new(status).style(theme.bar_style()), layout[2]);
     }
+}
+
+/// What of the open message is on screen.
+struct MessagePlace {
+    /// The part of the message the top of the screen is in.
+    part: Option<usize>,
+    /// Whether the map of the thread is there, too.
+    has_map: bool,
 }
 
 /// How much of a window the text of a message makes use of, however wide that is.
@@ -3020,7 +3033,7 @@ fn render_message_body(
     map: Option<MapPopup>,
     clicks: &Clicks,
     theme: Theme,
-) {
+) -> MessagePlace {
     let width = area.width;
     let max_fixed_rows = usize::from(area.height / 2);
     let (mut headers, mut header_rows) = message_headers(view, width, theme);
@@ -3053,10 +3066,10 @@ fn render_message_body(
     // Another layout puts another part of the text at the same scroll position.
     if let Some((position, before)) = view.position_before_resize(layout) {
         let position = position.unwrap_or_else(|| {
-            let lines = message_lines(view, before, theme);
+            let lines = message_text(view, before, theme).lines;
             reading::position_at(&lines, before.width, view.scroll)
         });
-        let lines = message_lines(view, layout, theme);
+        let lines = message_text(view, layout, theme).lines;
         view.restore_position(position, reading::row_of(&lines, layout.width, position));
     }
 
@@ -3067,10 +3080,20 @@ fn render_message_body(
     };
     let [header_area, text_area] =
         Layout::vertical([Constraint::Length(fixed_rows), Constraint::Min(0)]).areas(area);
-    let text = Paragraph::new(message_lines(view, layout, theme)).wrap(Wrap { trim: false });
+    let MessageText { lines, mut parts } = message_text(view, layout, theme);
+    if parts.len() > 1 {
+        for (start, _) in &mut parts {
+            *start = reading::rows_of(&lines[..*start], layout.width);
+        }
+    }
+    let text = Paragraph::new(lines).wrap(Wrap { trim: false });
 
     // How far there is to scroll only shows once the text is wrapped.
     view.set_extent(text.line_count(layout.width), layout, text_area.height);
+    let place = MessagePlace {
+        part: part_at(&parts, usize::from(view.scroll)),
+        has_map: map.is_some(),
+    };
 
     // What is behind the headers comes first, as it goes from edge to edge,
     // past the end of every line.
@@ -3095,7 +3118,7 @@ fn render_message_body(
     };
     frame.render_widget(text.scroll((view.scroll, 0)), beside_floating_map);
     if let Some(map) = map {
-        let place = if map.floats {
+        let area = if map.floats {
             // It stays below headers that scroll along, too.
             let shown = header_rows.saturating_sub(usize::from(scrolled));
             let left = usize::from(area.height).saturating_sub(shown);
@@ -3109,8 +3132,15 @@ fn render_message_body(
         } else {
             header_area
         };
-        map.render(frame, place, clicks);
+        map.render(frame, area, clicks);
     }
+    place
+}
+
+/// The part that is in `row`, of `parts` with the row each one starts in.
+fn part_at(parts: &[(usize, Option<usize>)], row: usize) -> Option<usize> {
+    let above = parts.iter().rev().find(|(start, _)| *start <= row);
+    above.or(parts.first()).and_then(|(_, part)| *part)
 }
 
 /// The rows of the mark for an answer, all of the same width.
@@ -3347,11 +3377,14 @@ fn message_header_lines(
 }
 
 /// Everything of the open message that scrolls, before it is wrapped.
-fn message_lines(
-    view: &MessageViewState,
-    layout: MessageLayout,
-    theme: Theme,
-) -> Vec<Line<'static>> {
+struct MessageText {
+    lines: Vec<Line<'static>>,
+    /// The line each part of the message starts in, and which one that is.
+    /// `None` is an invitation that is attached rather than a part of the text.
+    parts: Vec<(usize, Option<usize>)>,
+}
+
+fn message_text(view: &MessageViewState, layout: MessageLayout, theme: Theme) -> MessageText {
     let content_width = message_content_width(layout.width);
     let mut lines = if layout.fixed_headers {
         Vec::new()
@@ -3360,15 +3393,17 @@ fn message_lines(
     };
 
     lines.push(Line::raw(""));
+    let mut parts = Vec::new();
 
     // An invitation is shown in place of its source, except in the raw view.
-    let invitation = view.invitation.as_ref().filter(|_| !view.unformatted);
+    let invitation = view.shown_invitation();
     let sections: Vec<_> = view
         .body
         .iter()
         .filter(|section| invitation.is_none() || !section.is_calendar)
         .collect();
     if let Some(invitation) = invitation {
+        parts.push((lines.len(), view.content.calendar_part()));
         lines.extend(invitation_lines(
             invitation,
             sections.is_empty(),
@@ -3389,6 +3424,7 @@ fn message_lines(
         if index > 0 {
             lines.push(Line::raw(""));
         }
+        parts.push((lines.len(), Some(section.part)));
         match &section.document {
             Some(document) if !view.unformatted => {
                 match viewer::render_document(document, content_width, theme) {
@@ -3415,7 +3451,7 @@ fn message_lines(
 
     lines.push(Line::raw(""));
     lines.extend(details_lines(&view.content, theme));
-    lines
+    MessageText { lines, parts }
 }
 
 /// What a message consists of, to be listed below its text.

@@ -93,6 +93,7 @@ While searching:
 | `n`/`p` | The same, within the [thread](reading.md#threads), also if the list does not show threads or during a search |
 | `h` | Show all headers, or just the usual ones |
 | `u` | Show the raw HTML, or the formatted text |
+| `v` | Show the [parts of the message](reading.md#the-parts-of-a-message) one by one, such as the plain text next to the HTML |
 | `S` | [Save or open an attachment](reading.md#attachments) |
 | `L` | [List the links](reading.md#links), and open one |
 | `U` | [Unsubscribe](reading.md#unsubscribing) from the mailing list |

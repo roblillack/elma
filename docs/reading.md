@@ -218,10 +218,40 @@ What else a query can say is up to the server:
 On Gmail, a search in all folders goes through _All Mail_. If you have hidden that from
 other programs, turn on _Show in IMAP_ for it in the label settings of Gmail.
 
+## The status bar
+
+The bar at the bottom of an open message says where you are:
+
+```
+Inbox 12/340 • ↩ • 2 scheduled      text/html (2 of 2) • 17K • 3 attachments • Line 53-94/220 (29%)
+```
+
+- The place of the message in the list. While searching, it is `Match 3/12`. A message of
+  the thread that is in another folder is _read only_: it can be answered, but not moved
+  or marked.
+- Its [flags](#message-flags), and how many actions are scheduled in the whole mailbox.
+- Its place in the [thread](#threads), if there is no room for the map.
+- `raw`, if `u` has been pressed.
+- The type of the part at the top of the screen, and which part of the message that is.
+- The size of the message, and the number of attachments. Images that are part of the text
+  do not count.
+- The lines that are on screen. Headers that stay in place do not count.
+
+In a narrow window, the less important of these are left out. Messages about what you just
+did take the place of what is at the left, until you press the next key.
+
+## The parts of a message
+
+Many messages have the same text twice, as HTML and as plain text, and Elma shows the HTML.
+`v` shows the plain text instead, and pressing it again goes back. If there are more parts,
+`v` goes through all of them, one at a time, before it is back at the message as usual.
+
+`u` shows the source of whatever is open. Attachments are not part of this: see below.
+
 ## Attachments
 
 Messages that carry attachments are marked with `@` in the message list (see [Message
-flags](#message-flags)); opening one lists them above the body with their type and size.
+flags](#message-flags)); opening one lists them below the text with their type and size.
 
 **Saving.** `S` in the message viewer opens the _Save attachment_ dialog.
 `Tab` switches between the attachment list and the target folder, `Up`/`Down`

@@ -54,6 +54,11 @@ pub(super) fn row_of(lines: &[Line<'_>], width: u16, position: usize) -> usize {
     row
 }
 
+/// How many rows `lines` take when they are wrapped to `width`.
+pub(super) fn rows_of(lines: &[Line<'_>], width: u16) -> usize {
+    lines.iter().map(|line| row_count(line, width)).sum()
+}
+
 fn total(lines: &[Line<'_>]) -> usize {
     lines.iter().map(letters_in).sum()
 }
@@ -111,6 +116,7 @@ mod tests {
         assert_eq!(row_of(&lines, 24, position), 3);
         assert_eq!(row_of(&lines, 10, position), 6, "and back");
         assert_eq!(row_of(&lines, 100, position), 2);
+        assert_eq!((rows_of(&lines, 10), rows_of(&lines, 100)), (10, 4));
 
         let shortened = [Line::raw("From: so..."), lines[2].clone(), lines[3].clone()];
         assert_eq!(row_of(&shortened, 100, position), 1);

@@ -99,5 +99,6 @@
 <text x="0" y="595" fill="#3465a4" textLength="140" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">Message parts:</text>
 <text x="0" y="615" fill="#3465a4" textLength="220" lengthAdjust="spacingAndGlyphs" xml:space="preserve">- text/plain: 61 bytes</text>
 <rect x="0" y="620" width="1000" height="20" fill="#d3d7cf"/>
+<text x="0" y="635" fill="#2e3436" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Inbox 11/11 • ⊛                         text/html (2 of 2) • 18K • 2 attachments • Line 1-24/30 (0%)</text>
 <rect x="600" y="300" width="10" height="20" fill="#2e3436" fill-opacity="0.4"/>
 </svg>
