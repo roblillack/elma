@@ -333,7 +333,6 @@ fn message_view_signatures() {
         part: 0,
         source: text.to_string(),
         document: None,
-        first_link: 0,
         is_calendar: false,
     });
     assert_svg("message_view_signatures", &mut app);

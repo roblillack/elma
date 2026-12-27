@@ -16,7 +16,7 @@ use crate::app::{
 use crate::calendar::{Answer, Invitation};
 use crate::clock;
 use crate::help::HelpTopic;
-use crate::links::{self, Link, LinkPart, LinkPicker};
+use crate::links::{Link, LinkPart, LinkPicker, ShownLinks};
 use crate::model::{
     MailboxKind, MessageAttachment, MessageContent, MessageId, MessageStatus, SecurityInfo,
     SecurityLevel, format_size, short_sender,
@@ -1606,20 +1606,10 @@ fn render_compose_body(
             let lines = plaintext::render(text, theme.on(surface), surface.muted_style());
             (focused, lines)
         } else {
-            match viewer::render_document(state.body_text(), area.width, theme.on(surface)) {
-                Ok(lines) if lines.is_empty() => (focused, vec![Line::raw(String::new())]),
-                Ok(mut lines) => {
-                    signatures::dim_marked(&mut lines, surface.muted_style());
-                    (focused, lines)
-                }
-                Err(err) => (
-                    focused,
-                    vec![Line::styled(
-                        format!("Failed to render message body: {err}"),
-                        surface.hot_style(),
-                    )],
-                ),
-            }
+            let mut lines =
+                viewer::render_document(state.body_text(), area.width, theme.on(surface));
+            signatures::dim_marked(&mut lines, surface.muted_style());
+            (focused, lines)
         }
     };
 
@@ -3099,11 +3089,14 @@ fn render_message_body(
 
     // How far there is to scroll, and where the links are, only shows once the
     // text is wrapped.
-    let (rows, link_rows) = link_rows(&lines, &links, layout.width);
+    let (rows, link_rows) = link_rows(&lines, &links.parts, layout.width);
     view.set_extent(rows, layout, text_area.height);
-    view.set_link_rows(link_rows);
-    for part in links.iter().filter(|part| view.is_link_selected(part.link)) {
-        reading::reverse(&mut lines[part.line], part.chars.clone());
+    view.set_shown_links(links.targets, link_rows);
+    for part in links.parts {
+        let is_selected = view.is_link_selected(part.link);
+        reading::restyle(&mut lines[part.line], part.chars, |style| {
+            link_style(style, is_selected)
+        });
     }
     let text = Paragraph::new(lines).wrap(Wrap { trim: false });
     let place = MessagePlace {
@@ -3392,6 +3385,18 @@ fn message_header_lines(
     lines
 }
 
+/// The style of a link whose text has `style` otherwise.
+fn link_style(style: Style, is_selected: bool) -> Style {
+    if !is_selected {
+        style.underlined()
+    } else if style.add_modifier.contains(Modifier::REVERSED) {
+        // It has to differ from the highlighted text around it.
+        style.not_underlined().not_reversed()
+    } else {
+        style.not_underlined().reversed()
+    }
+}
+
 /// How many rows `lines` have in total when wrapped to `width`, and which of them
 /// each of the `links` is in, by its number.
 fn link_rows(
@@ -3420,15 +3425,14 @@ fn link_rows(
 /// Everything of the open message that scrolls, before it is wrapped.
 struct MessageText {
     lines: Vec<Line<'static>>,
-    /// Where the links are, from top to bottom.
-    links: Vec<LinkPart>,
+    links: ShownLinks,
     /// The line each part of the message starts in, and which one that is.
     /// `None` is an invitation that is attached rather than a part of the text.
     parts: Vec<(usize, Option<usize>)>,
 }
 
 fn message_text(view: &MessageViewState, layout: MessageLayout, theme: Theme) -> MessageText {
-    let mut links = Vec::new();
+    let mut links = ShownLinks::default();
     let content_width = message_content_width(layout.width);
     let mut lines = if layout.fixed_headers {
         Vec::new()
@@ -3470,10 +3474,7 @@ fn message_text(view: &MessageViewState, layout: MessageLayout, theme: Theme) ->
         }
         parts.push((lines.len(), Some(section.part)));
         let (rendered, found) = section_text(section, view.unformatted, content_width, theme);
-        links.extend(found.into_iter().map(|part| LinkPart {
-            line: lines.len() + part.line,
-            ..part
-        }));
+        links.append(found, lines.len());
         lines.extend(rendered);
     }
 
@@ -3492,19 +3493,11 @@ fn section_text(
     unformatted: bool,
     width: u16,
     theme: Theme,
-) -> (Vec<Line<'static>>, Vec<LinkPart>) {
+) -> (Vec<Line<'static>>, ShownLinks) {
     if let Some(document) = section.document.as_ref().filter(|_| !unformatted) {
-        return match viewer::render_without_targets(document, width, theme) {
-            Ok(mut lines) => {
-                signatures::dim_marked(&mut lines, theme.signature_style());
-                let links = links::take_marks(&mut lines);
-                (lines, links)
-            }
-            Err(err) => {
-                let line = Line::raw(format!("Failed to render FTML: {err}"));
-                (vec![line], Vec::new())
-            }
-        };
+        let (mut lines, links) = viewer::render_with_links(document, width, theme);
+        signatures::dim_marked(&mut lines, theme.signature_style());
+        return (lines, links);
     }
     let lines = if unformatted {
         let lines = section.source.lines();
@@ -3514,8 +3507,8 @@ fn section_text(
     };
     // Addresses in the source of a page may be written with entities.
     let links = match section.document {
-        None if !section.is_calendar => links::find_in_lines(&lines, section.first_link),
-        _ => Vec::new(),
+        None if !section.is_calendar => ShownLinks::in_lines(&lines),
+        _ => ShownLinks::default(),
     };
     (lines, links)
 }
@@ -3647,6 +3640,25 @@ mod tests {
         Clicks, LoadPhase, LoadingState, MailboxKind, Surface, Theme, ThemeKind, text_field_view,
         theme, wrap_words,
     };
+
+    #[test]
+    fn the_selected_link_always_stands_out() {
+        use ratatui::style::{Modifier, Style};
+        for text in [Style::new(), Style::new().reversed()] {
+            // The way they are in formatted text.
+            let text = text.underlined();
+            let selected = super::link_style(text, true);
+            assert!(!selected.add_modifier.contains(Modifier::UNDERLINED));
+            assert_ne!(
+                selected.add_modifier.contains(Modifier::REVERSED),
+                text.add_modifier.contains(Modifier::REVERSED)
+            );
+            assert_eq!(super::link_style(text, false), text);
+        }
+        // Plain text.
+        let link = super::link_style(Style::new(), false);
+        assert_eq!(link.add_modifier, Modifier::UNDERLINED);
+    }
 
     #[test]
     fn a_long_status_wraps_at_spaces_and_keeps_its_end() {

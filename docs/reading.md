@@ -296,10 +296,10 @@ sender.
 
 ## Links
 
-`Tab` and `Shift+Tab` in an open message go through its links, starting with those on the
-screen. The status bar shows where the highlighted one leads. `Enter` opens it in the
-browser or, if it is an email address, starts a message to it. `c` copies its address, and
-`Esc` removes the highlight.
+Links are underlined. `Tab` and `Shift+Tab` in an open message go through them, starting
+with those on the screen. The status bar shows where the highlighted one leads. `Enter`
+opens it in the browser or, if it is an email address, starts a message to it. `c` copies
+its address, and `Esc` removes the highlight.
 
 `L` lists all links, with the full address of the selected one. `Enter` and `c` do the same
 there.

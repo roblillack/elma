@@ -75,7 +75,7 @@ pub(super) fn rows_of_chars(
         return 0..rows;
     }
     let mut line = Line::raw(line.to_string());
-    reverse(&mut line, chars);
+    restyle(&mut line, chars, |style| style.reversed());
     let area = Rect::new(0, 0, width, u16::try_from(rows).unwrap_or(u16::MAX));
     let mut buffer = Buffer::empty(area);
     wrapped(&line).render(area, &mut buffer);
@@ -89,8 +89,8 @@ pub(super) fn rows_of_chars(
     start..start + 1 + more
 }
 
-/// Show the characters of `line` that are in `chars` in reverse video.
-pub(super) fn reverse(line: &mut Line<'_>, chars: Range<usize>) {
+/// Change the style of the characters of `line` that are in `chars`.
+pub(super) fn restyle(line: &mut Line<'_>, chars: Range<usize>, change: impl Fn(Style) -> Style) {
     let mut spans = Vec::with_capacity(line.spans.len() + 2);
     let mut position = 0;
     for span in line.spans.drain(..) {
@@ -103,7 +103,6 @@ pub(super) fn reverse(line: &mut Line<'_>, chars: Range<usize>) {
             spans.push(span);
             continue;
         }
-        let reversed = span.style.add_modifier(Modifier::REVERSED);
         let mut add = |range: Range<usize>, style: Style| {
             if !range.is_empty() {
                 let chars = span.content.chars().skip(range.start).take(range.len());
@@ -111,7 +110,7 @@ pub(super) fn reverse(line: &mut Line<'_>, chars: Range<usize>) {
             }
         };
         add(0..start_within, span.style);
-        add(start_within..end_within, reversed);
+        add(start_within..end_within, change(span.style));
         add(end_within..length, span.style);
     }
     line.spans = spans;
@@ -205,7 +204,7 @@ mod tests {
     fn only_what_was_asked_for_is_reversed() {
         let bold = Style::new().add_modifier(Modifier::BOLD);
         let mut line = Line::from(vec![Span::raw("äbc"), Span::styled("def", bold)]);
-        reverse(&mut line, 1..4);
+        restyle(&mut line, 1..4, |style| style.reversed());
         let reversed = |style: Style| style.add_modifier(Modifier::REVERSED);
         assert_eq!(
             line.spans,

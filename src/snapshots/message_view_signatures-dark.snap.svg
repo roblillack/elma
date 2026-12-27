@@ -39,7 +39,7 @@
 <text x="0" y="175" fill="#d3d7cf" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">See you on Monday!                                                                                  </text>
 <text x="0" y="215" fill="#d3d7cf" textLength="120" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold" opacity="0.6">Ada Lovelace</text>
 <text x="0" y="235" fill="#d3d7cf" textLength="180" lengthAdjust="spacingAndGlyphs" xml:space="preserve" opacity="0.6">Analytical Engines</text>
-<text x="0" y="255" fill="#729fcf" textLength="110" lengthAdjust="spacingAndGlyphs" xml:space="preserve" opacity="0.6">example.com</text>
+<text x="0" y="255" fill="#729fcf" textLength="110" lengthAdjust="spacingAndGlyphs" xml:space="preserve" text-decoration="underline" opacity="0.6">example.com</text>
 <text x="0" y="295" fill="#d3d7cf" textLength="20" lengthAdjust="spacingAndGlyphs" xml:space="preserve" opacity="0.6">▌ </text>
 <text x="20" y="295" fill="#d3d7cf" textLength="980" lengthAdjust="spacingAndGlyphs" xml:space="preserve">When?                                                                                             </text>
 <text x="0" y="315" fill="#d3d7cf" textLength="20" lengthAdjust="spacingAndGlyphs" xml:space="preserve" opacity="0.6">▌ </text>

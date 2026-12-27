@@ -52,7 +52,7 @@
 <text x="480" y="315" fill="#2e3436" textLength="50" lengthAdjust="spacingAndGlyphs" xml:space="preserve"> and </text>
 <text x="530" y="315" fill="#75507b" textLength="40" lengthAdjust="spacingAndGlyphs" xml:space="preserve">code</text>
 <text x="570" y="315" fill="#2e3436" textLength="90" lengthAdjust="spacingAndGlyphs" xml:space="preserve">, with a </text>
-<text x="660" y="315" fill="#3465a4" textLength="40" lengthAdjust="spacingAndGlyphs" xml:space="preserve">link</text>
+<text x="660" y="315" fill="#3465a4" textLength="40" lengthAdjust="spacingAndGlyphs" xml:space="preserve" text-decoration="underline">link</text>
 <text x="700" y="315" fill="#2e3436" textLength="300" lengthAdjust="spacingAndGlyphs" xml:space="preserve"> in it.                       </text>
 <text x="0" y="355" fill="#555753" textLength="20" lengthAdjust="spacingAndGlyphs" xml:space="preserve">▌ </text>
 <text x="20" y="355" fill="#2e3436" textLength="120" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Quoted, and </text>

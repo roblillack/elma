@@ -6,6 +6,7 @@ use unicode_width::UnicodeWidthStr;
 
 use super::{MessagePlace, headers};
 use crate::app::{App, MessageViewState};
+use crate::links::address_within;
 use crate::model::format_size;
 
 /// Between two things that are next to each other.
@@ -42,7 +43,7 @@ pub(super) fn message_status(
         (None, Some(link)) => {
             // Cut off like any other text, it might no longer say whose it is.
             let room = width.saturating_sub(view.position_text().width() + GAP);
-            vec![(Rank::Essential, link.address_within(room))]
+            vec![(Rank::Essential, address_within(link, room))]
         }
         (None, None) => state_items(app, view, place),
     };

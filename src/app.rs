@@ -73,6 +73,7 @@ use tdoc::{
 use tempfile::{NamedTempFile, TempDir};
 use time::{OffsetDateTime, format_description::well_known::Rfc2822};
 use unicode_width::UnicodeWidthChar;
+use url::Url;
 use zeroize::Zeroizing;
 
 /// How far `Page Up` and `Page Down` move in the [`FolderPicker`].
@@ -1162,17 +1163,23 @@ impl MailboxState {
 }
 
 impl MessageViewState {
-    /// The link that is highlighted.
-    pub(crate) fn selected_link(&self) -> Option<&Link> {
-        self.links.get(self.selected_link?)
+    /// Where the highlighted link leads.
+    pub(crate) fn selected_link(&self) -> Option<&Url> {
+        self.link_targets.get(self.selected_link?)
     }
 
     pub(crate) fn is_link_selected(&self, link: usize) -> bool {
         self.selected_link == Some(link)
     }
 
-    /// Take note of the rows each link was drawn in, by its number.
-    pub(crate) fn set_link_rows(&mut self, rows: BTreeMap<usize, Range<usize>>) {
+    /// Take note of where each link that is shown leads, and of the rows it was drawn
+    /// in, by its number.
+    pub(crate) fn set_shown_links(
+        &mut self,
+        targets: Vec<Url>,
+        rows: BTreeMap<usize, Range<usize>>,
+    ) {
+        self.link_targets = targets;
         self.link_rows = rows;
     }
 
@@ -1382,10 +1389,12 @@ pub(crate) struct MessageViewState {
     only_part: Option<usize>,
     /// Everything in the text that leads somewhere, in order.
     links: Vec<Link>,
-    /// The number of the highlighted link.
+    /// Where the links lead that were shown when it was last drawn.
+    link_targets: Vec<Url>,
+    /// The number of the highlighted one of these.
     selected_link: Option<usize>,
-    /// The rows of the text the links were last drawn in, by their number.
-    /// Those that cannot be seen are missing.
+    /// The rows of the text they were in, by their number.  Those that cannot be
+    /// seen are missing.
     link_rows: BTreeMap<usize, Range<usize>>,
     pub(crate) scroll: u16,
     /// The last scroll position with a full screen of text, as of the last
@@ -2542,13 +2551,11 @@ pub(crate) struct BodySection {
     pub(crate) source: String,
     /// What the part says, if it is HTML.  Plain text is shown as it is.
     pub(crate) document: Option<Document>,
-    /// The number of its first link among those of the message.
-    pub(crate) first_link: usize,
     pub(crate) is_calendar: bool,
 }
 
 /// The body of a message to be shown, or just one part of it, with the signatures
-/// and the links marked, and the links.
+/// marked and all addresses turned into links, and the links.
 fn sections_to_read(
     content: &MessageContent,
     only_part: Option<usize>,
@@ -2565,9 +2572,8 @@ fn sections_to_read(
         {
             section.document = Some(document);
         }
-        section.first_link = links.len();
         match &mut section.document {
-            Some(document) => links.mark_document(document),
+            Some(document) => links.add_document(document),
             None if section.is_calendar => {}
             None => links.add_text(&section.source),
         }
@@ -2595,7 +2601,6 @@ fn body_section(index: usize, part: &MessageContentPart) -> BodySection {
         part: index,
         source,
         document,
-        first_link: 0,
         is_calendar: mime_type_matches(part, "text/calendar"),
     }
 }
@@ -6927,10 +6932,8 @@ impl App {
             return Ok(());
         }
 
-        let selected_link = self.message_view.as_ref().and_then(|view| {
-            let link = view.selected_link()?;
-            Some(link.url.to_string())
-        });
+        let view = self.message_view.as_ref();
+        let selected_link = view.and_then(|view| Some(view.selected_link()?.to_string()));
         if let Some(url) = selected_link {
             match key.code {
                 KeyCode::Enter => return self.open_link(&url),
@@ -10637,6 +10640,7 @@ impl App {
             body,
             only_part: None,
             links,
+            link_targets: Vec::new(),
             selected_link: None,
             link_rows: BTreeMap::new(),
             scroll: 0,
@@ -16252,6 +16256,7 @@ mod tests {
             body: Vec::new(),
             only_part: None,
             links: Vec::new(),
+            link_targets: Vec::new(),
             selected_link: None,
             link_rows: BTreeMap::new(),
             scroll: 0,

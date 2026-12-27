@@ -19,12 +19,13 @@
 <text x="260" y="115" fill="#d3d7cf" textLength="740" lengthAdjust="spacingAndGlyphs" xml:space="preserve" text-decoration="underline">                                                                          </text>
 <text x="0" y="155" fill="#d3d7cf" textLength="90" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Read the </text>
 <rect x="90" y="140" width="710" height="20" fill="#d3d7cf"/>
-<text x="90" y="155" fill="#2e3436" textLength="710" lengthAdjust="spacingAndGlyphs" xml:space="preserve" text-decoration="underline">notes of the last meeting, which was about everything that has happened</text>
+<text x="90" y="155" fill="#2e3436" textLength="710" lengthAdjust="spacingAndGlyphs" xml:space="preserve">notes of the last meeting, which was about everything that has happened</text>
 <rect x="0" y="160" width="100" height="20" fill="#d3d7cf"/>
-<text x="0" y="175" fill="#2e3436" textLength="100" lengthAdjust="spacingAndGlyphs" xml:space="preserve" text-decoration="underline">in between</text>
+<text x="0" y="175" fill="#2e3436" textLength="100" lengthAdjust="spacingAndGlyphs" xml:space="preserve">in between</text>
 <text x="100" y="175" fill="#d3d7cf" textLength="900" lengthAdjust="spacingAndGlyphs" xml:space="preserve"> first.                                                                                   </text>
 <text x="0" y="215" fill="#d3d7cf" textLength="800" lengthAdjust="spacingAndGlyphs" xml:space="preserve" opacity="0.6">────────────────────────────────────────────────────────────────────────────────</text>
-<text x="0" y="235" fill="#d3d7cf" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">see https://example.com/code                                                                        </text>
+<text x="0" y="235" fill="#d3d7cf" textLength="40" lengthAdjust="spacingAndGlyphs" xml:space="preserve">see </text>
+<text x="40" y="235" fill="#d3d7cf" textLength="240" lengthAdjust="spacingAndGlyphs" xml:space="preserve" text-decoration="underline">https://example.com/code</text>
 <text x="0" y="255" fill="#d3d7cf" textLength="800" lengthAdjust="spacingAndGlyphs" xml:space="preserve" opacity="0.6">────────────────────────────────────────────────────────────────────────────────</text>
 <text x="0" y="295" fill="#d3d7cf" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">More to read                                                                                        </text>
 <text x="0" y="335" fill="#d3d7cf" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">More to read                                                                                        </text>

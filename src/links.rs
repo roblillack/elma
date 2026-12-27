@@ -4,22 +4,14 @@
 use crate::signatures;
 use ratatui::text::Line;
 use std::ops::Range;
-use tdoc::{Document, InlineStyle, Paragraph, Span, paragraph::ChecklistItem};
-use unicode_width::UnicodeWidthChar;
+use tdoc::{
+    Document, InlineStyle, Paragraph, Span, formatter::StyledText, paragraph::ChecklistItem,
+};
 use url::{Position, Url};
 
 /// What a link may lead to.  Others could start a program with whatever the
 /// sender wants it to do.
 const SCHEMES: [&str; 3] = ["https", "http", "mailto"];
-
-/// The digits of the number behind every character of a link in a document.
-///
-/// They are invisible and take no space, so they make it through the conversion
-/// to styled lines, which may put parts of several links on one line.
-const MARKS: [char; 2] = ['\u{2061}', '\u{2062}'];
-
-/// Makes one emoji of several.
-const JOINER: char = '\u{200d}';
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Link {
@@ -30,33 +22,119 @@ pub(crate) struct Link {
     pub(crate) url: Url,
 }
 
-impl Link {
-    /// The address in no more than `width` columns, always with the end of the
-    /// host, as that is what says whose it is.
-    pub(crate) fn address_within(&self, width: usize) -> String {
-        // A URL is ASCII all the way through, once it was parsed.
-        let url = self.url.as_str();
-        let host_end = self.url[..Position::AfterHost].len();
-        if url.len() <= width {
-            url.to_string()
-        } else if width < 3 {
-            String::new()
-        } else if host_end < width {
-            format!("{}…", &url[..width - 1])
-        } else {
-            format!("…{}…", &url[host_end + 2 - width..host_end])
-        }
+/// `url` in no more than `width` columns, always with the end of the host, as that is
+/// what says whose it is.
+pub(crate) fn address_within(url: &Url, width: usize) -> String {
+    // A URL is ASCII all the way through, once it was parsed.
+    let host_end = url[..Position::AfterHost].len();
+    let url = url.as_str();
+    if url.len() <= width {
+        url.to_string()
+    } else if width < 3 {
+        String::new()
+    } else if host_end < width {
+        format!("{}…", &url[..width - 1])
+    } else {
+        format!("…{}…", &url[host_end + 2 - width..host_end])
     }
 }
 
 /// A piece of a link within a line of text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LinkPart {
-    /// The number of the link in the message.
+    /// The index of its target in [`ShownLinks::targets`].
     pub(crate) link: usize,
     pub(crate) line: usize,
     /// Where it is in the line, counted in characters.
     pub(crate) chars: Range<usize>,
+}
+
+/// The links in a text that has been laid out, from top to bottom.
+#[derive(Debug, Default)]
+pub(crate) struct ShownLinks {
+    /// Where each of them leads, however wide the text is.
+    pub(crate) targets: Vec<Url>,
+    pub(crate) parts: Vec<LinkPart>,
+}
+
+impl ShownLinks {
+    /// The links of a document that can be followed.  The marks of signatures do not
+    /// count as characters, as they are taken out before anything is shown.
+    pub(crate) fn in_text(text: &StyledText) -> Self {
+        let mut links = Self::default();
+        let numbers: Vec<Option<usize>> = text
+            .links
+            .iter()
+            .map(|target| Some(links.add(parse_target(target)?)))
+            .collect();
+        for (index, line) in text.lines.iter().enumerate() {
+            let mut position = 0;
+            for span in &line.spans {
+                let chars =
+                    |text: &str| text.chars().filter(|ch| !signatures::is_mark(*ch)).count();
+                let start = position;
+                position += chars(&span.text);
+                let Some(link) = span.link.and_then(|link| numbers[link]) else {
+                    continue;
+                };
+                // Spaces around the text of a link are not worth showing.
+                let is_space = |ch: char| ch.is_whitespace() || signatures::is_mark(ch);
+                let text = span.text.trim_end_matches(is_space);
+                let end = start + chars(text);
+                let start = end - chars(text.trim_start_matches(is_space));
+                if start == end {
+                    continue;
+                }
+                match links.parts.last_mut() {
+                    Some(part) if part.link == link && part.line == index => part.chars.end = end,
+                    _ => links.parts.push(LinkPart {
+                        link,
+                        line: index,
+                        chars: start..end,
+                    }),
+                }
+            }
+        }
+        links
+    }
+
+    /// The addresses that are written out in `lines`.
+    pub(crate) fn in_lines(lines: &[Line<'_>]) -> Self {
+        let mut links = Self::default();
+        for (index, line) in lines.iter().enumerate() {
+            let text = line.to_string();
+            for range in addresses(&text) {
+                let Some(target) = parse_target(&text[range.clone()]) else {
+                    continue;
+                };
+                let start = text[..range.start].chars().count();
+                let part = LinkPart {
+                    link: links.add(target),
+                    line: index,
+                    chars: start..start + text[range].chars().count(),
+                };
+                links.parts.push(part);
+            }
+        }
+        links
+    }
+
+    fn add(&mut self, target: Url) -> usize {
+        self.targets.push(target);
+        self.targets.len() - 1
+    }
+
+    /// Add the links of the text that follows, which starts at `first_line`.
+    pub(crate) fn append(&mut self, other: Self, first_line: usize) {
+        let first = self.targets.len();
+        self.targets.extend(other.targets);
+        self.parts
+            .extend(other.parts.into_iter().map(|part| LinkPart {
+                link: first + part.link,
+                line: first_line + part.line,
+                ..part
+            }));
+    }
 }
 
 /// The links of a message, in order.
@@ -68,28 +146,26 @@ impl Links {
         self.0
     }
 
-    pub(crate) fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    /// The number of the link, if it is one to follow.
-    fn add(&mut self, text: &str, target: &str) -> Option<usize> {
-        let url = parse_target(target)?;
+    /// Add a link, if it is one to follow.
+    fn add(&mut self, text: &str, target: &str) -> bool {
+        let Some(url) = parse_target(target) else {
+            return false;
+        };
         let text: String = text.chars().filter(|ch| !is_invisible(*ch)).collect();
         self.0.push(Link {
             text: text.split_whitespace().collect::<Vec<_>>().join(" "),
             url,
         });
-        Some(self.0.len() - 1)
+        true
     }
 
-    /// Add the links of `document`, and mark them in there for [`take_marks`].
-    /// Addresses that are written out become links as well.
-    pub(crate) fn mark_document(&mut self, document: &mut Document) {
-        self.mark_paragraphs(&mut document.paragraphs);
+    /// Add the links of `document`, and turn addresses that are written out in there
+    /// into links.
+    pub(crate) fn add_document(&mut self, document: &mut Document) {
+        self.add_paragraphs(&mut document.paragraphs);
     }
 
-    fn mark_paragraphs(&mut self, paragraphs: &mut [Paragraph]) {
+    fn add_paragraphs(&mut self, paragraphs: &mut [Paragraph]) {
         for paragraph in paragraphs {
             match paragraph {
                 Paragraph::Text { content }
@@ -99,27 +175,27 @@ impl Links {
                 | Paragraph::Header4 { content }
                 | Paragraph::Header5 { content }
                 | Paragraph::Header6 { content }
-                | Paragraph::CodeBlock { content, .. } => self.mark_spans(content),
+                | Paragraph::CodeBlock { content, .. } => self.add_spans(content),
                 Paragraph::Quote { children }
                 | Paragraph::Alert { children, .. }
-                | Paragraph::Footnote { children, .. } => self.mark_paragraphs(children),
+                | Paragraph::Footnote { children, .. } => self.add_paragraphs(children),
                 Paragraph::OrderedList { entries } | Paragraph::UnorderedList { entries } => {
                     for entry in entries {
-                        self.mark_paragraphs(entry);
+                        self.add_paragraphs(entry);
                     }
                 }
-                Paragraph::Checklist { items } => self.mark_checklist(items),
+                Paragraph::Checklist { items } => self.add_checklist(items),
                 Paragraph::Table { rows } => {
                     for cell in rows.iter_mut().flat_map(|row| &mut row.cells) {
-                        self.mark_spans(&mut cell.content);
+                        self.add_spans(&mut cell.content);
                     }
                 }
                 Paragraph::DefinitionList { items } => {
                     for item in items {
                         for term in &mut item.terms {
-                            self.mark_spans(term);
+                            self.add_spans(term);
                         }
-                        self.mark_paragraphs(&mut item.definition);
+                        self.add_paragraphs(&mut item.definition);
                     }
                 }
                 Paragraph::HorizontalRule => {}
@@ -127,28 +203,23 @@ impl Links {
         }
     }
 
-    fn mark_checklist(&mut self, items: &mut [ChecklistItem]) {
+    fn add_checklist(&mut self, items: &mut [ChecklistItem]) {
         for item in items {
-            self.mark_spans(&mut item.content);
-            self.mark_checklist(&mut item.children);
+            self.add_spans(&mut item.content);
+            self.add_checklist(&mut item.children);
         }
     }
 
-    fn mark_spans(&mut self, spans: &mut [Span]) {
+    fn add_spans(&mut self, spans: &mut [Span]) {
         for span in spans {
-            // Marks of the sender would pass one link off as another.
-            span.text.retain(|ch| !MARKS.contains(&ch));
             match &span.link_target {
                 Some(target) if span.style == InlineStyle::Link => {
-                    span.children.iter_mut().for_each(remove_marks);
-                    if let Some(link) = self.add(&text_of(span), target) {
-                        mark_span(span, link);
-                    }
+                    self.add(&text_of(span), target);
                 }
                 _ if span.style == InlineStyle::Footnote => {}
                 _ => {
                     let written_out = self.split_text(&span.text);
-                    self.mark_spans(&mut span.children);
+                    self.add_spans(&mut span.children);
                     if !written_out.is_empty() {
                         span.text.clear();
                         span.children.splice(0..0, written_out);
@@ -165,15 +236,14 @@ impl Links {
         let mut position = 0;
         for range in addresses(text) {
             let address = &text[range.clone()];
-            let Some(link) = self.add(address, address) else {
+            if !self.add(address, address) {
                 continue;
-            };
+            }
             if position < range.start {
                 spans.push(Span::new_text(&text[position..range.start]));
             }
             let mut span = Span::new_styled(InlineStyle::Link).with_link_target(address);
             span.text = address.to_string();
-            mark_span(&mut span, link);
             spans.push(span);
             position = range.end;
         }
@@ -229,131 +299,6 @@ fn addresses(text: &str) -> impl Iterator<Item = Range<usize>> {
         let start_in_text = at + start;
         Some(start_in_text..start_in_text + without_punctuation(&word[start..]).len())
     })
-}
-
-fn remove_marks(span: &mut Span) {
-    span.text.retain(|ch| !MARKS.contains(&ch));
-    span.children.iter_mut().for_each(remove_marks);
-}
-
-/// Put the number of the `link` behind every character of `span`.
-fn mark_span(span: &mut Span, link: usize) {
-    // The first digit is never 0, which tells how many there are.
-    let number = link + 1;
-    let mark: String = (0..=number.ilog2())
-        .rev()
-        .map(|digit| MARKS[number >> digit & 1])
-        .collect();
-    mark_text(span, &mark);
-}
-
-fn mark_text(span: &mut Span, mark: &str) {
-    let mut marked = String::with_capacity(span.text.len() * (1 + mark.len()));
-    let mut chars = span.text.chars().peekable();
-    // Whether there is something to see that the mark can belong to.
-    let mut is_visible = false;
-    while let Some(ch) = chars.next() {
-        marked.push(ch);
-        is_visible = !ch.is_whitespace() && (is_visible || takes_space(ch));
-        // What is made up of several characters stays together.
-        let goes_on = ch == JOINER || chars.peek().is_some_and(|next| !takes_space(*next));
-        if is_visible && !goes_on {
-            marked.push_str(mark);
-        }
-    }
-    span.text = marked;
-    for child in &mut span.children {
-        mark_text(child, mark);
-    }
-}
-
-fn takes_space(ch: char) -> bool {
-    // Control characters have no width, but something is shown in their place.
-    ch.width() != Some(0)
-}
-
-/// Remove the marks from the lines a document was turned into, and tell which
-/// links they were for.
-pub(crate) fn take_marks(lines: &mut [Line<'_>]) -> Vec<LinkPart> {
-    let mut parts: Vec<LinkPart> = Vec::new();
-    for (index, line) in lines.iter_mut().enumerate() {
-        if !line.spans.iter().any(|span| span.content.contains(MARKS)) {
-            continue;
-        }
-        let first = parts.len();
-        let mut add = |chars: &[char], number: usize| {
-            let visible_before = |end: usize| {
-                let visible = chars[..end].iter().rposition(|ch| takes_space(*ch));
-                visible.unwrap_or(end)
-            };
-            let mut start = visible_before(chars.len());
-            while start > 1 && chars[start - 1] == JOINER {
-                start = visible_before(start - 1);
-            }
-            let last = parts[first..]
-                .iter_mut()
-                .rfind(|part| part.link + 1 == number);
-            match last {
-                // Spaces are not marked.
-                Some(part) if is_blank(&chars[part.chars.end..start]) => {
-                    part.chars.end = chars.len();
-                }
-                _ => parts.push(LinkPart {
-                    link: number - 1,
-                    line: index,
-                    chars: start..chars.len(),
-                }),
-            }
-        };
-        let mut chars: Vec<char> = Vec::new();
-        let mut number = 0;
-        for span in &mut line.spans {
-            let mut text = String::with_capacity(span.content.len());
-            for ch in span.content.chars() {
-                if let Some(digit) = MARKS.iter().position(|mark| *mark == ch) {
-                    number = number << 1 | digit;
-                    continue;
-                }
-                if number > 0 {
-                    add(&chars, number);
-                    number = 0;
-                }
-                chars.push(ch);
-                text.push(ch);
-            }
-            span.content = text.into();
-        }
-        if number > 0 {
-            add(&chars, number);
-        }
-    }
-    parts
-}
-
-fn is_blank(chars: &[char]) -> bool {
-    chars
-        .iter()
-        .all(|ch| ch.is_whitespace() || !takes_space(*ch))
-}
-
-/// Where the addresses written out in `lines` are, which are the same as those of
-/// [`Links::add_text`].  The first of them has the number `first`.
-pub(crate) fn find_in_lines(lines: &[Line<'_>], first: usize) -> Vec<LinkPart> {
-    let mut parts = Vec::new();
-    for (index, line) in lines.iter().enumerate() {
-        let text = line.to_string();
-        for range in addresses(&text) {
-            if parse_target(&text[range.clone()]).is_some() {
-                let start = text[..range.start].chars().count();
-                parts.push(LinkPart {
-                    link: first + parts.len(),
-                    line: index,
-                    chars: start..start + text[range].chars().count(),
-                });
-            }
-        }
-    }
-    parts
 }
 
 fn text_of(span: &Span) -> String {
@@ -427,6 +372,7 @@ impl LinkPicker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::style::Style;
     use std::io::Cursor;
 
     fn found(add: impl Fn(&mut Links)) -> Vec<(String, String)> {
@@ -440,7 +386,7 @@ mod tests {
 
     fn in_html(source: &str) -> Vec<(String, String)> {
         let document = tdoc::html::parse(Cursor::new(source)).unwrap();
-        found(|links| links.mark_document(&mut document.clone()))
+        found(|links| links.add_document(&mut document.clone()))
     }
 
     fn in_text(source: &str) -> Vec<String> {
@@ -515,21 +461,17 @@ mod tests {
     /// line by line, and the addresses the links lead to.
     fn laid_out(source: &str, width: u16) -> (Vec<Vec<String>>, Vec<String>) {
         let mut document = tdoc::html::parse(Cursor::new(source)).unwrap();
-        let mut links = Links::default();
-        links.mark_document(&mut document);
+        Links::default().add_document(&mut document);
         let theme = crate::ui::ThemeKind::Dark.into();
-        let mut lines =
-            crate::viewer::render_without_targets(&document, width, theme).expect("some lines");
-        let parts = take_marks(&mut lines);
-        let mut texts = vec![Vec::new(); links.len()];
-        for part in parts {
+        let (mut lines, links) = crate::viewer::render_with_links(&document, width, theme);
+        signatures::dim_marked(&mut lines, Style::new());
+        let mut texts = vec![Vec::new(); links.targets.len()];
+        for part in links.parts {
             let line = lines[part.line].to_string();
-            assert!(!line.contains(MARKS), "{line:?}");
             let text = line.chars().skip(part.chars.start).take(part.chars.len());
             texts[part.link].push(text.collect());
         }
-        let urls = links.into_vec();
-        let urls = urls.into_iter().map(|link| link.url.to_string());
+        let urls = links.targets.iter().map(Url::to_string);
         (texts, urls.collect())
     }
 
@@ -568,59 +510,43 @@ mod tests {
     }
 
     #[test]
-    fn characters_that_belong_together_stay_together() {
-        let family = "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}";
-        let (texts, _) = laid_out(
-            &format!("<p>a<a href='https://a.example/'>{family} e\u{301}\u{2063}!</a>b</p>"),
-            40,
-        );
-        assert_eq!(texts, [[format!("{family} e\u{301}\u{2063}!")]]);
+    fn links_in_signatures_are_found() {
+        let page = "<p>Hi</p><div class=\"gmail_signature\">\u{2063}<a href=\"https://a.example/\">\
+                    My <b>page</b> </a> and <a href=\"https://b.example/\">more</a></div>";
+        let (texts, _) = laid_out(&signatures::mark_in_html(page), 40);
+        assert_eq!(texts, [["My page"], ["more"]]);
     }
 
     #[test]
-    fn a_message_cannot_bring_its_own_marks() {
-        let forged = MARKS[1];
-        let (texts, _) = laid_out(
-            &format!(
-                "<p>good{forged} <a href='#{forged}'></a> \
-                 <a href='https://a.example/'>b{forged}{forged}ad</a></p>"
-            ),
-            40,
-        );
-        assert_eq!(texts, [["bad"]]);
-    }
-
-    #[test]
-    fn addresses_in_lines_have_the_same_numbers() {
-        let text = "https://a.example/ http:// (https://b.example/)\n> ä mailto:c@example.com";
-        let mut links = Links::default();
-        links.add_text(text);
-        let lines: Vec<_> = text.lines().map(Line::raw).collect();
-        let parts = find_in_lines(&lines, 5);
-        assert_eq!(parts.len(), links.len());
+    fn addresses_in_lines_are_found() {
+        let lines = [
+            "https://a.example/ http:// (https://b.example/)",
+            "> ä mailto:c@example.com",
+        ];
+        let mut links = ShownLinks::default();
+        links.append(ShownLinks::in_lines(&lines.map(Line::raw)), 5);
+        links.append(ShownLinks::in_lines(&lines.map(Line::raw)), 7);
+        assert_eq!(links.targets.len(), 6);
         let last = LinkPart {
-            link: 7,
-            line: 1,
+            link: 5,
+            line: 8,
             chars: 4..24,
         };
-        assert_eq!(parts[2], last);
+        assert_eq!(links.parts[5], last);
     }
 
     #[test]
     fn a_shortened_address_still_says_whose_it_is() {
-        let link = |url: &str| Link {
-            text: String::new(),
-            url: Url::parse(url).unwrap(),
-        };
+        let link = |url: &str| Url::parse(url).unwrap();
         let page = link("https://a.example/some/page");
-        assert_eq!(page.address_within(27), "https://a.example/some/page");
-        assert_eq!(page.address_within(20), "https://a.example/s…");
+        assert_eq!(address_within(&page, 27), "https://a.example/some/page");
+        assert_eq!(address_within(&page, 20), "https://a.example/s…");
         for url in [
             "https://www.bank.example@evil.example/login",
             "https://www.bank.example.evil.example/login",
         ] {
-            assert_eq!(link(url).address_within(14), "…evil.example…");
+            assert_eq!(address_within(&link(url), 14), "…evil.example…");
         }
-        assert_eq!(page.address_within(2), "");
+        assert_eq!(address_within(&page, 2), "");
     }
 }

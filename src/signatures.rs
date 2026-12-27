@@ -324,7 +324,7 @@ mod tests {
         let page = "<p>Hello</p><div class=\"gmail_signature\">&nbsp; Rob <b>B</b><br>\
                     <a href=\"https://example.com\">Web</a> site</div><p>Below</p>";
         let document = tdoc::html::parse(Cursor::new(mark_in_html(page).as_ref())).unwrap();
-        let mut lines = render_document(&document, 40, ThemeKind::Dark.into()).unwrap();
+        let mut lines = render_document(&document, 40, ThemeKind::Dark.into());
         dim_marked(&mut lines, Style::new().fg(Color::Gray));
         let text: Vec<_> = lines.iter().map(|line| line.to_string()).collect();
         assert!(text.contains(&"  Rob B".to_string()), "{text:?}");

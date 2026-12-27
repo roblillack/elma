@@ -32,11 +32,11 @@
 <rect x="200" y="100" width="60" height="20" fill="#555753"/>
 <text x="200" y="115" fill="#eeeeec" textLength="60" lengthAdjust="spacingAndGlyphs" xml:space="preserve">[Work]</text>
 <rect x="260" y="100" width="740" height="20" fill="#d3d7cf"/>
-<text x="0" y="155" fill="#3465a4" textLength="110" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Our website</text>
+<text x="0" y="155" fill="#3465a4" textLength="110" lengthAdjust="spacingAndGlyphs" xml:space="preserve" text-decoration="underline">Our website</text>
 <text x="110" y="155" fill="#2e3436" textLength="20" lengthAdjust="spacingAndGlyphs" xml:space="preserve">, </text>
-<text x="130" y="155" fill="#3465a4" textLength="250" lengthAdjust="spacingAndGlyphs" xml:space="preserve">https://example.com/reset</text>
+<text x="130" y="155" fill="#3465a4" textLength="250" lengthAdjust="spacingAndGlyphs" xml:space="preserve" text-decoration="underline">https://example.com/reset</text>
 <text x="380" y="155" fill="#2e3436" textLength="20" lengthAdjust="spacingAndGlyphs" xml:space="preserve">, </text>
-<text x="400" y="155" fill="#3465a4" textLength="30" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Ann</text>
+<text x="400" y="155" fill="#3465a4" textLength="30" lengthAdjust="spacingAndGlyphs" xml:space="preserve" text-decoration="underline">Ann</text>
 <text x="430" y="155" fill="#2e3436" textLength="570" lengthAdjust="spacingAndGlyphs" xml:space="preserve">,                                                        </text>
 <text x="0" y="215" fill="#3465a4" textLength="30" lengthAdjust="spacingAndGlyphs" xml:space="preserve">---</text>
 <text x="0" y="235" fill="#3465a4" textLength="140" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">Message parts:</text>
