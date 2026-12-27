@@ -1,5 +1,5 @@
 //! What becomes of a message that is archived or moved, for every backend to be
-//! held against.  The README has the same as a table.
+//! held against.  `docs/reading.md` has the same as a table.
 
 use crate::model::{ActionType, Folder, MailboxKind};
 use MailboxKind::{AllMail, Archive, Drafts, Inbox, Sent, Spam, Starred, Trash};
