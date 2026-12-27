@@ -27,18 +27,50 @@ Elma differentiates between two different types of actions on messages:
 ### Archive, Spam and Trash
 
 In these folders, the key that moves messages there takes them back to the inbox instead:
-`y` in Archive, `!` in Spam, and `d` in Trash. `u` takes that back, too, and the message
-stays where it is.
+`y` in Archive, `!` in Spam, and `d` in Trash. In _All Mail_, `y` only does so for what is
+not in the inbox. `u` takes that back, too, and the message stays where it is.
+
+### Folders and labels
+
+A message is either in one folder at a time, or it can be in several, which makes them
+labels:
+
+- `gmail` accounts have labels, and so has an `imap` account on a Gmail server.
+- `jmap` accounts have labels if the server allows a message to be in more than one folder
+  (`maxMailboxesPerEmail`).
+- `imap` accounts have folders.
+
+It makes a difference for what happens to a message that you archive with `y` or move with
+`m`:
+
+| | With folders | With labels |
+| --- | --- | --- |
+| Archive, in the Inbox | goes to Archive | leaves the Inbox, keeps its labels |
+| Archive, in a folder of your own or Sent | goes to Archive | leaves the Inbox if it is there, and stays listed |
+| Archive, in Starred or All Mail | goes to Archive, and stays listed | leaves the Inbox if it is there, and stays listed |
+| Move, in the Inbox, a folder of your own or Sent | goes to the other folder | gets the new label instead of that of the open folder |
+| Move, in Starred, All Mail or the results of a search | goes to the other folder | gets the new label, and leaves the Inbox |
+| Archive or move, in Trash or Spam | goes to the other folder | leaves Trash or Spam |
+| Delete or report as spam | goes to Trash or Spam | goes to Trash or Spam, and loses its labels |
+
+With labels, a message has been archived if it is not in the Inbox. The archive is _All
+Mail_ then, which has everything except for spam and trash, and is what `g` `a` opens. JMAP
+servers also have an Archive folder for messages without any label. It is in the list of
+`g` `f`.
+
+On Gmail, what you have sent always stays in Sent.
 
 ### Labels
 
-`l` adds labels to a message and removes them, right away. `Tab` toggles the highlighted
-label, and `Enter` does so and closes the list. A name that is not in the list can be
-created as a new label, with `/` to put it below another one.
+`l` adds labels to a message and removes them. `Tab` toggles the highlighted label, and
+`Enter` does so and closes the list. A name that is not in the list can be created as a new
+label, with `/` to put it below another one.
 
-Labels are the folders of your own, on Gmail and JMAP accounts. The one that is open is
-not listed: use `y` or `m` to take a message out of it. On JMAP accounts, a message that
-loses the last folder it is in goes to the Archive.
+All of this happens right away, except for removing the label of the open folder: that takes
+the message out of the folder, so it is scheduled like a move.
+
+Labels are the folders of your own, on accounts that [have them](#folders-and-labels). On
+JMAP accounts, a message that loses the last folder it is in goes to the Archive.
 
 ## Message flags
 

@@ -19,7 +19,7 @@ These work on the selected message in the list as well as on the open one.
 
 | Key | |
 | --- | --- |
-| `y` | Archive, or move back out of Archive |
+| `y` | Archive, or move back out of Archive. What that does depends on whether the account has [folders or labels](reading.md#folders-and-labels) |
 | `d`, `#`, `Delete`, `Backspace` | Delete, or move back out of Trash |
 | `!` | Move to Spam, or back out of it |
 | `m` | Move to any folder: type part of its name to narrow the list, and press `Enter` |
@@ -34,7 +34,7 @@ Applied right away:
 | `s` | Star or unstar. In the list, `S` does the same |
 | `+`, `=` | Mark as important |
 | `-` | Mark as not important |
-| `l` | Add or remove [labels](reading.md#labels) |
+| `l` | Add or remove [labels](reading.md#labels). Removing that of the open folder is scheduled |
 | `o` | [View the message in the browser](reading.md#viewing-a-message-in-the-browser) |
 | `O` | Open the message, or the folder if there is none, in the [web interface](reading.md#viewing-a-message-in-the-browser) of the account |
 | `\|` | [Pipe the message to a command](reading.md#piping-a-message-to-a-command) |
@@ -105,7 +105,7 @@ Scheduling an action opens the next message.
 | Key | |
 | --- | --- |
 | `g` `i` | Inbox |
-| `g` `a` | Archive |
+| `g` `a` | Archive, or _All Mail_ on [accounts with labels](reading.md#folders-and-labels) |
 | `g` `s` | Starred |
 | `g` `I` | Important |
 | `g` `d` | Drafts |

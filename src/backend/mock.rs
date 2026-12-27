@@ -265,7 +265,7 @@ impl MockBackend {
                         message.labels = vec![folder.name.clone()];
                         message.starred = rng.one_in(8);
                     }
-                    MailboxKind::Inbox => {}
+                    MailboxKind::Inbox | MailboxKind::AllMail => {}
                 }
                 if message.important
                     && !message

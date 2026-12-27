@@ -22,7 +22,7 @@ there is something better, Elma can do more:
 | Archive, Sent, Trash and so on | known | named by the server | named by the server, or guessed |
 | [Search](reading.md#searching) on the server | with Gmail's search operators | full text | full text, slow on some servers |
 | [Search](reading.md#searching) in all folders | yes | yes | no, one folder at a time |
-| Labels | yes | the other folders a message is in | no |
+| [Labels](reading.md#folders-and-labels) | yes | the other folders a message is in | no |
 | Sending | SMTP, already set up | JMAP, nothing to set up | SMTP, to be set up |
 | Copy in Sent | kept by the server | kept by the server | uploaded separately |
 | Your name and signature | from the configuration | also from the server | from the configuration |
