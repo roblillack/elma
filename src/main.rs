@@ -2238,6 +2238,54 @@ mod tests {
     }
 
     #[test]
+    fn the_man_page_has_all_options_and_settings() {
+        let page = include_str!("../docs/elma.1").replace("\\-", "-");
+        // What the entries of its lists are about, such as `Fl -demo` and `Ic theme`.
+        let entries: Vec<&str> = page
+            .lines()
+            .filter_map(|line| line.strip_prefix(".It "))
+            .flat_map(str::split_whitespace)
+            .collect();
+
+        let options = USAGE
+            .lines()
+            .map(str::trim_start)
+            .filter(|line| line.starts_with('-'))
+            .flat_map(|line| line.split([' ', ',']).take_while(|word| *word != "..."))
+            .filter_map(|word| word.strip_prefix('-'))
+            .map(str::to_string);
+
+        // The error for an unknown setting lists those there are.
+        let settings = ["", "[cache]\n", "[pgp]\n", "[[accounts]]\n"]
+            .into_iter()
+            .flat_map(|table| {
+                let error = parse_config(&format!("{table}nonsense = 1")).unwrap_err();
+                let error = error.to_string();
+                let (_, known) = error.split_once("expected").expect("a list of settings");
+                let names = known.split('`').skip(1).step_by(2);
+                names.map(str::to_string).collect::<Vec<_>>()
+            })
+            // Tables, which have sections of their own, and another name for `backend`.
+            .filter(|name| !["accounts", "cache", "colors", "pgp", "type"].contains(&&**name));
+
+        let expected: Vec<String> = options.chain(settings).collect();
+        for name in [
+            "-demo",
+            "D",
+            "-attach",
+            "theme",
+            "content",
+            "signing_key",
+            "token",
+        ] {
+            assert!(expected.iter().any(|it| it == name), "{name} was not found");
+        }
+        for name in expected {
+            assert!(entries.contains(&&*name), "{name} is not in docs/elma.1");
+        }
+    }
+
+    #[test]
     fn the_config_option_needs_a_path() {
         assert!(parse(&["--config"]).is_err());
         assert!(parse(&["--config", "--demo"]).is_err());

@@ -78,6 +78,9 @@ or install Elma with Cargo:
 cargo install elma-tui
 ```
 
+In a checkout of the repository, `make && sudo make install` builds Elma and installs it
+together with its man page and themes.
+
 With Nix, `nix run github:roblillack/elma` runs it without installing anything.
 
 To look around first, open the demo mailbox. It needs neither an account nor a network
@@ -125,6 +128,7 @@ quits.
 - [Writing messages](docs/writing.md): editor, signatures, attachments, and plain text
 - [OpenPGP](docs/openpgp.md): signed and encrypted mail
 - [Colors](docs/colors.md) and [themes](docs/themes.md)
+- [Man page](docs/elma.1): options, settings and files in short
 - [Development](docs/development.md): snapshot tests, and recording the demo
 
 ## License

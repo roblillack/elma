@@ -1,0 +1,429 @@
+.Dd December 28, 2026
+.Dt ELMA 1
+.Os
+.Sh NAME
+.Nm elma
+.Nd terminal-based email client
+.Sh SYNOPSIS
+.Nm
+.Op Fl D | Fl -demo
+.Op Fl -no\-color
+.Op Fl -config Ar path
+.Op Fl -to Ar address
+.Op Fl -cc Ar address
+.Op Fl -bcc Ar address
+.Op Fl -subject Ar text
+.Op Fl -body Ar text
+.Op Fl -attach Ar file
+.Op Ar mailto\-url
+.Nm
+.Fl L | Fl -login
+.Op Ar account
+.Op Fl -config Ar path
+.Nm
+.Fl V | Fl -version
+.Nm
+.Fl h | Fl -help
+.Sh DESCRIPTION
+.Nm
+reads, organizes and sends mail with Gmail, with Fastmail and other JMAP
+servers, and with IMAP servers.
+.Pp
+The accounts are set up in a configuration file, see
+.Sx CONFIGURATION .
+Without any,
+.Nm
+says how to add one, and offers a demo mailbox.
+.Pp
+The options are:
+.Bl -tag -width Ds
+.It Fl D , Fl -demo
+Open a demo mailbox instead of the configured accounts.
+It needs no network connection.
+.It Fl -no\-color
+Draw in bold, faint, underlined and reverse video instead of in color.
+.It Fl -config Ar path
+Read this configuration file instead of the usual one.
+.It Fl L , Fl -login Op Ar account
+Sign in to a JMAP account in the browser, store the token, and exit.
+The
+.Ar account
+is its name or address, and is only needed if there is more than one.
+.It Fl -to Ar address
+Start with a new message to this address.
+.It Fl -cc Ar address
+Start with a new message, with a copy to this address.
+.It Fl -bcc Ar address
+Start with a new message, with a blind copy to this address.
+.It Fl -subject Ar text
+Start with a new message with this subject.
+.It Fl -body Ar text
+Start with a new message with this text.
+.It Fl -attach Ar file
+Start with a new message with this file attached.
+.It Fl V , Fl -version
+Show the version.
+.It Fl h , Fl -help
+Show a summary of the options.
+.El
+.Pp
+The options for a new message can be combined, also with a
+.Ar mailto\-url ,
+and all but
+.Fl -subject
+and
+.Fl -body
+can be repeated.
+Nothing is sent until you do so in
+.Nm .
+.Sh KEYS
+These are the most important keys.
+.Ic \&?
+lists all of them for the current view, and
+.Ic \&.
+opens a menu of what can be done with a message.
+.Bl -tag -width "Ctrl+Q"
+.It Ic Enter
+Open the selected message.
+.It Ic Esc
+Close the message, or end the search.
+.It Ic j , k
+Go to the next or previous message.
+.It Ic y
+Archive.
+.It Ic d
+Delete.
+.It Ic \&!
+Report as spam.
+.It Ic m
+Move to another folder.
+.It Ic u
+In the message list, take back what is scheduled for the message.
+.It Ic $
+Commit everything that is scheduled.
+Archiving, deleting, moving and reporting as spam wait for this.
+.It Ic s
+Star or unstar.
+.It Ic l
+Add or remove labels.
+.It Ic /
+Search.
+.Ic Tab
+switches between filtering the list and searching on the server.
+.It Ic c
+Compose a new message.
+.It Ic r , a , f
+Reply, reply to all, or forward.
+.It Ic Ctrl+X
+Send the message being composed.
+.It Ic g
+Go to another mailbox.
+.It Ic G
+Go to another account.
+.It Ic Ctrl+Q
+Quit.
+.El
+.Sh CONFIGURATION
+The configuration file is in TOML format.
+A setting that
+.Nm
+does not know is an error.
+.Pp
+These go at the top of the file, before any table:
+.Bl -tag -width Ds
+.It Ic theme
+.Qq default ,
+.Qq mono
+for no color, or the name of a theme:
+.Qq catppuccin ,
+.Qq dracula ,
+.Qq gruvbox ,
+.Qq nord ,
+.Qq solarized ,
+.Qq tokyo\-night ,
+or one of your own.
+.It Ic background
+The background of the terminal:
+.Qq dark ,
+.Qq light ,
+or
+.Qq auto
+to ask the terminal.
+Default:
+.Qq auto .
+.It Ic mouse
+Whether to use the mouse.
+Default: true.
+.It Ic threads
+Whether the message list shows threads.
+Default: true.
+.It Ic thread_order
+.Qq latest
+if an answer moves its thread to the end of the list, or
+.Qq first
+if the thread stays where it started.
+Default:
+.Qq latest .
+.It Ic fold_threads
+Whether threads start out folded.
+Default: false.
+.It Ic thread_map
+Whether an open message shows a map of its thread.
+Default: true.
+.It Ic editor
+The command to edit messages with, instead of
+.Ev VISUAL
+or
+.Ev EDITOR .
+.It Ic editor_format
+What the editor gets:
+.Qq markdown
+or
+.Qq html .
+Default:
+.Qq markdown .
+.It Ic plain_text_lists
+A list of addresses that get plain text without HTML.
+.Qq @example.org
+stands for all addresses there.
+.El
+.Ss Accounts
+Every account is an
+.Ic [[accounts]]
+table of its own.
+.Bl -tag -width Ds
+.It Ic backend
+.Qq gmail ,
+.Qq jmap ,
+.Qq imap ,
+or
+.Qq demo
+for made-up messages.
+Can also be written as
+.Ic type .
+.It Ic name
+What the account is called within
+.Nm .
+.It Ic display_name
+Your name, as recipients see it.
+JMAP accounts use the one set on the server.
+.It Ic email
+The address of the account.
+.It Ic username
+What to sign in with, if it is not the address.
+.It Ic password
+The password.
+Gmail needs an app password.
+.It Ic password_command
+A command that prints the password, instead of
+.Ic password .
+.It Ic signature
+A file with the signature, in HTML if its name ends in
+.Pa .html
+or
+.Pa .htm ,
+and in plain text otherwise.
+Relative paths start at the folder of the configuration file.
+.It Ic signature_text
+A file with the signature for the plain text version of a message.
+.El
+.Pp
+For
+.Qq imap
+accounts:
+.Bl -tag -width Ds
+.It Ic imap_host , smtp_host
+The servers to read mail from and to send it through.
+Both are required.
+.It Ic imap_port , smtp_port
+Default: 993 and 465, or 143 and 587 without
+.Qq tls .
+.It Ic imap_security , smtp_security
+.Qq tls ,
+.Qq starttls ,
+or
+.Qq none
+for a connection without encryption.
+Default:
+.Qq starttls
+on ports 143 and 587,
+.Qq tls
+on all others.
+.It Ic smtp_username , smtp_password , smtp_password_command
+For an SMTP server that wants something else than the IMAP server.
+.El
+.Pp
+For
+.Qq jmap
+accounts, which sign in through the browser if there is neither a password
+nor a token:
+.Bl -tag -width Ds
+.It Ic url
+The host or the session object of the server.
+Default: Fastmail.
+.It Ic token
+An API token.
+.It Ic token_command
+A command that prints the token, instead of
+.Ic token .
+.It Ic auth
+How to sign in, if there is more than one way:
+.Qq oauth ,
+.Qq password
+or
+.Qq token .
+.It Ic scopes
+A list of OAuth scopes to ask for, if
+.Nm
+does not find the right one.
+.It Ic redirect_hosts
+A list of other hosts that the server may redirect to.
+.It Ic web_message_url , web_folder_url
+Addresses of the web interface, with placeholders such as
+.Li {folder_id}
+and
+.Li {thread_id} .
+Not needed for Fastmail.
+.El
+.Ss Cache
+In the
+.Ic [cache]
+table:
+.Bl -tag -width Ds
+.It Ic headers
+Whether to keep what the message list shows.
+Without it, no messages are kept, either.
+Default: true.
+.It Ic content
+Whether to keep the messages you have opened, or up to which size, such as
+.Qq 500 MB .
+Default: true.
+.El
+.Ss OpenPGP
+OpenPGP is on if there is a GnuPG home directory.
+In the
+.Ic [pgp]
+table:
+.Bl -tag -width Ds
+.It Ic enabled
+Set to false to turn OpenPGP off.
+.It Ic gnupg_home
+The home directory of GnuPG, instead of
+.Ev GNUPGHOME
+or
+.Pa \(ti/.gnupg .
+.It Ic use_agent
+Whether to use
+.Xr gpg\-agent 1 .
+Default: true.
+.It Ic pinentry
+.Qq agent
+to have the agent ask for passphrases, instead of
+.Nm .
+.It Ic keys
+A list of additional files with public or secret keys.
+.It Ic signing_key
+The fingerprint of the key to sign with, instead of the one for your address.
+.It Ic sign , encrypt
+Whether to sign or encrypt new messages by default.
+Default: false.
+.El
+.Ss Colors
+The
+.Ic [colors.dark]
+and
+.Ic [colors.light]
+tables change single colors of the theme.
+The names of all colors are in the online documentation, see
+.Sx SEE ALSO .
+.Sh ENVIRONMENT
+.Bl -tag -width Ds
+.It Ev VISUAL , EDITOR
+The editor for messages, if none is configured.
+.Ev VISUAL
+comes first.
+Default:
+.Xr vi 1 .
+.It Ev NO_COLOR
+If set and not empty, the same as
+.Fl -no\-color .
+.It Ev COLORFGBG
+Used to tell a dark from a light background, if the terminal does not say.
+.It Ev GNUPGHOME
+The home directory of GnuPG.
+.It Ev XDG_CONFIG_HOME , XDG_STATE_HOME , XDG_CACHE_HOME
+Used instead of
+.Pa \(ti/.config ,
+.Pa \(ti/.local/state
+and
+.Pa \(ti/.cache ,
+see
+.Sx FILES .
+.It Ev XDG_DATA_DIRS
+Folders with themes for all users, in
+.Pa elma/themes .
+.It Ev XDG_DOWNLOAD_DIR
+Where to save attachments, instead of
+.Pa \(ti/Downloads .
+.El
+.Sh FILES
+.Bl -tag -width Ds
+.It Pa \(ti/.config/elma/config.toml
+The configuration.
+If it has a password or token in it, only you should be able to read it.
+.It Pa \(ti/.config/elma/themes/
+Your own themes.
+.It Pa \(ti/.local/state/elma/recipients.toml
+People you have written to.
+.It Pa \(ti/.local/state/elma/commands
+Commands you have piped messages to.
+.It Pa \(ti/.local/state/elma/oauth.toml
+Tokens of JMAP accounts.
+.It Pa \(ti/.cache/elma/
+The cache.
+Can be deleted while
+.Nm
+is not running.
+.It Pa \(ti/.signature
+The signature of accounts that have no other one.
+.El
+.Pp
+.Pa \(ti/.elmarc
+and
+.Pa \(ti/.elma ,
+from before version 0.5, are still used as long as the new files do not exist.
+.Sh EXAMPLES
+Try
+.Nm
+without an account:
+.Pp
+.Dl $ elma \-\-demo
+.Pp
+A configuration for Gmail, with the password from a password manager, and for
+Fastmail:
+.Bd -literal -offset indent
+[[accounts]]
+name = "Private"
+backend = "gmail"
+email = "user@gmail.com"
+password_command = "pass show mail/gmail"
+
+[[accounts]]
+name = "Fastmail"
+backend = "jmap"
+username = "user@fastmail.com"
+.Ed
+.Pp
+Start with a new message:
+.Bd -literal -offset indent
+$ elma \-\-to ada@example.com \-\-subject Minutes \-\-attach minutes.pdf
+$ elma "mailto:ada@example.com?subject=Minutes"
+.Ed
+.Sh SEE ALSO
+.Xr gpg 1 ,
+.Xr gpg\-agent 1
+.Pp
+Documentation:
+.Lk https://github.com/roblillack/elma/tree/master/docs
+.Sh AUTHORS
+.An Rob Lillack Aq Mt rob@lillack.net

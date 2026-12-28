@@ -31,6 +31,7 @@
               ./src
               ./examples
               ./themes
+              ./docs/elma.1
             ];
           };
 
@@ -38,6 +39,7 @@
 
           postInstall = ''
             install -Dm644 themes/*.toml -t $out/share/elma/themes
+            install -Dm644 docs/elma.1 -t $out/share/man/man1
           '';
 
           meta = {

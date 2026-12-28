@@ -10,6 +10,13 @@ While pre-1.0, the minor version is bumped for breaking changes.
 
 ## [Unreleased] - ReleaseDate
 
+### Added
+
+- A man page, `elma(1)`, with the options, settings, files and most important
+  keys. (#238)
+- `make && sudo make install` installs Elma from a checkout of the repository,
+  together with the man page and the themes. (#238)
+
 ### Fixed
 
 - An unknown argument on the command line is an error: the exit status is 1
