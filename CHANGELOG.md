@@ -10,6 +10,11 @@ While pre-1.0, the minor version is bumped for breaking changes.
 
 ## [Unreleased] - ReleaseDate
 
+### Fixed
+
+- The link on the welcome screen leads to the documentation of the configuration
+  again.
+
 ## [0.6.0] - 2026-12-28
 
 ### Added

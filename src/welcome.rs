@@ -10,7 +10,10 @@ backend = "gmail"
 email = "user@gmail.com"
 password = "app-specific-password""#;
 
-const DOCUMENTATION: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "#running");
+const DOCUMENTATION: &str = concat!(
+    env!("CARGO_PKG_REPOSITORY"),
+    "/blob/master/docs/configuration.md"
+);
 
 /// The keys of the welcome screen.
 pub(crate) const HINTS: [(&str, &str); 2] = [("d", "Try the demo"), ("q", "Quit")];
