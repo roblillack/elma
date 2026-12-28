@@ -13,7 +13,7 @@ While pre-1.0, the minor version is bumped for breaking changes.
 ### Fixed
 
 - The link on the welcome screen leads to the documentation of the configuration
-  again.
+  again. (#240)
 
 ## [0.6.0] - 2026-12-28
 
