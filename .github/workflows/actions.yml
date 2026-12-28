@@ -202,10 +202,10 @@ jobs:
           changelog: CHANGELOG.md
           token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Upload binaries and man page
+      - name: Upload binaries
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release upload "${{ github.ref_name }}" \
             --repo "${{ github.repository }}" \
-            release/* docs/elma.1
+            release/*

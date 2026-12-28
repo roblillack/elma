@@ -13,7 +13,9 @@ While pre-1.0, the minor version is bumped for breaking changes.
 ### Added
 
 - A man page, `elma(1)`, with the options, settings, files and most important
-  keys. It is installed with Nix, and part of the release downloads. (#238)
+  keys. (#238)
+- `make && sudo make install` installs Elma from a checkout of the repository,
+  together with the man page and the themes. (#238)
 
 ## [0.6.0] - 2026-12-28
 
