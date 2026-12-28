@@ -125,6 +125,8 @@ quits.
 - [Writing messages](docs/writing.md): editor, signatures, attachments, and plain text
 - [OpenPGP](docs/openpgp.md): signed and encrypted mail
 - [Colors](docs/colors.md) and [themes](docs/themes.md)
+- [Man page](docs/elma.1): options, settings and files in short. Cargo does not install it;
+  copy it to `~/.local/share/man/man1/` for `man elma` to find it
 - [Development](docs/development.md): snapshot tests, and recording the demo
 
 ## License
