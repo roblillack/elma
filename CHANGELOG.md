@@ -10,6 +10,8 @@ While pre-1.0, the minor version is bumped for breaking changes.
 
 ## [Unreleased] - ReleaseDate
 
+## [0.6.1] - 2026-12-28
+
 ### Added
 
 - A man page, `elma(1)`, with the options, settings, files and most important
@@ -341,7 +343,8 @@ Initial release, with Gmail and JMAP accounts, several of them at once:
 - `--demo` shows a mailbox to try Elma without an account.
 
 <!-- next-url -->
-[Unreleased]: https://github.com/roblillack/elma/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/roblillack/elma/compare/v0.6.1...HEAD
+[0.6.1]: https://github.com/roblillack/elma/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/roblillack/elma/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/roblillack/elma/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/roblillack/elma/compare/v0.3.0...v0.4.0
