@@ -74,7 +74,7 @@ fn main() -> Result<()> {
     let options = match parse_args(std::env::args().skip(1))? {
         Invocation::Run(options) => options,
         Invocation::Help => {
-            print_usage();
+            println!("{USAGE}");
             return Ok(());
         }
         Invocation::Version => {
@@ -82,9 +82,8 @@ fn main() -> Result<()> {
             return Ok(());
         }
         Invocation::Unknown(arg) => {
-            eprintln!("Unknown argument: {arg}");
-            print_usage();
-            return Ok(());
+            eprintln!("Unknown argument: {arg}\n\n{USAGE}");
+            std::process::exit(1);
         }
     };
     let Options {
@@ -437,10 +436,6 @@ OPTIONS:
                            (--to, --cc, --bcc and --attach can be repeated)
     -V, --version          Show the version
     -h, --help             Show this help message";
-
-fn print_usage() {
-    println!("{USAGE}");
-}
 
 /// The accounts to open, usable or not.
 struct Accounts {
