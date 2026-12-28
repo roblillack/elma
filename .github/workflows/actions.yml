@@ -178,6 +178,9 @@ jobs:
     needs: build
     if: startsWith(github.ref, 'refs/tags/v')
     steps:
+      - name: Checkout code
+        uses: actions/checkout@v3
+
       - name: Download artifacts
         uses: actions/download-artifact@v4
         with:
@@ -185,11 +188,24 @@ jobs:
           merge-multiple: true
           path: release
 
-      - name: Create GitHub release
-        uses: softprops/action-gh-release@v1
+      # GitHub renders each newline of a release body as a hard line break.
+      - name: Unwrap changelog lines
+        run: |
+          perl .github/scripts/unwrap-markdown.pl < CHANGELOG.md > "$RUNNER_TEMP/CHANGELOG.md"
+          mv "$RUNNER_TEMP/CHANGELOG.md" CHANGELOG.md
+
+      # The release body is the section of the tag's version in CHANGELOG.md.
+      # Without one, this fails instead of publishing an empty release.
+      - name: Create GitHub release with changelog notes
+        uses: taiki-e/create-gh-release-action@v1
         with:
-          files: release/**
-          name: ${{ github.ref_name }}
-          fail_on_unmatched_files: true
+          changelog: CHANGELOG.md
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Upload binaries
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "${{ github.ref_name }}" \
+            --repo "${{ github.repository }}" \
+            release/*
