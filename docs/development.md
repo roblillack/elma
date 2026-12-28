@@ -64,3 +64,14 @@ The pictures of the [themes](themes.md) are taken the same way, and end up in
 ```bash
 cargo run --release --example demo --features recorder -- themes
 ```
+
+## Releases
+
+Changes that users notice are described under `[Unreleased]` in
+[`CHANGELOG.md`](../CHANGELOG.md), as part of the pull request.
+
+`cargo release minor --execute` makes a release with
+[cargo-release](https://github.com/crate-ci/cargo-release), which turns that
+section into the one of the new version. Without `--execute`, the command only
+shows what would happen. Once the tag is pushed and the binaries are built, the
+section is published as the notes of the GitHub release.
