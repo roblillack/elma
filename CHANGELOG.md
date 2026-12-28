@@ -17,6 +17,11 @@ While pre-1.0, the minor version is bumped for breaking changes.
 - `make && sudo make install` installs Elma from a checkout of the repository,
   together with the man page and the themes. (#238)
 
+### Fixed
+
+- An unknown argument on the command line is an error: the exit status is 1
+  instead of 0, and the help goes to standard error. (#239)
+
 ## [0.6.0] - 2026-12-28
 
 ### Added
