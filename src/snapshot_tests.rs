@@ -128,7 +128,7 @@ fn welcome_screen() {
     for needle in [
         "/home/ada/.config/elma/config.toml",
         "backend = \"gmail\"",
-        "#running",
+        "/docs/configuration.md",
     ] {
         assert!(screen.contains(needle), "{needle:?} is missing:\n{screen}");
     }

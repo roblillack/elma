@@ -14,6 +14,8 @@ While pre-1.0, the minor version is bumped for breaking changes.
 
 - An unknown argument on the command line is an error: the exit status is 1
   instead of 0, and the help goes to standard error. (#239)
+- The link on the welcome screen leads to the documentation of the configuration
+  again. (#240)
 
 ## [0.6.0] - 2026-12-28
 
