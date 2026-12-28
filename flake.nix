@@ -34,11 +34,7 @@
             ];
           };
 
-          cargoLock = {
-            lockFile = ./Cargo.lock;
-            # For dependencies that are not from crates.io.
-            allowBuiltinFetchGit = true;
-          };
+          cargoLock.lockFile = ./Cargo.lock;
 
           postInstall = ''
             install -Dm644 themes/*.toml -t $out/share/elma/themes
