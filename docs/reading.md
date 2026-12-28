@@ -237,8 +237,9 @@ Inbox 12/340 • ↩ • 2 scheduled      text/html (2 of 2) • 17K • 3 attac
   do not count.
 - The lines that are on screen. Headers that stay in place do not count.
 
-In a narrow window, the less important of these are left out. Messages about what you just
-did take the place of what is at the left, until you press the next key.
+In a narrow window, the less important of these are left out. The address of a highlighted
+[link](#links) takes the place of what is at the left. So do messages about what you just
+did, until you press the next key.
 
 ## The parts of a message
 
@@ -295,8 +296,13 @@ sender.
 
 ## Links
 
-`L` in an open message lists its links, with the full address of the selected one. `Enter`
-opens it in the browser or, if it is an email address, starts a message to it.
+Links are underlined. `Tab` and `Shift+Tab` in an open message go through them, starting
+with those on the screen. The status bar shows where the highlighted one leads. `Enter`
+opens it in the browser or, if it is an email address, starts a message to it. `c` copies
+its address, and `Esc` removes the highlight.
+
+`L` lists all links, with the full address of the selected one. `Enter` and `c` do the same
+there.
 
 ## Unsubscribing
 
@@ -324,7 +330,7 @@ servers](backends.md#jmap-accounts) whose addresses are configured.
 links and formatting and without the line breaks of the terminal. Plain text is copied as
 it is.
 
-Elma uses the `OSC 52` escape sequence for that, which also works over SSH if
+Elma uses the `OSC 52` escape sequence for that and for links, which also works over SSH if
 your terminal supports it. In case it does not, `wl-copy`, `xclip`, `xsel` or
 `pbcopy` get the text as well, if they are installed and you are not connected
 over SSH. In tmux, `tmux load-buffer -w` passes it on to the terminal.

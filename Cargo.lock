@@ -92,19 +92,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ansi-to-tui"
-version = "9.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "818397e178e5f9b7a55c5256f319be4a326c778d0af6184152a876a1a97aca84"
-dependencies = [
- "lru",
- "nom",
- "ratatui-core",
- "smallvec",
- "thiserror 2.0.21",
-]
-
-[[package]]
 name = "anyhow"
 version = "1.0.104"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1081,7 +1068,6 @@ dependencies = [
 name = "elma-tui"
 version = "0.5.0"
 dependencies = [
- "ansi-to-tui",
  "anyhow",
  "async-imap",
  "base64 0.22.1",
@@ -3835,9 +3821,9 @@ checksum = "55937e1799185b12863d447f42597ed69d9928686b8d88a1df17376a097d8369"
 
 [[package]]
 name = "tdoc"
-version = "0.14.0"
+version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "43e97c0aae852b26995e826617c5b38dcb6d9aadb9646e52d75d887558c46b91"
+checksum = "10b8363191d4f18e1a6f06a7a1c2f6566c34cc8517988d22d0ac07e7a8d3eab3"
 dependencies = [
  "html-escape",
  "indexmap",

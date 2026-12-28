@@ -32,25 +32,21 @@
 <rect x="200" y="100" width="60" height="20" fill="#d3d7cf"/>
 <text x="200" y="115" fill="#2e3436" textLength="60" lengthAdjust="spacingAndGlyphs" xml:space="preserve">[Work]</text>
 <rect x="260" y="100" width="740" height="20" fill="#555753"/>
-<text x="0" y="155" fill="#729fcf" textLength="110" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Our website</text>
-<text x="110" y="155" fill="#d3d7cf" textLength="30" lengthAdjust="spacingAndGlyphs" xml:space="preserve">¹, </text>
-<text x="140" y="155" fill="#729fcf" textLength="250" lengthAdjust="spacingAndGlyphs" xml:space="preserve">https://example.com/reset</text>
-<text x="390" y="155" fill="#d3d7cf" textLength="30" lengthAdjust="spacingAndGlyphs" xml:space="preserve">², </text>
-<text x="420" y="155" fill="#729fcf" textLength="30" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Ann</text>
-<text x="450" y="155" fill="#d3d7cf" textLength="550" lengthAdjust="spacingAndGlyphs" xml:space="preserve">³,                                                     </text>
-<text x="0" y="195" fill="#d3d7cf" textLength="20" lengthAdjust="spacingAndGlyphs" xml:space="preserve">¹ </text>
-<text x="20" y="195" fill="#729fcf" textLength="240" lengthAdjust="spacingAndGlyphs" xml:space="preserve">https://www.example.com/</text>
-<text x="0" y="215" fill="#d3d7cf" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">²                                                                                                   </text>
-<text x="0" y="235" fill="#729fcf" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">https://example.com.login.evil.example/reset?token=0123456789012345678901234567890123456789012345678</text>
-<text x="0" y="255" fill="#729fcf" textLength="100" lengthAdjust="spacingAndGlyphs" xml:space="preserve">9012345678</text>
+<text x="0" y="155" fill="#729fcf" textLength="110" lengthAdjust="spacingAndGlyphs" xml:space="preserve" text-decoration="underline">Our website</text>
+<text x="110" y="155" fill="#d3d7cf" textLength="20" lengthAdjust="spacingAndGlyphs" xml:space="preserve">, </text>
+<text x="130" y="155" fill="#729fcf" textLength="250" lengthAdjust="spacingAndGlyphs" xml:space="preserve" text-decoration="underline">https://example.com/reset</text>
+<text x="380" y="155" fill="#d3d7cf" textLength="20" lengthAdjust="spacingAndGlyphs" xml:space="preserve">, </text>
+<text x="400" y="155" fill="#729fcf" textLength="30" lengthAdjust="spacingAndGlyphs" xml:space="preserve" text-decoration="underline">Ann</text>
+<text x="430" y="155" fill="#d3d7cf" textLength="570" lengthAdjust="spacingAndGlyphs" xml:space="preserve">,                                                        </text>
+<text x="0" y="215" fill="#34e2e2" textLength="30" lengthAdjust="spacingAndGlyphs" xml:space="preserve">---</text>
+<text x="0" y="235" fill="#34e2e2" textLength="140" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">Message parts:</text>
+<text x="0" y="255" fill="#34e2e2" textLength="100" lengthAdjust="spacingAndGlyphs" xml:space="preserve">- text/htm</text>
 <rect x="100" y="240" width="10" height="20" fill="#d3d7cf"/>
 <text x="100" y="255" fill="#555753" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">┌</text>
 <rect x="110" y="240" width="70" height="20" fill="#d3d7cf"/>
 <text x="110" y="255" fill="#3465a4" textLength="70" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold"> Links </text>
 <rect x="180" y="240" width="720" height="20" fill="#d3d7cf"/>
 <text x="180" y="255" fill="#555753" textLength="720" lengthAdjust="spacingAndGlyphs" xml:space="preserve">───────────────────────────────────────────────────────────────────────┐</text>
-<text x="0" y="275" fill="#d3d7cf" textLength="20" lengthAdjust="spacingAndGlyphs" xml:space="preserve">³ </text>
-<text x="20" y="275" fill="#729fcf" textLength="80" lengthAdjust="spacingAndGlyphs" xml:space="preserve">mailto:a</text>
 <rect x="100" y="260" width="10" height="20" fill="#d3d7cf"/>
 <text x="100" y="275" fill="#555753" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="110" y="260" width="780" height="20" fill="#d3d7cf"/>
@@ -71,13 +67,11 @@
 <text x="110" y="315" fill="#2e3436" textLength="780" lengthAdjust="spacingAndGlyphs" xml:space="preserve">   Ann                                                                        </text>
 <rect x="890" y="300" width="10" height="20" fill="#d3d7cf"/>
 <text x="890" y="315" fill="#555753" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<text x="0" y="335" fill="#34e2e2" textLength="30" lengthAdjust="spacingAndGlyphs" xml:space="preserve">---</text>
 <rect x="100" y="320" width="10" height="20" fill="#d3d7cf"/>
 <text x="100" y="335" fill="#555753" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="110" y="320" width="780" height="20" fill="#d3d7cf"/>
 <rect x="890" y="320" width="10" height="20" fill="#d3d7cf"/>
 <text x="890" y="335" fill="#555753" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<text x="0" y="355" fill="#34e2e2" textLength="100" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">Message pa</text>
 <rect x="100" y="340" width="10" height="20" fill="#d3d7cf"/>
 <text x="100" y="355" fill="#555753" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="110" y="340" width="90" height="20" fill="#d3d7cf"/>
@@ -88,7 +82,6 @@
 <text x="500" y="355" fill="#2e3436" textLength="390" lengthAdjust="spacingAndGlyphs" xml:space="preserve">/reset?token=0123456789012345678901234 </text>
 <rect x="890" y="340" width="10" height="20" fill="#d3d7cf"/>
 <text x="890" y="355" fill="#555753" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
-<text x="0" y="375" fill="#34e2e2" textLength="100" lengthAdjust="spacingAndGlyphs" xml:space="preserve">- text/htm</text>
 <rect x="100" y="360" width="10" height="20" fill="#d3d7cf"/>
 <text x="100" y="375" fill="#555753" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│</text>
 <rect x="110" y="360" width="780" height="20" fill="#d3d7cf"/>
@@ -111,14 +104,21 @@
 <rect x="310" y="380" width="40" height="20" fill="#d3d7cf"/>
 <text x="310" y="395" fill="#2e3436" textLength="40" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Open</text>
 <rect x="350" y="380" width="20" height="20" fill="#d3d7cf"/>
-<rect x="370" y="380" width="30" height="20" fill="#d3d7cf"/>
-<text x="370" y="395" fill="#cc0000" textLength="30" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">Esc</text>
-<rect x="400" y="380" width="10" height="20" fill="#d3d7cf"/>
-<text x="400" y="395" fill="#555753" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">:</text>
-<rect x="410" y="380" width="50" height="20" fill="#d3d7cf"/>
-<text x="410" y="395" fill="#2e3436" textLength="50" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Close</text>
-<rect x="460" y="380" width="440" height="20" fill="#d3d7cf"/>
-<text x="460" y="395" fill="#555753" textLength="440" lengthAdjust="spacingAndGlyphs" xml:space="preserve">───────────────────────────────────────────┘</text>
+<rect x="370" y="380" width="10" height="20" fill="#d3d7cf"/>
+<text x="370" y="395" fill="#cc0000" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">c</text>
+<rect x="380" y="380" width="10" height="20" fill="#d3d7cf"/>
+<text x="380" y="395" fill="#555753" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">:</text>
+<rect x="390" y="380" width="40" height="20" fill="#d3d7cf"/>
+<text x="390" y="395" fill="#2e3436" textLength="40" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Copy</text>
+<rect x="430" y="380" width="20" height="20" fill="#d3d7cf"/>
+<rect x="450" y="380" width="30" height="20" fill="#d3d7cf"/>
+<text x="450" y="395" fill="#cc0000" textLength="30" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">Esc</text>
+<rect x="480" y="380" width="10" height="20" fill="#d3d7cf"/>
+<text x="480" y="395" fill="#555753" textLength="10" lengthAdjust="spacingAndGlyphs" xml:space="preserve">:</text>
+<rect x="490" y="380" width="50" height="20" fill="#d3d7cf"/>
+<text x="490" y="395" fill="#2e3436" textLength="50" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Close</text>
+<rect x="540" y="380" width="360" height="20" fill="#d3d7cf"/>
+<text x="540" y="395" fill="#555753" textLength="360" lengthAdjust="spacingAndGlyphs" xml:space="preserve">───────────────────────────────────┘</text>
 <rect x="0" y="620" width="1000" height="20" fill="#d3d7cf"/>
-<text x="0" y="635" fill="#2e3436" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Inbox 11/11 • ⊛                                                text/html • 18K • Line 1-13/13 (100%)</text>
+<text x="0" y="635" fill="#2e3436" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Inbox 11/11 • ⊛                                                  text/html • 18K • Line 1-7/7 (100%)</text>
 </svg>

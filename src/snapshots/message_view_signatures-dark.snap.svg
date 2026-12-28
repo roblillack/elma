@@ -39,21 +39,19 @@
 <text x="0" y="175" fill="#d3d7cf" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">See you on Monday!                                                                                  </text>
 <text x="0" y="215" fill="#d3d7cf" textLength="120" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold" opacity="0.6">Ada Lovelace</text>
 <text x="0" y="235" fill="#d3d7cf" textLength="180" lengthAdjust="spacingAndGlyphs" xml:space="preserve" opacity="0.6">Analytical Engines</text>
-<text x="0" y="255" fill="#729fcf" textLength="110" lengthAdjust="spacingAndGlyphs" xml:space="preserve" opacity="0.6">example.com</text>
-<text x="110" y="255" fill="#d3d7cf" textLength="890" lengthAdjust="spacingAndGlyphs" xml:space="preserve">¹                                                                                        </text>
+<text x="0" y="255" fill="#729fcf" textLength="110" lengthAdjust="spacingAndGlyphs" xml:space="preserve" text-decoration="underline" opacity="0.6">example.com</text>
 <text x="0" y="295" fill="#d3d7cf" textLength="20" lengthAdjust="spacingAndGlyphs" xml:space="preserve" opacity="0.6">▌ </text>
 <text x="20" y="295" fill="#d3d7cf" textLength="980" lengthAdjust="spacingAndGlyphs" xml:space="preserve">When?                                                                                             </text>
 <text x="0" y="315" fill="#d3d7cf" textLength="20" lengthAdjust="spacingAndGlyphs" xml:space="preserve" opacity="0.6">▌ </text>
 <text x="0" y="335" fill="#d3d7cf" textLength="70" lengthAdjust="spacingAndGlyphs" xml:space="preserve" opacity="0.6">▌ Grace</text>
-<text x="0" y="375" fill="#d3d7cf" textLength="20" lengthAdjust="spacingAndGlyphs" xml:space="preserve">¹ </text>
-<text x="20" y="375" fill="#729fcf" textLength="190" lengthAdjust="spacingAndGlyphs" xml:space="preserve">https://example.com</text>
-<text x="0" y="435" fill="#d3d7cf" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Monday it is.                                                                                       </text>
-<text x="0" y="475" fill="#d3d7cf" textLength="30" lengthAdjust="spacingAndGlyphs" xml:space="preserve" opacity="0.6">-- </text>
-<text x="0" y="495" fill="#d3d7cf" textLength="50" lengthAdjust="spacingAndGlyphs" xml:space="preserve" opacity="0.6">Grace</text>
-<text x="0" y="535" fill="#d3d7cf" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Ada wrote:                                                                                          </text>
-<text x="0" y="575" fill="#729fcf" textLength="100" lengthAdjust="spacingAndGlyphs" xml:space="preserve">&gt; See you!</text>
-<text x="0" y="595" fill="#d3d7cf" textLength="50" lengthAdjust="spacingAndGlyphs" xml:space="preserve" opacity="0.6">&gt; -- </text>
-<text x="0" y="615" fill="#d3d7cf" textLength="50" lengthAdjust="spacingAndGlyphs" xml:space="preserve" opacity="0.6">&gt; Ada</text>
+<text x="0" y="395" fill="#d3d7cf" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Monday it is.                                                                                       </text>
+<text x="0" y="435" fill="#d3d7cf" textLength="30" lengthAdjust="spacingAndGlyphs" xml:space="preserve" opacity="0.6">-- </text>
+<text x="0" y="455" fill="#d3d7cf" textLength="50" lengthAdjust="spacingAndGlyphs" xml:space="preserve" opacity="0.6">Grace</text>
+<text x="0" y="495" fill="#d3d7cf" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Ada wrote:                                                                                          </text>
+<text x="0" y="535" fill="#729fcf" textLength="100" lengthAdjust="spacingAndGlyphs" xml:space="preserve">&gt; See you!</text>
+<text x="0" y="555" fill="#d3d7cf" textLength="50" lengthAdjust="spacingAndGlyphs" xml:space="preserve" opacity="0.6">&gt; -- </text>
+<text x="0" y="575" fill="#d3d7cf" textLength="50" lengthAdjust="spacingAndGlyphs" xml:space="preserve" opacity="0.6">&gt; Ada</text>
+<text x="0" y="615" fill="#34e2e2" textLength="30" lengthAdjust="spacingAndGlyphs" xml:space="preserve">---</text>
 <rect x="0" y="620" width="1000" height="20" fill="#d3d7cf"/>
-<text x="0" y="635" fill="#2e3436" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Inbox 11/11 • ⊛                                         text/html (2 of 2) • 18K • Line 1-24/29 (0%)</text>
+<text x="0" y="635" fill="#2e3436" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Inbox 11/11 • ⊛                                         text/html (2 of 2) • 18K • Line 1-24/27 (0%)</text>
 </svg>

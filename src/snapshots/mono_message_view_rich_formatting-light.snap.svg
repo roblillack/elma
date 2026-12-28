@@ -34,7 +34,7 @@
 <text x="420" y="315" fill="#eeeeec" textLength="60" lengthAdjust="spacingAndGlyphs" xml:space="preserve">marked</text>
 <text x="480" y="315" fill="#2e3436" textLength="180" lengthAdjust="spacingAndGlyphs" xml:space="preserve"> and code, with a </text>
 <text x="660" y="315" fill="#2e3436" textLength="40" lengthAdjust="spacingAndGlyphs" xml:space="preserve" text-decoration="underline">link</text>
-<text x="700" y="315" fill="#2e3436" textLength="300" lengthAdjust="spacingAndGlyphs" xml:space="preserve">¹ in it.                      </text>
+<text x="700" y="315" fill="#2e3436" textLength="300" lengthAdjust="spacingAndGlyphs" xml:space="preserve"> in it.                       </text>
 <text x="0" y="355" fill="#2e3436" textLength="20" lengthAdjust="spacingAndGlyphs" xml:space="preserve" opacity="0.6">▌ </text>
 <text x="20" y="355" fill="#2e3436" textLength="120" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Quoted, and </text>
 <text x="140" y="355" fill="#2e3436" textLength="40" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">bold</text>
@@ -51,8 +51,7 @@
 <text x="0" y="515" fill="#2e3436" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">├─────────┼────────┤                                                                                </text>
 <text x="0" y="535" fill="#2e3436" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│ Hosting │ 899.00 │                                                                                </text>
 <text x="0" y="555" fill="#2e3436" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">└─────────┴────────┘                                                                                </text>
-<text x="0" y="595" fill="#2e3436" textLength="20" lengthAdjust="spacingAndGlyphs" xml:space="preserve">¹ </text>
-<text x="20" y="595" fill="#2e3436" textLength="250" lengthAdjust="spacingAndGlyphs" xml:space="preserve" text-decoration="underline">https://example.com/notes</text>
+<text x="0" y="615" fill="#2e3436" textLength="30" lengthAdjust="spacingAndGlyphs" xml:space="preserve" opacity="0.6">---</text>
 <rect x="0" y="620" width="1000" height="20" fill="#2e3436"/>
-<text x="0" y="635" fill="#eeeeec" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Inbox 11/11 • ⊛                                         text/html (2 of 2) • 18K • Line 1-24/29 (0%)</text>
+<text x="0" y="635" fill="#eeeeec" textLength="1000" lengthAdjust="spacingAndGlyphs" xml:space="preserve">Inbox 11/11 • ⊛                                         text/html (2 of 2) • 18K • Line 1-24/27 (0%)</text>
 </svg>

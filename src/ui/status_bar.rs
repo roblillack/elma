@@ -1,11 +1,12 @@
-//! The bar below an open message: what state it is in at the left, and where in
-//! it one is at the right.
+//! The bar below an open message: what state it is in at the left, or where the
+//! highlighted link leads, and where in it one is at the right.
 
 use ratatui::text::Line;
 use unicode_width::UnicodeWidthStr;
 
 use super::{MessagePlace, headers};
 use crate::app::{App, MessageViewState};
+use crate::links::address_within;
 use crate::model::format_size;
 
 /// Between two things that are next to each other.
@@ -27,8 +28,8 @@ enum Rank {
 
 type Item = (Rank, String);
 
-/// What the bar says in `width` columns.  A `notice` takes the place of what is
-/// at the left.
+/// What the bar says in `width` columns.  The address of the highlighted link takes
+/// the place of what is at the left, and a `notice` that of both.
 pub(super) fn message_status(
     app: &App,
     view: &MessageViewState,
@@ -36,11 +37,17 @@ pub(super) fn message_status(
     place: &MessagePlace,
     width: u16,
 ) -> Line<'static> {
-    let left = match notice {
-        Some(notice) => vec![(Rank::Essential, notice)],
-        None => state_items(app, view, place),
+    let width = usize::from(width);
+    let left = match (notice, view.selected_link()) {
+        (Some(notice), _) => vec![(Rank::Essential, notice)],
+        (None, Some(link)) => {
+            // Cut off like any other text, it might no longer say whose it is.
+            let room = width.saturating_sub(view.position_text().width() + GAP);
+            vec![(Rank::Essential, address_within(link, room))]
+        }
+        (None, None) => state_items(app, view, place),
     };
-    arrange(left, reading_items(view, place), usize::from(width))
+    arrange(left, reading_items(view, place), width)
 }
 
 /// What is to be known about the message as a whole.

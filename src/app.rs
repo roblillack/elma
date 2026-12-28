@@ -19,7 +19,7 @@ use crate::command_history::{CommandHistory, Recall};
 use crate::compose_body::{Body, Quoted, Signature};
 use crate::contacts::{self, AddressBook, Contact};
 use crate::help::{HelpScreen, HelpTopic};
-use crate::links::{Link, LinkPicker, Links};
+use crate::links::{Link, LinkPicker, Links, without_repetitions};
 use crate::mailto::{Mailto, percent_decode};
 use crate::model::{
     Action, ActionType, MailboxKind, Message, MessageAttachment, MessageContent,
@@ -49,12 +49,12 @@ use shell_words::split as shell_split;
 use std::{
     borrow::Cow,
     cmp::{max, min},
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     env,
     ffi::OsStr,
     fs,
     io::{self, Cursor, Write},
-    ops::{Deref, DerefMut},
+    ops::{Deref, DerefMut, Range},
     path::PathBuf,
     process::{Command, ExitStatus},
     sync::{
@@ -73,6 +73,7 @@ use tdoc::{
 use tempfile::{NamedTempFile, TempDir};
 use time::{OffsetDateTime, format_description::well_known::Rfc2822};
 use unicode_width::UnicodeWidthChar;
+use url::Url;
 use zeroize::Zeroizing;
 
 /// How far `Page Up` and `Page Down` move in the [`FolderPicker`].
@@ -817,7 +818,7 @@ pub struct App {
     clipboard: Clipboard,
     /// Whether what is being copied is known to have arrived, once that is
     /// known.
-    copying: Option<Receiver<bool>>,
+    copying: Option<(Receiver<bool>, String)>,
     /// Hands a file or an address to whatever the system opens it with.
     opener: Opener,
     /// Where attachments go that are opened rather than saved.  Removed, with
@@ -1162,16 +1163,76 @@ impl MailboxState {
 }
 
 impl MessageViewState {
-    /// Everything in the text that leads somewhere.
-    fn links(&self) -> Vec<Link> {
-        let mut links = Links::default();
-        for section in self.body.iter().filter(|section| !section.is_calendar) {
-            match &section.document {
-                Some(document) => links.add_document(document),
-                None => links.add_text(&section.source),
+    /// Where the highlighted link leads.
+    pub(crate) fn selected_link(&self) -> Option<&Url> {
+        self.link_targets.get(self.selected_link?)
+    }
+
+    pub(crate) fn is_link_selected(&self, link: usize) -> bool {
+        self.selected_link == Some(link)
+    }
+
+    /// Take note of where each link that is shown leads, and of the rows it was drawn
+    /// in, by its number.
+    pub(crate) fn set_shown_links(
+        &mut self,
+        targets: Vec<Url>,
+        rows: BTreeMap<usize, Range<usize>>,
+    ) {
+        self.link_targets = targets;
+        self.link_rows = rows;
+    }
+
+    /// Highlight the next or the previous link, going around at the ends.  With
+    /// none on the screen highlighted, that is the first or the last one there.
+    fn select_link(&mut self, forward: bool) {
+        let shown: Vec<_> = self.link_rows.iter().collect();
+        let Some(last) = shown.len().checked_sub(1) else {
+            self.info_line = Some(if self.links.is_empty() {
+                "There are no links in this message".to_string()
+            } else {
+                "There are no links to go to in this view. L lists them.".to_string()
+            });
+            return;
+        };
+        let top = usize::from(self.scroll);
+        let bottom = top + usize::from(self.height);
+        let current = shown.iter().position(|(link, rows)| {
+            self.is_link_selected(**link) && rows.start < bottom && rows.end > top
+        });
+        let next = match (current, forward) {
+            (Some(current), true) if current == last => 0,
+            (Some(current), true) => current + 1,
+            (Some(current), false) => current.checked_sub(1).unwrap_or(last),
+            (None, true) => {
+                let below = shown.iter().position(|(_, rows)| rows.end > top);
+                below.unwrap_or(0)
             }
-        }
-        links.into_vec()
+            (None, false) => {
+                let above = shown.iter().rposition(|(_, rows)| rows.start < bottom);
+                above.unwrap_or(last)
+            }
+        };
+        let (link, rows) = shown[next];
+        let rows = rows.clone();
+        self.selected_link = Some(*link);
+        self.scroll_to(rows);
+    }
+
+    /// Scroll no further than it takes to show `rows`, with a line around them.
+    fn scroll_to(&mut self, rows: Range<usize>) {
+        let top = usize::from(self.scroll);
+        let height = usize::from(self.height);
+        let target = if rows.start < top {
+            rows.start.saturating_sub(1)
+        } else if rows.end > top + height {
+            (rows.end + 1).saturating_sub(height).min(rows.start)
+        } else {
+            return;
+        };
+        let target = u16::try_from(target).unwrap_or(u16::MAX);
+        self.scroll = target.min(self.max_scroll);
+        self.position = None;
     }
 
     /// Scroll by `delta` lines, no further than to the end of the message.
@@ -1231,7 +1292,9 @@ impl MessageViewState {
         self.info_line = Some(info);
         if next != self.only_part {
             self.only_part = next;
-            self.body = sections_to_read(&self.content, next);
+            (self.body, self.links) = sections_to_read(&self.content, next);
+            // There are other links on the screen now.
+            self.selected_link = None;
             self.scroll = 0;
             self.position = None;
         }
@@ -1324,6 +1387,15 @@ pub(crate) struct MessageViewState {
     pub(crate) body: Vec<BodySection>,
     /// The part that is shown on its own, rather than the message as usual.
     only_part: Option<usize>,
+    /// Everything in the text that leads somewhere, in order.
+    links: Vec<Link>,
+    /// Where the links lead that were shown when it was last drawn.
+    link_targets: Vec<Url>,
+    /// The number of the highlighted one of these.
+    selected_link: Option<usize>,
+    /// The rows of the text they were in, by their number.  Those that cannot be
+    /// seen are missing.
+    link_rows: BTreeMap<usize, Range<usize>>,
     pub(crate) scroll: u16,
     /// The last scroll position with a full screen of text, as of the last
     /// time it was drawn.
@@ -2482,9 +2554,13 @@ pub(crate) struct BodySection {
     pub(crate) is_calendar: bool,
 }
 
-/// The body of a message to be shown, or just one part of it, with the
-/// signatures marked.
-fn sections_to_read(content: &MessageContent, only_part: Option<usize>) -> Vec<BodySection> {
+/// The body of a message to be shown, or just one part of it, with the signatures
+/// marked and all addresses turned into links, and the links.
+fn sections_to_read(
+    content: &MessageContent,
+    only_part: Option<usize>,
+) -> (Vec<BodySection>, Vec<Link>) {
+    let mut links = Links::default();
     let mut sections = match only_part {
         Some(index) => vec![body_section(index, &content.parts[index])],
         None => body_sections(content),
@@ -2496,8 +2572,13 @@ fn sections_to_read(content: &MessageContent, only_part: Option<usize>) -> Vec<B
         {
             section.document = Some(document);
         }
+        match &mut section.document {
+            Some(document) => links.add_document(document),
+            None if section.is_calendar => {}
+            None => links.add_text(&section.source),
+        }
     }
-    sections
+    (sections, links.into_vec())
 }
 
 /// The body of a message as it is read: every part of it, in order.
@@ -3764,6 +3845,13 @@ impl App {
             Some(view) if key.code == KeyCode::Char('S') && view.content.attachments.is_empty() => {
                 None
             }
+            // It does not close the message then, and `Right` opens no link.
+            Some(view)
+                if view.selected_link.is_some()
+                    && matches!(key.code, KeyCode::Esc | KeyCode::Right) =>
+            {
+                None
+            }
             Some(view) => Flash::new(key, self.message_action_bar(view)),
             None => Flash::new(key, self.inbox_action_bar()),
         };
@@ -4464,8 +4552,8 @@ impl App {
         }
 
         if let Some(view) = view {
-            if !view.links().is_empty() {
-                add(KeyCode::Char('L'), "Open a link...");
+            if !view.links.is_empty() {
+                add(KeyCode::Char('L'), "Open or copy a link...");
             }
             if !view.content.attachments.is_empty() {
                 add(KeyCode::Char('S'), "Save or open attachments...");
@@ -6188,6 +6276,9 @@ impl App {
 
     pub(crate) fn message_action_bar(&self, view: &MessageViewState) -> String {
         let mut text = String::from("q:Close");
+        if view.selected_link.is_some() {
+            text.push_str(" Enter:OpenLink c:CopyLink");
+        }
         if self.has_scheduled_actions() {
             text.push_str(" $:Commit");
         }
@@ -6841,6 +6932,25 @@ impl App {
             return Ok(());
         }
 
+        let view = self.message_view.as_ref();
+        let selected_link = view.and_then(|view| Some(view.selected_link()?.to_string()));
+        if let Some(url) = selected_link {
+            match key.code {
+                KeyCode::Enter => return self.open_link(&url),
+                KeyCode::Char('c' | 'C') => {
+                    self.copy_link(url);
+                    return Ok(());
+                }
+                KeyCode::Esc => {
+                    if let Some(view) = self.message_view.as_mut() {
+                        view.selected_link = None;
+                    }
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+
         // What the message list does with these, done to the open message.
         match key.code {
             KeyCode::Char('y' | 'Y') => {
@@ -6984,6 +7094,8 @@ impl App {
             }
             KeyCode::Char('n' | 'N') => self.open_in_thread(1),
             KeyCode::Char('p' | 'P') => self.open_in_thread(-1),
+            KeyCode::Tab => view.select_link(!key.modifiers.contains(KeyModifiers::SHIFT)),
+            KeyCode::BackTab => view.select_link(false),
             KeyCode::Down => {
                 view.scroll_by(1);
             }
@@ -7008,6 +7120,7 @@ impl App {
             KeyCode::Char('u') => {
                 view.unformatted = !view.unformatted;
                 view.position = None;
+                view.selected_link = None;
             }
             _ => {}
         }
@@ -9026,7 +9139,7 @@ impl App {
         let Some(view) = self.message_view.as_ref() else {
             return;
         };
-        self.link_picker = LinkPicker::new(view.links());
+        self.link_picker = LinkPicker::new(without_repetitions(&view.links));
         if self.link_picker.is_none() {
             self.report("There are no links in this message".to_string());
         }
@@ -9061,6 +9174,11 @@ impl App {
                 self.link_picker = None;
                 return self.open_link(url.as_str());
             }
+            KeyCode::Char('c') => {
+                let url = picker.selected_link().url.to_string();
+                self.link_picker = None;
+                self.copy_link(url);
+            }
             _ => {}
         }
         Ok(())
@@ -9079,6 +9197,13 @@ impl App {
         Ok(())
     }
 
+    fn copy_link(&mut self, url: String) {
+        match (self.clipboard)(url.clone()) {
+            Ok(receiver) => self.copying = Some((receiver, url)),
+            Err(err) => self.report(format!("Cannot copy the link: {err}")),
+        }
+    }
+
     /// Copy the text of the open message to the clipboard.
     fn copy_as_markdown(&mut self) {
         let Some(view) = self.message_view.as_ref() else {
@@ -9091,25 +9216,26 @@ impl App {
             Ok((self.clipboard)(text)?)
         });
         match copied {
-            Ok(receiver) => self.copying = Some(receiver),
+            Ok(receiver) => self.copying = Some((receiver, "the message as Markdown".to_string())),
             Err(err) => self.report(format!("Cannot copy the message: {err:#}")),
         }
     }
 
     fn poll_copying(&mut self) {
-        let Some(receiver) = self.copying.as_ref() else {
+        let Some((receiver, what)) = self.copying.as_ref() else {
             return;
         };
         let is_copied = match receiver.try_recv() {
             Err(TryRecvError::Empty) => return,
             result => result.unwrap_or(false),
         };
-        self.copying = None;
-        self.report(match is_copied {
-            true => "Copied the message as Markdown".to_string(),
+        let status = match is_copied {
+            true => format!("Copied {what}"),
             // Terminals do not answer.
-            false => "Asked the terminal to copy the message as Markdown".to_string(),
-        });
+            false => format!("Asked the terminal to copy {what}"),
+        };
+        self.copying = None;
+        self.report(status);
     }
 
     fn poll_browser_page(&mut self) {
@@ -10463,7 +10589,7 @@ impl App {
         message.has_attachments = has_attachments;
         self.sync_attachment_indicator(message_id, has_attachments);
 
-        let body = sections_to_read(&content, None);
+        let (body, links) = sections_to_read(&content, None);
         let unsubscribe = Unsubscribe::from_headers(&content.headers);
         let invitation = content.calendar().and_then(|source| {
             calendar::parse(
@@ -10513,6 +10639,10 @@ impl App {
             content,
             body,
             only_part: None,
+            links,
+            link_targets: Vec::new(),
+            selected_link: None,
+            link_rows: BTreeMap::new(),
             scroll: 0,
             max_scroll: 0,
             layout: None,
@@ -15623,6 +15753,34 @@ mod tests {
         assert_eq!(opened.borrow().len(), 1);
     }
 
+    #[test]
+    fn a_link_is_copied_from_the_list() {
+        let mut app = test_app(vec![make_message(1, MessageStatus::Read)]);
+        let copied = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let log = std::rc::Rc::clone(&copied);
+        app.set_clipboard(Box::new(move |text| {
+            let (sender, receiver) = mpsc::channel();
+            let _ = sender.send(true);
+            log.borrow_mut().push(text);
+            Ok(receiver)
+        }));
+        let text = "https://a.example/ https://b.example/ https://a.example/";
+        let content = MessageContent {
+            parts: vec![part("text/plain", text)],
+            ..Default::default()
+        };
+        app.show_loaded_message(1, content);
+        press(&mut app, KeyCode::Char('L'));
+        assert_eq!(app.link_picker.as_ref().unwrap().links().len(), 2);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Char('c'));
+        app.poll_copying();
+        assert_eq!(*copied.borrow(), ["https://b.example/"]);
+        assert!(app.link_picker.is_none());
+        let view = app.message_view.as_ref().unwrap();
+        assert_eq!(view.info_line.as_deref(), Some("Copied https://b.example/"));
+    }
+
     /// All that is lost on the way are the line breaks nobody asked for.
     #[test]
     fn copied_paragraphs_are_not_wrapped() {
@@ -16097,6 +16255,10 @@ mod tests {
             },
             body: Vec::new(),
             only_part: None,
+            links: Vec::new(),
+            link_targets: Vec::new(),
+            selected_link: None,
+            link_rows: BTreeMap::new(),
             scroll: 0,
             max_scroll: 0,
             layout: None,
