@@ -10,6 +10,12 @@ While pre-1.0, the minor version is bumped for breaking changes.
 
 ## [Unreleased] - ReleaseDate
 
+### Fixed
+
+- macOS: Storing a message in the cache no longer fails when another account or
+  another Elma is making room at the same time. (#244)
+- macOS: The action menu calls the Enter key "Enter", like the rest of Elma. (#244)
+
 ## [0.6.1] - 2026-12-28
 
 ### Added
