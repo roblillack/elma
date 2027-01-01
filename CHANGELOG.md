@@ -10,6 +10,8 @@ While pre-1.0, the minor version is bumped for breaking changes.
 
 ## [Unreleased] - ReleaseDate
 
+## [0.6.2] - 2027-01-01
+
 ### Fixed
 
 - macOS: Storing a message in the cache no longer fails when another account or
@@ -351,7 +353,8 @@ Initial release, with Gmail and JMAP accounts, several of them at once:
 - `--demo` shows a mailbox to try Elma without an account.
 
 <!-- next-url -->
-[Unreleased]: https://github.com/roblillack/elma/compare/v0.6.1...HEAD
+[Unreleased]: https://github.com/roblillack/elma/compare/v0.6.2...HEAD
+[0.6.2]: https://github.com/roblillack/elma/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/roblillack/elma/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/roblillack/elma/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/roblillack/elma/compare/v0.4.0...v0.5.0
