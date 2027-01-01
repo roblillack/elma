@@ -15,6 +15,8 @@ While pre-1.0, the minor version is bumped for breaking changes.
 - macOS: Storing a message in the cache no longer fails when another account or
   another Elma is making room at the same time. (#244)
 - macOS: The action menu calls the Enter key "Enter", like the rest of Elma. (#244)
+- JMAP: Signing in to Fastmail through the browser no longer fails with "could not
+  dynamically register client". (#241)
 
 ## [0.6.1] - 2026-12-28
 
