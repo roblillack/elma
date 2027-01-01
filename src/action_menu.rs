@@ -76,6 +76,11 @@ impl ActionItem {
                 modifiers: KeyModifiers::CONTROL,
                 ..
             }) => format!("^{}", ch.to_ascii_uppercase()),
+            // crossterm calls it "Return" on macOS, the rest of Elma does not.
+            Some(KeyEvent {
+                code: KeyCode::Enter,
+                ..
+            }) => "Enter".to_string(),
             Some(key) => key.code.to_string(),
             None => String::new(),
         }

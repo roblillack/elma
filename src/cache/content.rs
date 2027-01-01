@@ -109,11 +109,14 @@ impl ContentStore {
         loop {
             match write(self, &path, &[&checksum, content]) {
                 // Another Elma has removed the folder, as it was still empty,
-                // if only right after it had created it itself.
+                // if only right after it had created it itself.  macOS calls it
+                // an invalid argument while the folder is being removed.
                 Err(err)
                     if matches!(
                         err.kind(),
-                        io::ErrorKind::NotFound | io::ErrorKind::AlreadyExists
+                        io::ErrorKind::NotFound
+                            | io::ErrorKind::AlreadyExists
+                            | io::ErrorKind::InvalidInput
                     ) && attempts < MAX_ATTEMPTS =>
                 {
                     // It may not be through with that yet.
