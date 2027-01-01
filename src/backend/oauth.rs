@@ -56,6 +56,11 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 /// How Elma introduces itself when registering as a client.
 const CLIENT_NAME: &str = "Elma";
 const CLIENT_URI: &str = "https://github.com/roblillack/elma";
+/// Identifies Elma across all installations and versions, so it must never change.
+///
+/// Without one, FastMail falls back to the client name, and has been seen
+/// answering that registration with `400 invalid_request` (#241).
+const SOFTWARE_ID: &str = "146a4304-f3cc-495b-b240-1a02a25ee481";
 
 /// The path the browser is sent back to, on loopback.
 const REDIRECT_PATH: &str = "/oauth/callback";
@@ -640,6 +645,8 @@ async fn register_client(
     let request = serde_json::json!({
         "client_name": CLIENT_NAME,
         "client_uri": CLIENT_URI,
+        "software_id": SOFTWARE_ID,
+        "software_version": env!("CARGO_PKG_VERSION"),
         "redirect_uris": [redirect_uri],
         "grant_types": ["authorization_code", "refresh_token"],
         "response_types": ["code"],
